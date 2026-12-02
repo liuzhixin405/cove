@@ -76,7 +76,7 @@ impl ManagedChild {
             .arg("--internal-stdio-host")
             .arg(program)
             .args(args)
-            .current_dir(cwd)
+            .current_dir(crate::paths::plain(cwd))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

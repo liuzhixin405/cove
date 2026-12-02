@@ -487,8 +487,7 @@ async fn partially_finished_batch_skips_saved_steps_and_executes_only_planned_ca
             result: (state == CallState::Finished).then(|| ToolOutput {
                 content: "saved result".into(),
                 failed: false,
-                images: Vec::new(),
-                refused: false,
+                ..Default::default()
             }),
         });
     }

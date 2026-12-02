@@ -1,7 +1,6 @@
 //! Sub-agents: delegation, background agents and their lifecycle, plan execution, worktrees, regression checks.
 
 pub mod background;
-pub mod check_slot;
 pub mod collab;
 pub mod explore;
 pub mod lifecycle;

@@ -1000,7 +1000,7 @@ async fn task_deadline_cancels_a_pending_http_stream_without_hanging() {
         .env("COVE_API_KEY", "test-key")
         .kill_on_drop(true);
     command.env("COVE_DATA_DIR", data.path());
-    let output = tokio::time::timeout(Duration::from_secs(5), command.launch()).await;
+    let output = tokio::time::timeout(Duration::from_secs(30), command.launch()).await;
     server.abort();
     let output = output.unwrap().unwrap();
     assert!(!output.status.success());

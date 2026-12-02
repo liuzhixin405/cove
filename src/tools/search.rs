@@ -133,9 +133,13 @@ pub fn ripgrep() -> Option<&'static Path> {
 
 /// Paths are shown relative to the workspace with forward slashes, as read/edit accept them.
 pub fn display(root: &Path, path: &Path) -> String {
-    let relative = path.strip_prefix(root).unwrap_or(path);
-    let text = relative.to_string_lossy().replace('\\', "/");
-    if text.is_empty() { ".".into() } else { text }
+    match path.strip_prefix(root) {
+        Ok(relative) => {
+            let text = relative.to_string_lossy().replace('\\', "/");
+            if text.is_empty() { ".".into() } else { text }
+        }
+        Err(_) => crate::paths::display(path).replace('\\', "/"),
+    }
 }
 
 /// `path` relative to `base`, an ancestor that may differ in case (Windows), `/`-separated.
@@ -309,8 +313,10 @@ fn walker(base: &Path, include_ignored: bool) -> ignore::Walk {
         walk.standard_filters(false);
     }
     walk.hidden(false).follow_links(false).require_git(false);
-    walk.filter_entry(|entry| {
-        entry.file_name() != ".git" && !crate::safety::protected::is_protected(entry.path())
+    let root = base.to_path_buf();
+    walk.filter_entry(move |entry| {
+        entry.file_name() != ".git"
+            && !crate::safety::protected::is_protected_in(&root, entry.path())
     });
     walk.build()
 }
@@ -653,7 +659,10 @@ fn grep_within(
         return Ok(Found::default());
     }
     if base.is_file() {
-        collector.file(root, base, &regex, options);
+        let Some(base) = confine(base) else {
+            return Ok(Found::default());
+        };
+        collector.file(root, &base, &regex, options);
         return Ok(Found {
             lines: collector.lines,
             stop: None,

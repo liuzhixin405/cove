@@ -242,14 +242,19 @@ impl ToolExecutor for WorkflowTools {
             };
             match result {
                 Err(err @ (Error::Cancelled | Error::Uncertain(_))) => Err(err),
-                // A refused write interrupts the task like the file tools; a refused
-                // network request is optional, as in web_fetch.
-                Err(Error::Approval(reason)) if name == "draw_image" => {
-                    Err(Error::Approval(reason))
+                // A refused write passes through to agent.rs; a refused network request
+                // is optional, as in web_fetch.
+                Err(err @ (Error::Approval(_) | Error::Denied(_) | Error::Unattended(_)))
+                    if name == "draw_image" =>
+                {
+                    Err(err)
                 }
-                Err(Error::Approval(reason)) => Ok(ToolOutput {
+                Err(
+                    Error::Approval(reason) | Error::Denied(reason) | Error::Unattended(reason),
+                ) => Ok(ToolOutput {
                     content: format!("not authorized ({reason}); continue without it"),
                     failed: true,
+                    refused: true,
                     ..Default::default()
                 }),
                 Err(err) => Ok(ToolOutput {

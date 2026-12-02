@@ -155,10 +155,17 @@ impl LockWait for ToolLocks {
                 );
                 return;
             };
-            let prompt = format!(
-                "{tool} 在等待锁，被以下进程占用：{list}{more}\n1. 结束这些进程 (k)\n2. 继续等待 (w)\n选择？[k/W] "
+            let prompt = crate::domain::Prompt::choice(
+                format!(
+                    "{tool} 在等待锁，被以下进程占用：{list}{more}\n1. 结束这些进程 (k)\n2. 继续等待 (w)\n选择？[k/W] "
+                ),
+                vec!['k'],
+                vec![
+                    ("1".to_owned(), "结束这些进程 (k)".to_owned()),
+                    ("2".to_owned(), "继续等待 (w)".to_owned()),
+                ],
             );
-            let Ok(answer) = input.answer(prompt, cancel.clone()).await else {
+            let Ok(answer) = input.ask_prompt(prompt, cancel.clone()).await else {
                 return;
             };
             if !matches!(

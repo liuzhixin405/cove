@@ -1149,11 +1149,20 @@ fn first_sentence(reply: &str) -> Option<String> {
 }
 
 fn snippet(text: &str, query: &str, max: usize) -> String {
-    let lower = text.to_lowercase();
-    let Some(at) = lower.find(&query.trim().to_lowercase()) else {
+    let needle = query.trim();
+    let found = (!needle.is_empty())
+        .then(|| {
+            regex::RegexBuilder::new(&regex::escape(needle))
+                .case_insensitive(true)
+                .build()
+                .ok()
+        })
+        .flatten()
+        .and_then(|re| re.find(text));
+    let Some(matched) = found else {
         return crate::text::clip_width(text, max);
     };
-    let before = text[..at.min(text.len())].chars().count();
+    let before = text[..matched.start()].chars().count();
     if before <= 8 {
         return crate::text::clip_width(text, max);
     }

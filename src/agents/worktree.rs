@@ -349,7 +349,13 @@ impl Worktrees {
             },
         };
         match result {
-            Err(err @ (Error::Approval(_) | Error::Cancelled | Error::Uncertain(_))) => Err(err),
+            Err(
+                err @ (Error::Approval(_)
+                | Error::Denied(_)
+                | Error::Unattended(_)
+                | Error::Cancelled
+                | Error::Uncertain(_)),
+            ) => Err(err),
             Err(err) => failed(err.to_string()),
             ok => ok,
         }

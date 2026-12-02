@@ -711,7 +711,7 @@ impl CommandReview {
         let line = serde_json::json!({
             "time": crate::session::now(),
             "kind": "review",
-            "cwd": self.root,
+            "cwd": crate::paths::display(&self.root),
             "command": command,
             "point": point.name(),
             "round": round,

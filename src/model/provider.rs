@@ -1230,6 +1230,7 @@ struct Collector {
     text: String,
     reasoning: String,
     tools: BTreeMap<u64, OpenTool>,
+    next_tool_slot: u64,
     blocks: BTreeMap<u64, AnthropicBlock>,
     usage: Usage,
     usage_reported: bool,
@@ -1245,6 +1246,7 @@ impl Collector {
             text: String::new(),
             reasoning: String::new(),
             tools: BTreeMap::new(),
+            next_tool_slot: 0,
             blocks: BTreeMap::new(),
             usage: Usage::default(),
             usage_reported: false,
@@ -1337,15 +1339,49 @@ impl Collector {
                     }
                     if let Some(calls) = delta["tool_calls"].as_array() {
                         for call in calls {
-                            let index = call["index"]
-                                .as_u64()
-                                .filter(|i| *i < 64)
-                                .ok_or_else(|| Error::Provider("invalid tool index".into()))?;
+                            let mut matched_existing_id = false;
+                            let index = match call["index"].as_u64() {
+                                Some(i) if i < 64 => {
+                                    self.next_tool_slot = self.next_tool_slot.max(i + 1);
+                                    i
+                                }
+                                Some(_) => {
+                                    return Err(Error::Provider("invalid tool index".into()));
+                                }
+                                None => {
+                                    let id = call["id"].as_str().unwrap_or("");
+                                    let has_name = call["function"]["name"]
+                                        .as_str()
+                                        .is_some_and(|name| !name.is_empty());
+                                    if !id.is_empty()
+                                        && let Some((&existing, _)) =
+                                            self.tools.iter().find(|(_, b)| b.id == id)
+                                    {
+                                        matched_existing_id = true;
+                                        existing
+                                    } else if !id.is_empty() || has_name || self.tools.is_empty() {
+                                        let slot = self.next_tool_slot;
+                                        if slot >= 64 {
+                                            return Err(Error::Provider(
+                                                "invalid tool index".into(),
+                                            ));
+                                        }
+                                        self.next_tool_slot += 1;
+                                        slot
+                                    } else {
+                                        *self.tools.keys().next_back().unwrap_or(&0)
+                                    }
+                                }
+                            };
                             let builder = self.tools.entry(index).or_default();
-                            if let Some(id) = call["id"].as_str() {
+                            if let Some(id) = call["id"].as_str()
+                                && !matched_existing_id
+                            {
                                 builder.id.push_str(id);
                             }
-                            if let Some(name) = call["function"]["name"].as_str() {
+                            if let Some(name) = call["function"]["name"].as_str()
+                                && !(matched_existing_id && builder.name == name)
+                            {
                                 builder.name.push_str(name);
                             }
                             if let Some(args) = call["function"]["arguments"].as_str() {
@@ -1455,11 +1491,53 @@ impl Collector {
     }
 
     fn finish(self) -> Result<ModelResponse> {
+        let mut malformed_stop = false;
         let complete = match (self.protocol, self.stop.as_deref()) {
-            (Protocol::Openai, Some("stop" | "tool_calls")) => true,
+            (Protocol::Openai, Some("stop" | "tool_calls" | "function_call")) => true,
+            (Protocol::Openai, Some("malformed_function_call" | "tool_error")) => {
+                malformed_stop = true;
+                true
+            }
+            (
+                Protocol::Openai,
+                Some(
+                    reason @ ("content_filter" | "safety" | "recitation" | "prohibited_content"
+                    | "blocklist" | "spii"),
+                ),
+            ) => {
+                return Err(Error::Provider(format!(
+                    "模型服务因安全或内容策略中止生成（finish_reason={reason}）"
+                )));
+            }
+            (Protocol::Openai, None)
+                if self.done
+                    && ((!self.text.is_empty() && self.tools.is_empty())
+                        || (!self.tools.is_empty()
+                            && self.tools.values().all(|b| {
+                                !b.name.is_empty()
+                                    && !b.arguments.trim().is_empty()
+                                    && serde_json::from_str::<Value>(b.arguments.trim())
+                                        .is_ok_and(|v| v.is_object())
+                            }))) =>
+            {
+                true
+            }
             (Protocol::Anthropic, Some("end_turn" | "tool_use" | "stop_sequence")) => true,
-            (_, Some("length" | "max_tokens")) => false,
-            _ => return Err(Error::Provider("missing or unsupported stop reason".into())),
+            (Protocol::Anthropic, Some("model_context_window_exceeded")) => {
+                return Err(Error::Provider(
+                    "context_length_exceeded: stop_reason=model_context_window_exceeded".into(),
+                ));
+            }
+            (Protocol::Anthropic, Some("refusal")) => {
+                return Err(Error::Provider(
+                    "模型拒绝了本次请求（stop_reason=refusal）".into(),
+                ));
+            }
+            (_, Some("length" | "max_tokens" | "pause_turn")) => false,
+            (_, Some(other)) => {
+                return Err(Error::Provider(format!("unsupported stop reason: {other}")));
+            }
+            (_, None) => return Err(Error::Provider("missing or unsupported stop reason".into())),
         };
         let mut blocks = Vec::new();
         if matches!(self.protocol, Protocol::Openai) {
@@ -1470,20 +1548,46 @@ impl Collector {
                 blocks.push(Block::Text(self.text));
             }
             for builder in self.tools.into_values() {
-                if builder.id.is_empty() || builder.name.is_empty() {
-                    return Err(Error::Provider("incomplete tool call".into()));
+                if builder.name.is_empty() {
+                    blocks.push(Block::ToolUse {
+                        id: String::new(),
+                        name: String::new(),
+                        input: Value::Null,
+                        extra: None,
+                    });
+                    continue;
                 }
-                let input: Value = serde_json::from_str(&builder.arguments).map_err(|_| {
-                    Error::Provider("invalid tool arguments; nothing dispatched".into())
-                })?;
-                if !input.is_object() {
-                    return Err(Error::Provider("tool input must be an object".into()));
-                }
+                let id = if builder.id.is_empty() {
+                    format!("call_{}", crate::text::head(&crate::session::new_id(), 12))
+                } else {
+                    builder.id
+                };
+                let trimmed = builder.arguments.trim();
+                let input = if trimmed.is_empty() {
+                    json!({})
+                } else {
+                    match serde_json::from_str::<Value>(trimmed) {
+                        Ok(value) if value.is_object() => value,
+                        _ => Value::Null,
+                    }
+                };
                 blocks.push(Block::ToolUse {
-                    id: builder.id,
+                    id,
                     name: builder.name,
                     input,
                     extra: builder.extra,
+                });
+            }
+            if malformed_stop
+                && !blocks.iter().any(|b| {
+                    matches!(b, Block::ToolUse { id, input, .. } if id.is_empty() || !input.is_object())
+                })
+            {
+                blocks.push(Block::ToolUse {
+                    id: String::new(),
+                    name: String::new(),
+                    input: Value::Null,
+                    extra: None,
                 });
             }
         } else {
@@ -1497,16 +1601,20 @@ impl Collector {
                         input,
                         partial,
                     } => {
-                        let input = if partial.is_empty() {
-                            input
+                        let input = if partial.trim().is_empty() {
+                            if input.is_object() {
+                                input
+                            } else if input.is_null() {
+                                json!({})
+                            } else {
+                                Value::Null
+                            }
                         } else {
-                            serde_json::from_str(&partial).map_err(|_| {
-                                Error::Provider("invalid tool arguments; nothing dispatched".into())
-                            })?
+                            match serde_json::from_str::<Value>(&partial) {
+                                Ok(value) if value.is_object() => value,
+                                _ => Value::Null,
+                            }
                         };
-                        if !input.is_object() {
-                            return Err(Error::Provider("tool input must be an object".into()));
-                        }
                         Block::ToolUse {
                             id,
                             name,
@@ -2004,10 +2112,43 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_or_invalid_tools_are_not_accepted() {
+    fn incomplete_or_invalid_tools_are_marked_for_malformed_retry_and_no_index_tools_parse() {
         let mut collector = Collector::new(Protocol::Openai);
-        collector.accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"shell","arguments":"{"}}]},"finish_reason":"tool_calls"}]}"#).unwrap();
-        assert!(collector.finish().is_err());
+        collector
+            .accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"shell","arguments":"{"}}]},"finish_reason":"tool_calls"}]}"#)
+            .unwrap();
+        let resp = collector.finish().unwrap();
+        assert!(
+            matches!(&resp.message.blocks[0], Block::ToolUse { input, .. } if !input.is_object()),
+            "malformed JSON arguments must produce non-object input so valid_tool_calls triggers MALFORMED_RETRY"
+        );
+
+        let mut gemini = Collector::new(Protocol::Openai);
+        gemini
+            .accept(r#"{"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"glob","arguments":"{\"pattern\":"}}]},"finish_reason":null}]}"#)
+            .unwrap();
+        gemini
+            .accept(r#"{"choices":[{"delta":{"tool_calls":[{"id":"c1","function":{"name":"glob","arguments":"\"*.rs\"}"}},{"id":"c2","function":{"name":"read","arguments":"{\"path\":\"a.rs\"}"}}]},"finish_reason":"function_call"}]}"#)
+            .unwrap();
+        let resp = gemini.finish().unwrap();
+        assert!(resp.complete);
+        assert_eq!(resp.message.blocks.len(), 2);
+        assert!(
+            matches!(&resp.message.blocks[0], Block::ToolUse { id, name, input, .. } if id == "c1" && name == "glob" && input["pattern"] == "*.rs")
+        );
+
+        let mut malformed = Collector::new(Protocol::Openai);
+        malformed
+            .accept(r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"check","arguments":""}}]},"finish_reason":"malformed_function_call"}]}"#)
+            .unwrap();
+        let resp = malformed.finish().unwrap();
+        assert!(
+            resp.message
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::ToolUse { id, input, .. } if id.is_empty() || !input.is_object())),
+            "malformed_function_call with empty or partial tool batch must inject invalid sentinel"
+        );
     }
 
     #[test]

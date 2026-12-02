@@ -238,7 +238,7 @@ pub struct Extractor {
     disabled: Option<String>,
     max_output_tokens: u32,
     state: Arc<Mutex<State>>,
-    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    tasks: Mutex<Vec<(CancellationToken, tokio::task::JoinHandle<()>)>>,
 }
 
 impl Extractor {
@@ -323,18 +323,42 @@ impl Extractor {
             self.state.clone(),
             self.max_output_tokens,
             session,
+            CancellationToken::new(),
         )
         .await
     }
 
-    /// Waits (bounded) for background extractions before the process exits.
+    /// Waits (bounded) for background extractions before the process exits; cancels and
+    /// aborts any still running when `limit` expires.
     pub async fn wait(&self, limit: Duration) {
-        let tasks: Vec<_> = self
+        let entries: Vec<_> = self
             .tasks
             .lock()
             .map(|mut tasks| tasks.drain(..).collect())
             .unwrap_or_default();
-        let _ = tokio::time::timeout(limit, futures_util::future::join_all(tasks)).await;
+        if entries.is_empty() {
+            return;
+        }
+        let (cancels, handles): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+        let abort_handles: Vec<_> = handles
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
+        let mut all = futures_util::future::join_all(handles);
+        if tokio::time::timeout(limit, &mut all).await.is_err() {
+            for cancel in &cancels {
+                cancel.cancel();
+            }
+            if tokio::time::timeout(Duration::from_millis(200), &mut all)
+                .await
+                .is_err()
+            {
+                for abort in abort_handles {
+                    abort.abort();
+                }
+                let _ = all.await;
+            }
+        }
     }
 }
 
@@ -345,6 +369,7 @@ async fn extract(
     state: Arc<Mutex<State>>,
     max_output_tokens: u32,
     session: &Session,
+    cancel: CancellationToken,
 ) -> Outcome {
     let listing = memory.clone();
     let titles: Vec<(Scope, String)> = tokio::task::spawn_blocking(move || listing.all())
@@ -372,7 +397,6 @@ async fn extract(
         &preferences,
         &session.id,
     );
-    let cancel = CancellationToken::new();
     let run = run(
         memory,
         targets,
@@ -507,12 +531,23 @@ impl TurnHook for Extractor {
                 self.state.clone(),
                 self.max_output_tokens,
             );
+            let cancel = CancellationToken::new();
+            let task_cancel = cancel.clone();
             let handle = tokio::spawn(async move {
-                extract(memory, targets, provider, state, max, &snapshot).await;
+                extract(
+                    memory,
+                    targets,
+                    provider,
+                    state,
+                    max,
+                    &snapshot,
+                    task_cancel,
+                )
+                .await;
             });
             if let Ok(mut tasks) = self.tasks.lock() {
-                tasks.retain(|task| !task.is_finished());
-                tasks.push(handle);
+                tasks.retain(|(_, task)| !task.is_finished());
+                tasks.push((cancel, handle));
             }
         })
     }

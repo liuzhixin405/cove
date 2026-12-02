@@ -1686,7 +1686,7 @@ fn request_text(request: &ModelRequest) -> String {
 struct Heard(Mutex<Vec<(String, bool)>>);
 
 impl cove::engine::turn::TurnHook for Heard {
-    fn background_finished(&self, command: &str, output: &cove::tools::ToolOutput) {
+    fn background_finished(&self, _id: u32, command: &str, output: &cove::tools::ToolOutput) {
         self.0
             .lock()
             .unwrap()

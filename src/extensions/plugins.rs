@@ -365,9 +365,10 @@ pub async fn install_git(
             if generated.version.is_empty() {
                 generated.version = "0.0.0".into();
             }
-            std::fs::write(
-                source.join("manifest.json"),
-                serde_json::to_vec_pretty(&generated)?,
+            crate::persist::write_atomic(
+                &source.join("manifest.json"),
+                &serde_json::to_vec_pretty(&generated)?,
+                false,
             )?;
         }
         let dest = root.join(&manifest.name);

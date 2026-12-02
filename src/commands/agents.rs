@@ -19,7 +19,7 @@ use crate::{
     domain::{Error, Progress, Provider, Result, UserInput},
     engine::agent::{Ledger, add_spend},
     model::routing::{ModelPolicy, ModelRouter},
-    safety::permission::{Authorizer, LocalAuthorizer, Mode},
+    safety::permission::Authorizer,
     session::workspace::Workspace,
     session::{SessionPersistence, State, Store},
     tools::extension_tools::ExtensionTools,
@@ -27,7 +27,7 @@ use crate::{
     tools::{LocalTools, ToolExecutor},
 };
 
-pub(crate) const HELP: &str = "/status agents [show|stop|park|resume|send|merge|discard <id|main> [confirm] [text]]  子代理和主任务：列出、查看完整报告、中断、挂起、唤醒、发消息、合并或丢弃后台代理的分支；/status agents repair 恢复回归检查崩溃时留在基线状态的文件";
+pub(crate) const HELP: &str = "/status agents [show|stop|park|resume|send|merge|discard <id|main> [confirm] [text]]  子代理和主任务：列出、查看完整报告、中断、挂起、唤醒、发消息、合并或丢弃后台代理的分支";
 
 /// The router's models for sub-agents: live main and fast model, prices by model, and
 /// each model's own window (learned from overflow errors, else the built-in table).
@@ -197,9 +197,8 @@ pub(crate) fn hub(
     let job_dir = store.root().join("tool-outputs").join("shell");
     let factory = Arc::new(move |scope: ToolScope| -> Result<Arc<dyn ToolExecutor>> {
         let local_authorizer: Arc<dyn Authorizer> = if scope.readonly {
-            Arc::new(LocalAuthorizer {
-                mode: Mode::Readonly,
-                input: None,
+            Arc::new(crate::safety::permission::ReadonlyAuthorizer {
+                parent: scope.authorizer.clone(),
             })
         } else {
             scope.authorizer.clone()
@@ -301,8 +300,11 @@ pub(crate) async fn between_tasks(app: &mut Application) -> Result<()> {
     for approval in app.agents.approvals.take_all() {
         let approved = match &app.input {
             Some(input) => input
-                .answer(
-                    format!("[{}] 批准 {}？[y/N] ", approval.agent, approval.description),
+                .ask_prompt(
+                    crate::domain::Prompt::confirm(
+                        format!("[{}] 批准 {}？[y/N] ", approval.agent, approval.description),
+                        &['y'],
+                    ),
                     CancellationToken::new(),
                 )
                 .await
@@ -310,12 +312,6 @@ pub(crate) async fn between_tasks(app: &mut Application) -> Result<()> {
             None => false,
         };
         approval.answer(approved);
-    }
-    if let Some(files) = crate::agents::regression::pending_files(&app.workspace) {
-        print_text(
-            &format!("[warning] 中断后 {files} 仍是回归基线内容；/status agents repair 可恢复\n"),
-            true,
-        )?;
     }
     Ok(())
 }
@@ -447,13 +443,6 @@ pub(crate) async fn handle(
     line: &str,
     args: &[&str],
 ) -> Result<Option<bool>> {
-    if args.first() == Some(&"/resolve") {
-        // A crashed regression check may have left files on their baseline: restore first.
-        if let Some(text) = crate::agents::regression::repair(&app.workspace)? {
-            print_text(&format!("{text}\n"), true)?;
-        }
-        return Ok(None);
-    }
     if args.get(..2) != Some(&["/status", "agents"][..]) {
         return Ok(None);
     }
@@ -473,8 +462,6 @@ pub(crate) async fn handle(
     };
     let output = match &args[2..] {
         [] => hub.status_text(Some(main_line(app))).await,
-        ["repair"] => crate::agents::regression::repair(&app.workspace)?
-            .unwrap_or_else(|| "没有待恢复的回归基线文件".into()),
         [verb, id, ..] => {
             let main = is_main(app, id);
             match (*verb, main) {

@@ -24,7 +24,6 @@ use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    agents::check_slot::{CheckRun, CheckSlot},
     agents::explore::{self, ModelTier},
     agents::lifecycle::{AgentStore, Lifecycle},
     agents::regression::{Regression, RegressionEvidence},
@@ -34,6 +33,7 @@ use crate::{
     engine::agent::{Agent, Ledger, Limits},
     engine::turn::TurnHook,
     safety::permission::{Authorizer, Effect},
+    session::check_slot::{CheckRun, CheckSlot},
     session::overlay::OverlayStack,
     session::workspace::Workspace,
     session::{Accounting, Session, Store},
@@ -329,7 +329,9 @@ pub struct SerialAuthorizer {
 impl Authorizer for SerialAuthorizer {
     fn authorize(&self, effect: Effect, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            if matches!(effect, Effect::Read) {
+            if matches!(effect, Effect::Read)
+                || (matches!(effect, Effect::ReadPath(_)) && !self.inner.has_read_deny_rules())
+            {
                 return Ok(());
             }
             let _turn = tokio::select! {
@@ -338,6 +340,29 @@ impl Authorizer for SerialAuthorizer {
             };
             self.inner.authorize(effect, cancel).await
         })
+    }
+
+    fn is_denied(&self, effect: &Effect) -> bool {
+        self.inner.is_denied(effect)
+    }
+
+    fn blocks_walk_entry(&self, effect: &Effect) -> bool {
+        self.inner.blocks_walk_entry(effect)
+    }
+
+    fn policy_rule_decision(
+        &self,
+        effect: &Effect,
+    ) -> crate::safety::permission::policy::RuleDecision {
+        self.inner.policy_rule_decision(effect)
+    }
+
+    fn has_read_deny_rules(&self) -> bool {
+        self.inner.has_read_deny_rules()
+    }
+
+    fn note_policy_refusal(&self) {
+        self.inner.note_policy_refusal();
     }
 }
 
@@ -753,7 +778,7 @@ impl ToolExecutor for ScopedTools {
             definitions.push(crate::agents::regression::definition());
         }
         if let Some(check) = &self.check {
-            definitions.push(crate::agents::check_slot::definition(check.slot.command()));
+            definitions.push(crate::session::check_slot::definition(check.slot.command()));
         }
         definitions
     }
@@ -872,7 +897,9 @@ impl Exit {
                 crate::engine::agent::Stop::Stalled(_) => Self::Stalled,
             },
             Err(Error::Cancelled) => Self::Interrupted,
-            Err(Error::Approval(text)) => Self::ApprovalDenied(text.clone()),
+            Err(Error::Approval(text) | Error::Denied(text) | Error::Unattended(text)) => {
+                Self::ApprovalDenied(text.clone())
+            }
             Err(err) => Self::Error(err.to_string()),
         }
     }
@@ -1429,16 +1456,25 @@ impl AgentHub {
             ),
             None => (self.root.clone(), self.workspace.clone(), None),
         };
+        let effective_authorizer: Arc<dyn Authorizer> =
+            match (&request.authorizer, &request.worktree) {
+                (Some(auth), _) => auth.clone(),
+                (None, Some((wt_root, _))) => {
+                    Arc::new(crate::safety::permission::WorktreeAuthorizer {
+                        inner: self.authorizer.clone(),
+                        wt_root: wt_root.clone(),
+                        main_root: self.root.clone(),
+                    })
+                }
+                (None, None) => self.authorizer.clone(),
+            };
         let built = self
             .scoped_tools(
                 &kind,
                 &root,
                 workspace,
                 progress.clone(),
-                request
-                    .authorizer
-                    .clone()
-                    .unwrap_or_else(|| self.authorizer.clone()),
+                effective_authorizer,
                 request.claims.clone(),
                 request.scope.clone(),
                 request.overlay.clone(),
@@ -1645,9 +1681,13 @@ impl WithSubAgent {
                     failed: false,
                     ..Default::default()
                 }),
-                Err(err @ (Error::Approval(_) | Error::Cancelled | Error::Uncertain(_))) => {
-                    Err(err)
-                }
+                Err(
+                    err @ (Error::Approval(_)
+                    | Error::Denied(_)
+                    | Error::Unattended(_)
+                    | Error::Cancelled
+                    | Error::Uncertain(_)),
+                ) => Err(err),
                 Err(err) => failed(err.to_string()),
             };
         }
@@ -1740,7 +1780,13 @@ impl WithSubAgent {
                 failed: false,
                 ..Default::default()
             }),
-            Err(err @ (Error::Approval(_) | Error::Cancelled | Error::Uncertain(_))) => Err(err),
+            Err(
+                err @ (Error::Approval(_)
+                | Error::Denied(_)
+                | Error::Unattended(_)
+                | Error::Cancelled
+                | Error::Uncertain(_)),
+            ) => Err(err),
             Err(err) => failed(err.to_string()),
         }
     }
@@ -1753,7 +1799,7 @@ impl ToolExecutor for WithSubAgent {
             name: "agent".into(),
             description: format!(
                 "Delegate a self-contained subtask to a sub-agent (at most {} model calls). Types: {}. \
-                 Editing types share your approvals and checkpoint; read-only types never edit. It sees nothing of this conversation: give full context in prompt. \
+                 Editing types share your approvals and checkpoint; read-only types (explore, plan) have file/search tools plus web_fetch/web_search, and do not have shell or mcp (call shell/mcp directly yourself). It sees nothing of this conversation: give full context in prompt. \
                  worktree=<branch>: an editing agent works in a worktree made with the worktree tool. background=true returns an id at once \
                  (editing types get their own git worktree; you are notified when it ends; see agent_control). \
                  Result header: [exit, steps, truncated]; answers over 6 KB are cut (full text saved, path given). \

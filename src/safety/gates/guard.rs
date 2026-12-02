@@ -24,20 +24,6 @@ use crate::{
 };
 
 const RAPID_WINDOW: Duration = Duration::from_secs(30);
-const IDEMPOTENT: &[&str] = &["read", "grep", "glob", "repo_map", "web_fetch"];
-/// Exempt from loop detection: reading the same file again is not a loop.
-const LOOP_EXEMPT: &[&str] = &[
-    "read",
-    "glob",
-    "grep",
-    "repo_map",
-    "web_fetch",
-    "web_search",
-    "skill",
-    "todo",
-    "ask_user",
-    "memory",
-];
 
 const CALL_WINDOW: usize = 14;
 const CALL_THRESHOLD: usize = 10;
@@ -165,7 +151,7 @@ impl ToolGuard {
             ));
         }
         let repeats = state.idempotent_repeats.get(sig).copied().unwrap_or(0);
-        if IDEMPOTENT.contains(&name) && repeats >= 5 {
+        if crate::tools::meta::idempotent_probe(name) && repeats >= 5 {
             return Err("[guardrail] this read returned the same result 5 times; it is blocked. Use what you already have.".into());
         }
         Ok(if rapid >= 3 {
@@ -178,7 +164,7 @@ impl ToolGuard {
             Some(format!(
                 "[guardrail] {name} keeps failing; check whether you need to adjust."
             ))
-        } else if IDEMPOTENT.contains(&name) && repeats >= 2 {
+        } else if crate::tools::meta::idempotent_probe(name) && repeats >= 2 {
             Some(
                 "[guardrail] this call keeps returning the same result; repeating it is pointless."
                     .into(),
@@ -295,7 +281,7 @@ impl TurnHook for ToolGuard {
             }
             Ok(None) => {}
         }
-        if LOOP_EXEMPT.contains(&name) {
+        if crate::tools::meta::loop_exempt(name) {
             return None;
         }
         state.calls.push_back(sig.1);
@@ -349,7 +335,7 @@ impl TurnHook for ToolGuard {
             state.recent_failures.retain(|(_, tool)| tool != group);
             state.exact_failures.remove(&sig);
             state.tool_failures.insert(group.to_owned(), 0);
-            if IDEMPOTENT.contains(&name) {
+            if crate::tools::meta::idempotent_probe(name) {
                 let result = hash(&output.content);
                 if state.idempotent_result.get(&sig) == Some(&result) {
                     *state.idempotent_repeats.entry(sig.clone()).or_default() += 1;
@@ -374,7 +360,7 @@ impl TurnHook for ToolGuard {
                 }
             }
         }
-        if !LOOP_EXEMPT.contains(&name) && !output.content.trim().is_empty() {
+        if !crate::tools::meta::loop_exempt(name) && !output.content.trim().is_empty() {
             let digest = hash(
                 output
                     .content
@@ -434,8 +420,9 @@ impl TurnHook for PolicyGuard {
                     || reason.starts_with("blocked")
                     || reason.contains("policy") =>
             {
+                self.permissions.note_refusal();
                 Some(format!(
-                    "[permission] {} was refused: {reason}. Do not retry it; choose a safer approach or ask the user.",
+                    "[permission] {} was refused: {reason}. Do not retry it or wrap it in a script; choose a safer approach or ask the user.",
                     effect.describe()
                 ))
             }

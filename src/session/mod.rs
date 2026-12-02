@@ -1,5 +1,6 @@
 //! Sessions and recovery: the versioned session store, file checkpoints, git snapshots, and the cost ledger.
 
+pub mod check_slot;
 pub mod history;
 mod journal;
 pub mod merge;
@@ -184,6 +185,8 @@ pub struct Session {
     pub compactions: u32,
     #[serde(default)]
     pub task_failures: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub task_sticky_failure: bool,
     /// The session's name in history lists (at most 60 characters): the first real
     /// request, then a title the model gave it, or the name the user chose.
     #[serde(default)]
@@ -265,6 +268,7 @@ impl Session {
             current_checkpoint: None,
             compactions: 0,
             task_failures: 0,
+            task_sticky_failure: false,
             title: None,
             title_source: TitleSource::Prompt,
             task_model: None,
@@ -633,12 +637,32 @@ fn low_signal(text: &str) -> bool {
         )
 }
 
+/// Strips scheme and query/fragment noise from inline URLs when deriving a short title.
+fn clean_url_token(word: &str) -> String {
+    let rest = word
+        .strip_prefix("https://")
+        .or_else(|| word.strip_prefix("http://"));
+    let Some(rest) = rest else {
+        return word.to_owned();
+    };
+    let clean = rest.split(['?', '#']).next().unwrap_or(rest);
+    clean.trim_end_matches('/').to_owned()
+}
+
 /// One-line title of at most `TITLE_CHARS` characters, or `None` for low-signal text.
 pub fn title_from(text: &str) -> Option<String> {
     if synthetic(text) || low_signal(text) {
         return None;
     }
-    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(clean_url_token)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.is_empty() {
+        return None;
+    }
+    let line = words.join(" ");
     let mut title: String = line.chars().take(TITLE_CHARS).collect();
     if line.chars().count() > TITLE_CHARS {
         title.pop();
@@ -886,9 +910,10 @@ impl Store {
             .collect();
         for entry in std::fs::read_dir(self.root.join("archives"))?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if name.len() > 32
-                && valid_id(&name[..32])
-                && !known.contains(&name[..32])
+            if let Some(prefix) = name.get(..32)
+                && name.as_bytes().get(32) == Some(&b'-')
+                && valid_id(prefix)
+                && !known.contains(prefix)
                 && age(&entry.path()) >= ORPHAN_AGE
                 && std::fs::remove_file(entry.path()).is_ok()
             {

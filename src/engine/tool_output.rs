@@ -30,14 +30,6 @@ const PROTECT_RECENT_RESULTS: usize = 4;
 const DEDUPE_MIN_BYTES: usize = 512;
 const DEDUPE_MIN_SAVED_TOKENS: usize = 2_000;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
-/// Interactive and plan state the model must keep seeing.
-const EXEMPT: &[&str] = &[
-    "question",
-    "ask_user",
-    "todo",
-    "plan_mode",
-    "exit_plan_mode",
-];
 const MASKED_PREFIX: &str = "[tool output masked:";
 const DEDUPED_PREFIX: &str = "[same content as the later result of call";
 
@@ -127,7 +119,8 @@ impl OutputPolicy {
             .collect();
         let name_of = |id: &str| names.get(id).map_or("tool", String::as_str).to_owned();
         let exempt = |name: &str| {
-            EXEMPT.contains(&name) || name.split("__").any(|part| EXEMPT.contains(&part))
+            crate::tools::meta::keep_in_context(name)
+                || name.split("__").any(crate::tools::meta::keep_in_context)
         };
         let maskable = |content: &str| {
             content.len() > 100
@@ -237,14 +230,18 @@ impl OutputPolicy {
                             .map(|b| format!("{b:02x}"))
                             .collect::<String>()
                     ));
-                    if std::fs::write(&file, content.as_bytes()).is_err() {
+                    let mut bytes = content.as_bytes().to_vec();
+                    if !bytes.ends_with(b"\n") {
+                        bytes.push(b'\n');
+                    }
+                    if std::fs::write(&file, &bytes).is_err() {
                         continue;
                     }
                     let estimate = text_tokens(content);
                     saved += estimate;
                     masked += 1;
                     *content = format!(
-                        "{MASKED_PREFIX} {name} result, ~{estimate} tokens, saved to {}; view it with the shell if it is needed again]",
+                        "{MASKED_PREFIX} {name} result, ~{estimate} tokens, saved to {}; read it with the read tool (offset and limit) if it is needed again]",
                         crate::paths::display(&file)
                     );
                 }
@@ -386,7 +383,7 @@ mod tests {
         assert!(notice.contains("moved to disk"), "{notice}");
         assert!(content(&messages[1]).starts_with(MASKED_PREFIX));
         let file = content(&messages[1]).split("saved to ").nth(1).unwrap();
-        let file = file.split("; view").next().unwrap();
+        let file = file.split("; ").next().unwrap();
         assert!(std::fs::read_to_string(file).unwrap().starts_with("0data"));
         assert_eq!(content(&messages[9]), "answer ".repeat(100));
         assert!(

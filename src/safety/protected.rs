@@ -9,6 +9,17 @@ use std::{
 };
 
 static PROTECTED: RwLock<Vec<String>> = RwLock::new(Vec::new());
+static ACTIVE_SESSION_SCOPE: RwLock<String> = RwLock::new(String::new());
+
+/// Records the foreground session's ID so `<data_dir>/tool-outputs/shell/<session>/<id>.log`
+/// may be read back by the active session and its sub-agents, while logs of other sessions stay off limits.
+pub fn set_active_session_scope(scope: &str) {
+    if !scope.is_empty()
+        && let Ok(mut slot) = ACTIVE_SESSION_SCOPE.write()
+    {
+        scope.clone_into(&mut slot);
+    }
+}
 
 /// Keeps every tool out of `dir` from now on.
 pub fn protect(dir: &Path) {
@@ -29,6 +40,86 @@ pub fn is_protected(path: &Path) -> bool {
             .iter()
             .any(|dir| path == *dir || path.starts_with(&format!("{dir}/")))
     })
+}
+
+/// Whether `path` is protected when accessed from `workspace_root`:
+/// a cove-managed git worktree (`<data_dir>/worktrees/...`) or check slot
+/// (`<data_dir>/check-slots/...`) may access files inside its own `workspace_root`, while
+/// `<data_dir>` configuration, sessions, keys and other worktrees stay completely off limits.
+pub fn is_protected_in(workspace_root: &Path, path: &Path) -> bool {
+    let root_key = crate::paths::key(workspace_root);
+    let path_key = crate::paths::key(path);
+    PROTECTED.read().is_ok_and(|protected| {
+        protected.iter().any(|dir| {
+            let under_dir = path_key == *dir || path_key.starts_with(&format!("{dir}/"));
+            if !under_dir {
+                return false;
+            }
+            let isolated_workspace = (root_key.starts_with(&format!("{dir}/worktrees/"))
+                || root_key.starts_with(&format!("{dir}/check-slots/"))
+                || root_key.starts_with(&format!("{dir}/race/")))
+                && (path_key == root_key || path_key.starts_with(&format!("{root_key}/")));
+            !isolated_workspace
+        })
+    })
+}
+
+/// Whether `path` is one of cove's own spilled tool-output regular files for the active
+/// session (`<data_dir>/tool-outputs/output_<16hex>_*.txt` or
+/// `<data_dir>/tool-outputs/shell/<active_or_local_scope>/<digits>.log`).
+/// Directories and other sessions' shell logs are never readable.
+pub fn is_readable_tool_output_for(path: &Path, local_scope: Option<&str>) -> bool {
+    let key = crate::paths::key(path);
+    let active = ACTIVE_SESSION_SCOPE
+        .read()
+        .ok()
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let local = local_scope.map(str::to_ascii_lowercase).unwrap_or_default();
+    PROTECTED.read().is_ok_and(|protected| {
+        protected.iter().any(|dir| {
+            let prefix = format!("{dir}/tool-outputs/");
+            let Some(rest) = key.strip_prefix(&prefix) else {
+                return false;
+            };
+            // Case 1: content-addressed spill file directly under `tool-outputs/`:
+            // `output_<16 hex chars>_<tool>.txt` (no subdirectories).
+            if !rest.contains('/') {
+                return is_spilled_output_filename(rest);
+            }
+            // Case 2: active session or current sub-agent shell log:
+            // `shell/<scope>/<digits>.log`.
+            if let Some(after_shell) = rest.strip_prefix("shell/")
+                && let Some((scope, file)) = after_shell.split_once('/')
+                && !file.contains('/')
+                && !scope.is_empty()
+                && ((scope == active && !active.is_empty())
+                    || (scope == local && !local.is_empty()))
+            {
+                return file.strip_suffix(".log").is_some_and(|stem| {
+                    !stem.is_empty() && stem.chars().all(|c| c.is_ascii_digit())
+                });
+            }
+            false
+        })
+    })
+}
+
+fn is_spilled_output_filename(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("output_") else {
+        return false;
+    };
+    let Some(stem) = rest.strip_suffix(".txt") else {
+        return false;
+    };
+    let Some((hash_hex, suffix)) = stem.split_once('_') else {
+        return false;
+    };
+    !suffix.is_empty() && hash_hex.len() == 16 && hash_hex.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+pub fn is_readable_tool_output(path: &Path) -> bool {
+    is_readable_tool_output_for(path, None)
 }
 
 /// The protected directories below `root`, relative with `/` separators (for the

@@ -240,7 +240,9 @@ impl Workflow {
             list("决策", &args.decisions),
             list("检查", &args.checks)
         );
-        let answer = input.answer(question, cancel).await?;
+        let answer = input
+            .ask_prompt(crate::domain::Prompt::line(question), cancel)
+            .await?;
         let (session_id, request) = self
             .state
             .lock()

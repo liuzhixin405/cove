@@ -319,7 +319,12 @@ pub async fn decide(
                 crate::engine::estimate::factor(hub.store.root()),
                 hub.settings.prices,
             );
-            let answer = input.answer(question, cancel).await?;
+            let answer = input
+                .ask_prompt(
+                    crate::domain::Prompt::confirm(question, &['1', '2', '3']),
+                    cancel,
+                )
+                .await?;
             Ok(choice(&answer))
         }
         None if matches!(hub.permission, Mode::Auto | Mode::Bypass) => Ok(Decision::Run),
@@ -543,13 +548,17 @@ impl Merger<'_> {
         if expected == Some(content) {
             return Ok(());
         }
-        if let Some(parent) = target.parent()
-            && !parent.exists()
-        {
-            // Recorded in the checkpoint, so /undo removes the new directories too.
-            self.hub.workspace.create_dirs(parent)?;
-            if !parent.canonicalize()?.starts_with(&self.hub.root) {
-                return Err(Error::Tool("parent directory left the workspace".into()));
+        if let Some(parent) = target.parent() {
+            if !parent.exists() {
+                // Recorded in the checkpoint, so /undo removes the new directories too.
+                self.hub.workspace.create_dirs(parent)?;
+            } else {
+                let real = parent.canonicalize()?;
+                if !real.starts_with(&self.hub.root)
+                    || crate::safety::protected::is_protected_in(&self.hub.root, &real)
+                {
+                    return Err(Error::Tool("parent directory left the workspace".into()));
+                }
             }
         }
         self.hub.workspace.replace_bytes(target, expected, content)

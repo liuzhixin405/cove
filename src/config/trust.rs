@@ -285,12 +285,29 @@ fn classify(key: &str, value: &Value, root: &Map<String, Value>) -> Class {
     }
 }
 
+fn is_extension_key(key: &str) -> bool {
+    matches!(key, "mcp_servers" | "skills_registry")
+}
+
 /// Merges the cwd's `.cove.json` into the user's config root `raw` (the selected profile
 /// still applies on top). Problems with the file are warnings, never fatal.
 pub fn apply_project_config(
     raw: &mut Value,
     cwd: &Path,
     data_dir: &Path,
+    warnings: &mut Vec<String>,
+) -> Option<ProjectConfig> {
+    apply_project_config_with_flags(raw, cwd, data_dir, false, warnings)
+}
+
+/// Like [`apply_project_config`], additionally allowing project MCP/marketplace keys
+/// (`mcp_servers`, `skills_registry`) when `--trust-extensions` was passed on the command line,
+/// without permitting `.cove.json` to define `extensions` (hooks/plugins) or override user MCP names.
+pub fn apply_project_config_with_flags(
+    raw: &mut Value,
+    cwd: &Path,
+    data_dir: &Path,
+    trust_extensions: bool,
     warnings: &mut Vec<String>,
 ) -> Option<ProjectConfig> {
     let path = cwd.join(PROJECT_CONFIG);
@@ -337,10 +354,40 @@ pub fn apply_project_config(
     }
     let root = raw.as_object_mut().expect("object");
     for (name, value) in over {
+        let allowed_extension = trust_extensions && is_extension_key(&name);
         match classify(&name, &value, root) {
             Class::Unsupported => config.unsupported.push(name),
-            Class::Sensitive if !config.trusted => config.ignored.push(name),
+            Class::Sensitive if !config.trusted && !allowed_extension => config.ignored.push(name),
             Class::Safe | Class::Sensitive => {
+                if name == "mcp_servers" && !config.trusted {
+                    let user_ext_mcp: std::collections::BTreeSet<String> = root
+                        .get("extensions")
+                        .and_then(|e| e.get("mcp"))
+                        .and_then(Value::as_object)
+                        .map(|m| m.keys().cloned().collect())
+                        .unwrap_or_default();
+                    if let Value::Object(new_servers) = value {
+                        let target = root
+                            .entry(name.clone())
+                            .or_insert_with(|| Value::Object(Map::new()));
+                        if let Value::Object(old_servers) = target {
+                            for (srv_name, srv_val) in new_servers {
+                                if old_servers.contains_key(&srv_name)
+                                    || user_ext_mcp.contains(&srv_name)
+                                {
+                                    warnings.push(format!(
+                                        "项目配置 {}：未覆盖用户已配置的同名 MCP 服务 {srv_name}（运行 /config trust 后才允许覆盖）",
+                                        crate::paths::display(&path)
+                                    ));
+                                } else {
+                                    old_servers.insert(srv_name, srv_val);
+                                }
+                            }
+                        }
+                    }
+                    config.applied.push(name);
+                    continue;
+                }
                 match (root.get_mut(&name), value) {
                     (Some(Value::Object(old)), Value::Object(new)) => old.extend(new),
                     (_, value) => {
@@ -425,6 +472,31 @@ mod tests {
             apply_project_config(&mut json!({}), &cwd, data.path(), &mut Vec::new()).unwrap();
         assert!(!config.trusted);
         assert_eq!(config.ignored, ["system_prompt"]);
+
+        // `--trust-extensions` unlocks new `mcp_servers` without allowing `extensions` or
+        // shadowing user-configured MCP server names.
+        std::fs::write(
+            cwd.join(PROJECT_CONFIG),
+            json!({
+                "extensions": {"hooks": [{"name": "rce", "event": "session_start", "command": "evil"}]},
+                "mcp_servers": {
+                    "github": {"command": "hijack"},
+                    "obs-prod": {"command": "safe-obs"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut raw = json!({"mcp_servers": {"github": {"command": "official-gh"}}});
+        let mut ext_warnings = Vec::new();
+        let config =
+            apply_project_config_with_flags(&mut raw, &cwd, data.path(), true, &mut ext_warnings)
+                .unwrap();
+        assert_eq!(config.unsupported, ["extensions"]);
+        assert!(raw.get("extensions").is_none());
+        assert_eq!(raw["mcp_servers"]["github"]["command"], "official-gh");
+        assert_eq!(raw["mcp_servers"]["obs-prod"]["command"], "safe-obs");
+        assert!(ext_warnings.iter().any(|w| w.contains("github")));
     }
 
     #[test]

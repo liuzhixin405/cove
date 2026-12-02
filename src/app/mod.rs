@@ -28,7 +28,7 @@ use crate::{
     extensions::mcp::{Mcp, McpArgs},
     extensions::{Catalog, HookEvent, Registry},
     memory::store::Memory,
-    safety::permission::{Authorizer, Effect, LocalAuthorizer, Mode, Permissions},
+    safety::permission::{Authorizer, Effect, Permissions},
     safety::verify::{Outcome, Verifier},
     session::workspace::Workspace,
     session::{CallState, Lease, Session, SessionPersistence, State, Store},
@@ -51,11 +51,10 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         input: input.clone(),
     }));
     let store = Store::open(&settings.data_dir)?;
-    // Started in the home directory (or with the data directory inside the project):
-    // the data directory stays out of every tool's reach.
-    if store.root().starts_with(settings.cwd.canonicalize()?) {
-        crate::safety::protected::protect(store.root());
-    }
+    // Always keep cove's own data directory (configuration, keys, sessions) out of
+    // every tool's reach, including cross-directory reads outside the workspace.
+    crate::safety::protected::protect(store.root());
+    crate::safety::protected::protect(&settings.data_dir);
     if let Some(what) = crate::safety::protected::too_wide(&settings.cwd) {
         let what = match what {
             "a filesystem root" => "文件系统根目录",
@@ -233,9 +232,8 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     let readonly: Arc<dyn ToolExecutor> = Arc::new(AllowedTools {
         inner: Arc::new(LocalTools::new(
             settings.cwd.clone(),
-            Arc::new(LocalAuthorizer {
-                mode: Mode::Readonly,
-                input: None,
+            Arc::new(crate::safety::permission::ReadonlyAuthorizer {
+                parent: authorizer.clone(),
             }),
         )?),
         allowed: READ_TOOLS,
@@ -306,6 +304,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             prices: settings.prices,
         },
     )?
+    .mark_foreground()
     .with_stall_rounds(settings.stall_rounds)
     .with_work_tree(sessions.snapshots.clone().map(
         |snapshots| -> Arc<dyn crate::engine::progress::WorkTree> {
@@ -321,6 +320,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             .map(|verifier| -> Arc<dyn Verifier> { verifier }),
     )
     .with_review(gates.review.clone())
+    .with_skip_checks(Some(crate::app::console::skip_checks_signal()))
     .with_ledger(ledger)
     .with_project_context(Some(project_context))
     .with_turn_note(Some(Arc::new(crate::engine::prompt::GitNote::new(
@@ -769,7 +769,10 @@ impl Application {
         let here =
             crate::paths::display(&crate::engine::prompt::git_root(cwd).unwrap_or(cwd.clone()));
         let reply = input
-            .answer(question(candidate, &here), CancellationToken::new())
+            .ask_prompt(
+                crate::domain::Prompt::line(question(candidate, &here)),
+                CancellationToken::new(),
+            )
             .await;
         let reply = reply.ok().map_or(Reply::Later, |text| answer(&text));
         let mut typed = None;
@@ -1131,7 +1134,7 @@ impl Application {
             if !matches!(call.state, CallState::Executing | CallState::Uncertain) {
                 continue;
             }
-            let replayable = matches!(call.name.as_str(), "question" | "todo")
+            let replayable = crate::tools::meta::replay_on_interrupt(&call.name)
                 || (ToolExecutor::concurrent(self.tools.as_ref(), &call.name, &call.input)
                     && !ToolExecutor::metered(self.tools.as_ref(), &call.name));
             if replayable {
@@ -1157,8 +1160,7 @@ impl Application {
                     call.result = Some(ToolOutput {
                         content: "The previous process stopped right after this edit; the file holds the intended content.".into(),
                         failed: false,
-                        images: Vec::new(),
-                        refused: false,
+                        ..Default::default()
                     });
                     changed = true;
                 }
@@ -1189,8 +1191,7 @@ impl Application {
                     call.name
                 ),
                 failed: true,
-                images: Vec::new(),
-                refused: false,
+                ..Default::default()
             });
             changed = true;
         }
@@ -1218,8 +1219,7 @@ impl Application {
             call.result = Some(ToolOutput {
                 content: text,
                 failed: true,
-                images: Vec::new(),
-                refused: false,
+                ..Default::default()
             });
         }
         self.session.finish_batch()?;
@@ -1331,7 +1331,7 @@ impl Application {
                 "自动验证仍未通过，任务尚未完成；可让模型继续修复，或用 /diff 查看改动".into(),
             ));
         }
-        if report.tools_failed > 0 && self.settings.one_shot {
+        if report.unrecovered_tool_failure && self.settings.one_shot {
             return Err(Error::Tool(format!(
                 "任务过程中有 {} 个工具调用失败，最终结果仍需核对；可用 /doctor trace 查看失败记录，或 /expand <n> 查看工具输出",
                 report.tools_failed
@@ -1666,8 +1666,9 @@ impl Application {
                     call.state = CallState::Planned;
                 } else {
                     call.state = CallState::Finished;
-                    call.result = Some(ToolOutput { content: "Operator confirmed execution, but no original output/exit code was recovered. Inspect the effects; this is NOT verification evidence. Do not blindly repeat the operation.".into(), failed: true, images: Vec::new(), refused: false });
+                    call.result = Some(ToolOutput { content: "Operator confirmed execution, but no original output/exit code was recovered. Inspect the effects; this is NOT verification evidence. Do not blindly repeat the operation.".into(), failed: true, ..Default::default() });
                     self.session.task_failures += 1;
+                    self.session.task_sticky_failure = true;
                 }
                 self.store.save(&self.session)?;
                 print_text(

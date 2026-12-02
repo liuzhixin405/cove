@@ -219,7 +219,9 @@ async fn step(
     timeout: Duration,
 ) -> std::result::Result<(), (Status, String)> {
     let unverified = |err: Error| match err {
-        Error::Approval(reason) => (Status::Unverified, format!("safety: {reason}")),
+        Error::Approval(reason) | Error::Denied(reason) | Error::Unattended(reason) => {
+            (Status::Unverified, format!("safety: {reason}"))
+        }
         Error::Cancelled => (Status::Unverified, "cancelled".into()),
         other => (Status::Unverified, other.to_string()),
     };

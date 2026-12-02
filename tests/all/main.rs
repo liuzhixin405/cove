@@ -4,6 +4,7 @@
 mod common;
 
 mod agents;
+mod arch;
 mod cli;
 // Not `mod core`: that would shadow the `core` crate at this root.
 #[path = "core.rs"]

@@ -157,6 +157,14 @@ pub struct ReviewRecord {
 
 #[derive(Default)]
 struct EvidenceState {
+    /// Monotonic counter incremented once per `begin_task` (tracks task boundaries).
+    task_seq: u64,
+    /// Monotonic generation bumped at task start and on every check-invalidating change.
+    epoch: u64,
+    /// Background shell commands in flight: `job_id -> (epoch_at_start, normalized_command)`.
+    in_flight: std::collections::HashMap<u32, (u64, String)>,
+    /// Current user request of the active task, shared with pre-commit reviews.
+    request: String,
     /// Shell lines that succeeded after the last change that could affect them.
     passed: HashSet<String>,
     /// A non-read-only tool succeeded this task.
@@ -183,21 +191,71 @@ pub struct Evidence {
 /// Trees whose passed checks are kept; the oldest goes first.
 const TREES_KEPT: usize = 16;
 
-/// Tools that never change anything.
-pub const READ_ONLY_TOOLS: &[&str] = &[
-    "read",
-    "glob",
-    "grep",
-    "repo_map",
-    "web_fetch",
-    "web_search",
-    "skill",
-    "todo",
-    "ask_user",
-    "plan_mode",
-    // Lists, reads or stops cove's own background commands; changes no file.
-    "shell_task",
-];
+fn is_simple_cargo_subset(command: &str) -> bool {
+    if command.contains(['&', ';', '|', '>', '<', '\n', '`', '$']) {
+        return false;
+    }
+    let words: Vec<&str> = command.split_whitespace().collect();
+    match words.as_slice() {
+        ["cargo", "check"] | ["cargo", "check", "--all-targets"] => true,
+        ["cargo", "test", "--lib", filter] => !filter.starts_with('-'),
+        ["cargo", "test", rest @ ..]
+            if !rest.is_empty()
+                && rest
+                    .chunks(2)
+                    .all(|pair| matches!(pair, ["--test", name] if !name.starts_with('-'))) =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn command_covered(passed: &HashSet<String>, command: &str) -> bool {
+    let command = normalize_command(command);
+    passed.contains(&command) || (is_simple_cargo_subset(&command) && passed.contains("cargo test"))
+}
+
+pub(crate) fn shell_may_change_files(command: &str) -> bool {
+    let dialect = Dialect::for_command(command);
+    (!classify::auto_approvable(command, dialect)
+        && !classify::local_git(command, dialect)
+        && !classify::remote_git(command, dialect))
+        || classify::may_rewrite_sources(command, dialect)
+}
+
+fn shell_outcome(output: &ToolOutput) -> (bool, Option<u32>) {
+    if let Some(crate::tools::ToolResultMeta::Shell {
+        exit_code,
+        timed_out,
+        stalled,
+        background_id,
+    }) = &output.meta
+    {
+        if exit_code.is_none() && background_id.is_some() {
+            return (false, *background_id);
+        }
+        return (
+            !output.failed && *exit_code == Some(0) && !*timed_out && !*stalled,
+            None,
+        );
+    }
+    if let Some(rest) = output.content.strip_prefix("[background #")
+        && let Some(id) = rest
+            .split(']')
+            .next()
+            .and_then(|digits| digits.parse::<u32>().ok())
+    {
+        return (false, Some(id));
+    }
+    (
+        !output.failed
+            && output
+                .content
+                .starts_with("exit_code=Some(0) timed_out=false"),
+        None,
+    )
+}
 
 impl Evidence {
     fn with<T>(&self, f: impl FnOnce(&mut EvidenceState) -> T) -> Option<T> {
@@ -205,12 +263,47 @@ impl Evidence {
     }
 
     pub fn reset(&self) {
-        self.with(|state| *state = EvidenceState::default());
+        self.begin_task("");
+    }
+
+    pub fn begin_task(&self, request: &str) {
+        self.with(|state| {
+            let next_task = state.task_seq.wrapping_add(1);
+            let next_epoch = state.epoch.wrapping_add(1);
+            *state = EvidenceState {
+                task_seq: next_task,
+                epoch: next_epoch,
+                request: request.to_owned(),
+                ..Default::default()
+            };
+        });
+    }
+
+    pub fn task_seq(&self) -> u64 {
+        self.with(|state| state.task_seq).unwrap_or(0)
+    }
+
+    pub fn request(&self) -> Option<String> {
+        self.with(|state| {
+            let text = state.request.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        })
+        .flatten()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.with(|state| state.epoch).unwrap_or(0)
     }
 
     pub fn passed(&self, command: &str) -> bool {
-        self.with(|state| state.passed.contains(&normalize_command(command)))
-            .unwrap_or(false)
+        self.with(|state| {
+            !state
+                .in_flight
+                .values()
+                .any(|(_, cmd)| shell_may_change_files(cmd))
+                && command_covered(&state.passed, command)
+        })
+        .unwrap_or(false)
     }
 
     /// A gate check passed; it stays valid until a later change, like a model-run check.
@@ -218,11 +311,34 @@ impl Evidence {
         self.with(|state| state.passed.insert(normalize_command(command)));
     }
 
+    /// Copies all currently valid `state.passed` checks into `by_tree[tree]` so a
+    /// full `cargo test` run by the model remains available to a later commit task
+    /// even when turn-end verification only asked for a scoped `--lib` command.
+    pub fn snapshot_tree_passes(&self, tree: &str) {
+        let Some(current) = self.with(|state| {
+            if state
+                .in_flight
+                .values()
+                .any(|(_, cmd)| shell_may_change_files(cmd))
+            {
+                Vec::new()
+            } else {
+                state.passed.iter().cloned().collect()
+            }
+        }) else {
+            return;
+        };
+        for cmd in current {
+            self.record_tree_pass(tree, &cmd);
+        }
+    }
+
     /// `command` passed on the work tree whose content hashes to `tree`.
     pub fn record_tree_pass(&self, tree: &str, command: &str) {
         let Ok(mut trees) = self.by_tree.lock() else {
             return;
         };
+        let tree = tree.trim();
         let command = normalize_command(command);
         if let Some((_, passed)) = trees.iter_mut().find(|(known, _)| known == tree) {
             passed.insert(command);
@@ -236,11 +352,11 @@ impl Evidence {
 
     /// Whether `command` passed on content that hashes to `tree`, in any task.
     pub fn passed_at(&self, tree: &str, command: &str) -> bool {
-        let command = normalize_command(command);
+        let tree = tree.trim();
         self.by_tree.lock().is_ok_and(|trees| {
             trees
                 .iter()
-                .any(|(known, passed)| known == tree && passed.contains(&command))
+                .any(|(known, passed)| known == tree && command_covered(passed, command))
         })
     }
 
@@ -308,7 +424,7 @@ impl Evidence {
     /// Updates the evidence from one finished tool call.
     pub fn observe(&self, name: &str, input: &Value, output: &ToolOutput) {
         self.with(|state| {
-            if !output.failed && !READ_ONLY_TOOLS.contains(&name) {
+            if !output.failed && !crate::tools::meta::non_mutating_tool(name) {
                 state.did_work = true;
             }
             if name == "shell" {
@@ -326,18 +442,16 @@ impl Evidence {
                 // git bookkeeping (add/commit/tag) never touches the working tree, so
                 // it must not invalidate passing checks — or every commit in a row
                 // re-runs the whole verification suite for nothing.
-                let dialect = Dialect::for_command(&command);
-                let may_change_files = !classify::auto_approvable(&command, dialect)
-                    && !classify::local_git(&command, dialect)
-                    && !classify::remote_git(&command, dialect);
-                if may_change_files || classify::may_rewrite_sources(&command, dialect) {
+                if shell_may_change_files(&command) {
+                    state.epoch = state.epoch.wrapping_add(1);
                     state.passed.clear();
                     state.outcome = None;
                 }
-                let passed = !output.failed
-                    && output
-                        .content
-                        .starts_with("exit_code=Some(0) timed_out=false");
+                let (passed, background_id) = shell_outcome(output);
+                if let Some(id) = background_id {
+                    state.in_flight.insert(id, (state.epoch, command));
+                    return;
+                }
                 if passed {
                     state.passed.insert(command.clone());
                 } else {
@@ -352,9 +466,46 @@ impl Evidence {
                 }
                 return;
             }
-            if !READ_ONLY_TOOLS.contains(&name) {
+            if crate::tools::meta::invalidates_checks(name, input) {
+                state.epoch = state.epoch.wrapping_add(1);
                 state.passed.clear();
                 state.outcome = None;
+            }
+        });
+    }
+
+    /// Updates evidence when background shell command `id` finishes: only valid if no
+    /// check-invalidating change bumped `epoch` since `id` started.
+    pub fn observe_background(&self, id: u32, command: &str, output: &ToolOutput) {
+        self.with(|state| {
+            let command = normalize_command(command);
+            if command.is_empty() {
+                return;
+            }
+            let started = state.in_flight.remove(&id);
+            let epoch_matches = started.is_some_and(|(start_epoch, _)| start_epoch == state.epoch);
+            if shell_may_change_files(&command) {
+                state.epoch = state.epoch.wrapping_add(1);
+                state.passed.clear();
+                state.outcome = None;
+            }
+            let (passed, _) = shell_outcome(output);
+            if !output.failed {
+                state.did_work = true;
+            }
+            if epoch_matches {
+                if passed {
+                    state.passed.insert(command.clone());
+                } else {
+                    state.passed.remove(&command);
+                }
+            }
+            for action in git_actions(&command) {
+                state.git.push(GitEvent {
+                    action: action.into(),
+                    command: command.clone(),
+                    succeeded: passed,
+                });
             }
         });
     }
@@ -395,9 +546,9 @@ pub struct EvidenceHook(pub std::sync::Arc<Evidence>);
 impl TurnHook for EvidenceHook {
     fn task_note<'a>(
         &'a self,
-        _session: &'a crate::session::Session,
+        session: &'a crate::session::Session,
     ) -> futures_util::future::BoxFuture<'a, Option<String>> {
-        self.0.reset();
+        self.0.begin_task(&session.current_request);
         Box::pin(async { None })
     }
 
@@ -406,9 +557,8 @@ impl TurnHook for EvidenceHook {
         None
     }
 
-    fn background_finished(&self, command: &str, output: &ToolOutput) {
-        self.0
-            .observe("shell", &serde_json::json!({ "command": command }), output);
+    fn background_finished(&self, id: u32, command: &str, output: &ToolOutput) {
+        self.0.observe_background(id, command, output);
     }
 }
 
@@ -542,6 +692,7 @@ impl Assembly {
             None => (config.commit_review != Switch::Off).then(|| {
                 Arc::new(review::CommitReview::Builtin {
                     mode: config.commit_review,
+                    block: review_config.block,
                     reviewer: reviewer(&parts.background),
                 })
             }),
@@ -576,7 +727,9 @@ impl Assembly {
                         commit_review.clone(),
                         root.clone(),
                     )
-                    .with_progress(parts.progress.clone()),
+                    .with_progress(parts.progress.clone())
+                    .with_evidence(evidence.clone())
+                    .with_max_review_rounds(review_config.max_rounds),
                 )
             } else {
                 parts.tools.clone()
@@ -713,22 +866,88 @@ mod tests {
             &out("[background #1] Still running after 120s", false),
         );
         assert!(!evidence.passed("cargo test"));
-        hook.background_finished("cargo test", &out(ok, false));
+        hook.background_finished(1, "cargo test", &out(ok, false));
         assert!(evidence.passed("cargo test"));
-        // Looking at it or stopping another one neither invalidates nor counts as work.
+        assert!(evidence.passed("cargo test --lib foo::"));
+        assert!(evidence.passed("cargo check --all-targets"));
+        assert!(!evidence.passed("cargo test && ./e2e.sh"));
+        assert!(!evidence.passed("cargo test --all-features"));
+        // Looking at it or stopping another one neither invalidates nor counts as work,
+        // and asking the user a question does not either.
         let fresh = Evidence::default();
         for action in ["list", "output", "stop"] {
             let input = serde_json::json!({"action": action, "id": 2});
             hook.tool_note("shell_task", &input, &out("#2 stopped", false));
             fresh.observe("shell_task", &input, &out("#2 stopped", false));
         }
+        hook.tool_note(
+            "question",
+            &serde_json::json!({"questions":[]}),
+            &out("ans", false),
+        );
+        fresh.observe(
+            "question",
+            &serde_json::json!({"questions":[]}),
+            &out("ans", false),
+        );
         assert!(evidence.passed("cargo test"));
         assert!(!fresh.did_work());
+        hook.tool_note(
+            "shell",
+            &serde_json::json!({"command":"cargo test"}),
+            &out("[background #3] Still running after 120s", false),
+        );
         hook.background_finished(
+            3,
             "cargo test",
             &out("exit_code=Some(101) timed_out=false", true),
         );
         assert!(!evidence.passed("cargo test"));
+        // A background command started before an edit cannot revive evidence after the edit.
+        hook.tool_note(
+            "shell",
+            &serde_json::json!({"command":"cargo test"}),
+            &out("[background #4] Still running after 120s", false),
+        );
+        hook.tool_note(
+            "edit",
+            &serde_json::json!({"path":"src/lib.rs"}),
+            &out("Edited src/lib.rs: 1 replacement(s)", false),
+        );
+        hook.background_finished(4, "cargo test", &out(ok, false));
+        assert!(!evidence.passed("cargo test"));
+        // Nor can a stale background failure from an older epoch erase a fresh pass in the new epoch.
+        hook.tool_note(
+            "shell",
+            &serde_json::json!({"command":"cargo test"}),
+            &out("[background #5] Still running after 120s", false),
+        );
+        hook.tool_note(
+            "edit",
+            &serde_json::json!({"path":"src/lib.rs"}),
+            &out("Edited src/lib.rs: 1 replacement(s)", false),
+        );
+        hook.tool_note(
+            "shell",
+            &serde_json::json!({"command":"cargo test"}),
+            &out(ok, false),
+        );
+        assert!(evidence.passed("cargo test"));
+        hook.background_finished(
+            5,
+            "cargo test",
+            &out("exit_code=Some(101) timed_out=false", true),
+        );
+        assert!(evidence.passed("cargo test"));
+        // Non-auto-approvable verify scripts moving to background record their own pass
+        // when no intervening edits occurred, without self-invalidating via epoch bump.
+        hook.tool_note(
+            "shell",
+            &serde_json::json!({"command":"./verify.sh"}),
+            &out("[background #6] Still running after 120s", false),
+        );
+        hook.background_finished(6, "./verify.sh", &out(ok, false));
+        assert!(evidence.passed("./verify.sh"));
     }
 
     #[test]

@@ -208,7 +208,10 @@ impl Git {
         argv.stdin = self.stdin.clone();
         let output = run_argv(argv, cancel).await.map_err(|err| match err {
             Error::Cancelled => Error::Cancelled,
-            Error::Io(err) => Error::Tool(format!("找不到 git（{err}）；请安装 git 并加入 PATH")),
+            Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                Error::Tool(format!("找不到 git（{err}）；请安装 git 并加入 PATH"))
+            }
+            Error::Io(err) => Error::Tool(format!("运行 git {label} 失败：{err}")),
             other => other,
         })?;
         if output.timed_out {
@@ -288,7 +291,7 @@ impl Git {
         let mut command = std::process::Command::new("git");
         command
             .args(&self.args)
-            .current_dir(&self.dir)
+            .current_dir(crate::paths::plain(&self.dir))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());

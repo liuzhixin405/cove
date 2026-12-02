@@ -403,6 +403,29 @@ impl Authorizer for RemoteAuthorizer {
             result
         })
     }
+
+    fn is_denied(&self, effect: &Effect) -> bool {
+        self.inner.is_denied(effect)
+    }
+
+    fn blocks_walk_entry(&self, effect: &Effect) -> bool {
+        self.inner.blocks_walk_entry(effect)
+    }
+
+    fn policy_rule_decision(
+        &self,
+        effect: &Effect,
+    ) -> crate::safety::permission::policy::RuleDecision {
+        self.inner.policy_rule_decision(effect)
+    }
+
+    fn has_read_deny_rules(&self) -> bool {
+        self.inner.has_read_deny_rules()
+    }
+
+    fn note_policy_refusal(&self) {
+        self.inner.note_refusal();
+    }
 }
 
 /// Delivers remote steer messages into the running task.

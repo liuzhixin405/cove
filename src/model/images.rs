@@ -157,7 +157,7 @@ pub fn read_output(path: Option<&Path>) -> Option<ToolOutput> {
             ),
             failed: false,
             images: vec![part],
-            refused: false,
+            ..Default::default()
         },
         Err(err) => failed(err.to_string()),
     })

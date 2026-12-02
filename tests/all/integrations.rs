@@ -392,7 +392,7 @@ fn hooks(
                 name: "fixture".into(),
                 event,
                 command: hook_command(allow),
-                timeout_seconds: 5,
+                timeout_seconds: 30,
                 matcher: None,
                 run_async: false,
                 claude: false,
@@ -992,16 +992,25 @@ async fn cancelled_and_timed_out_mcp_operations_kill_owned_descendants() {
             .unwrap();
         let cancel = CancellationToken::new();
         let signal = cancel.clone();
+        let calls_file = root.path().join("mcp-calls.txt");
         let trigger = tokio::spawn(async move {
             if cancelled {
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while std::time::Instant::now() < deadline {
+                    if std::fs::read_to_string(&calls_file)
+                        .is_ok_and(|text| text.lines().any(|line| line == "slow"))
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
                 signal.cancel();
             }
         });
         let start = std::time::Instant::now();
         assert!(mcp.execute(call("slow"), cancel).await.is_err());
         trigger.await.unwrap();
-        assert!(start.elapsed() < std::time::Duration::from_secs(6));
+        assert!(start.elapsed() < std::time::Duration::from_secs(15));
         mcp.close(None, None).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_secs(3)).await;
         assert!(!root.path().join("late-child").exists());

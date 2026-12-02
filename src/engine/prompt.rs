@@ -88,7 +88,11 @@ pub fn instruction_files(cwd: &Path) -> (Vec<(PathBuf, String)>, bool) {
                 continue;
             }
             let is_rules = *name == crate::memory::rules::FILE;
-            let limit = if is_rules { RULES_LIMIT } else { INSTRUCTIONS_LIMIT };
+            let limit = if is_rules {
+                RULES_LIMIT
+            } else {
+                INSTRUCTIONS_LIMIT
+            };
             let used = if is_rules { rules_total } else { total };
             let room = limit.saturating_sub(used);
             if room == 0 {
@@ -201,8 +205,10 @@ pub fn outline(cwd: &Path) -> String {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     let mut walk = ignore::WalkBuilder::new(cwd);
     walk.hidden(false).follow_links(false).require_git(false);
-    walk.filter_entry(|entry| {
-        entry.file_name() != ".git" && !crate::safety::protected::is_protected(entry.path())
+    let root = cwd.to_path_buf();
+    walk.filter_entry(move |entry| {
+        entry.file_name() != ".git"
+            && !crate::safety::protected::is_protected_in(&root, entry.path())
     });
     for entry in walk.build().flatten().take(20_000) {
         if let Some(name) = entry
@@ -599,7 +605,9 @@ mod tests {
             .find(|(path, _)| path.ends_with("AGENTS.md"))
             .expect("AGENTS.md included");
         assert!(
-            agents.1.ends_with("[clipped at 32 KiB of instruction files]"),
+            agents
+                .1
+                .ends_with("[clipped at 32 KiB of instruction files]"),
             "{}",
             agents.1
         );

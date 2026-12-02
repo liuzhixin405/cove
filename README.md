@@ -59,6 +59,7 @@ cargo build --release --locked
 | 换行不发送 | Ctrl+Enter、Shift+Enter 或 Alt+Enter；终端分不出 Ctrl+Enter 时用 Ctrl+J |
 | 运行中补充要求 | 直接输入，下一步交给模型；开头加 `!` 立即打断当前回答 |
 | 停下当前任务 | 连按两次 Esc，或 Ctrl+C |
+| 跳过收尾检查 | 收尾自动验证或审查运行期间按 Ctrl+S |
 | 看任务进度和子代理 | Alt+M 打开或关闭任务面板 |
 | 接着上次做 | 输入 `继续`，或 `/continue` |
 | 看改了什么 | `/diff` |

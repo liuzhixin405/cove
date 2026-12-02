@@ -1,9 +1,11 @@
-//! The shared check slot of overlay plans: one persistent
-//! copy of the project's source files under `<data dir>/check-slots/<project hash>/`, where
-//! `overlay_check` (a compile check such as `cargo check`) runs on the main workspace plus
-//! an overlay item's layers. Only one check runs at a time, in this process and across
-//! cove processes; each run syncs only the files that changed since the last one, and the
-//! build output the command leaves in the slot stays there, so later checks are warm.
+//! Persistent isolated workspace mirror under `<data dir>/check-slots/<project hash>/`:
+//! used by overlay compile checks (`overlay_check`), baseline verification (`CommandVerifier`),
+//! and regression verification (`Regression`) so pre-change baseline runs never overwrite
+//! files in the user's real workspace.
+//!
+//! Only one check runs in a project's slot at a time (both in-process and across cove
+//! processes); each run syncs only files that changed since the last sync, keeping warm
+//! build caches (`target/`, `.pytest_cache/`, etc.) inside `<slot>/tree`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -19,7 +21,7 @@ use crate::{
     domain::{Error, Progress, Result, ToolDefinition},
     persist,
     safety::permission::{Authorizer, Effect},
-    session::overlay::{Content, OverlayStack, content_hash},
+    session::overlay::{Content, Overlay, OverlayStack, content_hash},
     tools::ToolOutput,
 };
 
@@ -37,6 +39,8 @@ struct SlotFile {
     hash: String,
     #[serde(default)]
     source: Option<(u64, u128)>,
+    #[serde(default)]
+    slot: Option<(u64, u128)>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -164,6 +168,101 @@ impl CheckSlot {
         sync_into(&self.root, &self.dir, stack, sources)
     }
 
+    /// Runs `command` inside `<slot>/tree` with `files` overridden to their baseline bytes
+    /// and `deleted` files hidden from the slot, leaving the real workspace completely untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_with_overrides(
+        &self,
+        files: &[(PathBuf, Vec<u8>)],
+        deleted: &[PathBuf],
+        command: &str,
+        limit: crate::process::Limit,
+        env: &[(&str, String)],
+        prepend_pythonpath: bool,
+        live_progress: Option<Arc<Progress>>,
+        cancel: CancellationToken,
+    ) -> Result<crate::process::CommandOutput> {
+        let _turn = tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            turn = self.queue.lock() => turn,
+        };
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|err| persist::io_context("create", &self.dir, err))?;
+        let lock_path = self.dir.join(LOCK);
+        let _lock = tokio::select! {
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            lock = persist::try_lock_async(&lock_path, crate::process::WATCHED_TOTAL, |err| {
+                Error::Tool(format!("the check slot stayed busy: {err}"))
+            }) => lock?,
+        };
+        let sources = self.sources(&cancel).await?;
+        let (root, dir, files, deleted) = (
+            self.root.clone(),
+            self.dir.clone(),
+            files.to_vec(),
+            deleted.to_vec(),
+        );
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let tmp = tempfile::Builder::new()
+                .prefix("baseline-")
+                .tempdir_in(&dir)
+                .map_err(|err| persist::io_context("create temp overlay", &dir, err))?;
+            let layer = Arc::new(Overlay::open(tmp.path().to_path_buf())?);
+            let stack = OverlayStack::new(&root, vec![layer])?;
+            let mut seen = std::collections::BTreeSet::new();
+            for (path, bytes) in &files {
+                if !seen.insert(crate::paths::key(path)) {
+                    continue;
+                }
+                let current = stack
+                    .read(path)
+                    .ok()
+                    .or_else(|| std::fs::read(root.join(path)).ok());
+                stack.write(path, current.as_deref(), bytes, None)?;
+            }
+            for path in &deleted {
+                if !seen.insert(crate::paths::key(path)) {
+                    continue;
+                }
+                if let Some(current) = stack
+                    .read(path)
+                    .ok()
+                    .or_else(|| std::fs::read(root.join(path)).ok())
+                {
+                    stack.delete(path, &current)?;
+                }
+            }
+            sync_into(&root, &dir, &stack, &sources)?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| Error::Tool(format!("check slot sync panicked: {err}")))??;
+
+        let tree = crate::paths::plain(&self.tree());
+        let mut full_env: Vec<(&str, String)> = env.to_vec();
+        let py_path_value;
+        if prepend_pythonpath {
+            let mut dirs = vec![tree.clone()];
+            if tree.join("src").is_dir() && !tree.join("src").join("__init__.py").is_file() {
+                dirs.push(tree.join("src"));
+            }
+            if let Some(existing) = std::env::var_os("PYTHONPATH") {
+                dirs.extend(std::env::split_paths(&existing));
+            }
+            if let Ok(joined) = std::env::join_paths(dirs) {
+                py_path_value = joined.to_string_lossy().into_owned();
+                full_env.push(("PYTHONPATH", py_path_value));
+            }
+        }
+        if full_env.is_empty()
+            && let Some(progress) = live_progress
+        {
+            crate::process::shell_live(&tree, command, limit, cancel, Some(progress)).await
+        } else {
+            crate::process::shell_with_env(&tree, command, limit, cancel, &full_env).await
+        }
+    }
+
     /// Waits for the slot, syncs `stack` into it and runs the command there.
     pub async fn check(
         &self,
@@ -183,6 +282,8 @@ impl CheckSlot {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             turn = self.queue.lock() => turn,
         };
+        std::fs::create_dir_all(&self.dir)
+            .map_err(|err| persist::io_context("create", &self.dir, err))?;
         // Another cove process may be checking the same project.
         let lock_path = self.dir.join(LOCK);
         let _lock = tokio::select! {
@@ -204,8 +305,9 @@ impl CheckSlot {
                 .line(format!("[check] $ {}", self.command), false)
                 .await;
         }
+        let tree = crate::paths::plain(&self.tree());
         let output = crate::process::shell_live(
-            &self.tree(),
+            &tree,
             &self.command,
             crate::process::Limit::watched(
                 crate::process::WATCHED_TOTAL,
@@ -249,6 +351,16 @@ impl CheckSlot {
     }
 }
 
+fn prune_empty_ancestors(tree: &Path, file: &Path) {
+    let mut cur = file.parent();
+    while let Some(dir) = cur {
+        if dir == tree || !dir.starts_with(tree) || std::fs::remove_dir(dir).is_err() {
+            break;
+        }
+        cur = dir.parent();
+    }
+}
+
 /// [`CheckSlot::sync`] of the workspace `root` into the slot directory `dir`.
 fn sync_into(root: &Path, dir: &Path, stack: &OverlayStack, sources: &[String]) -> Result<Synced> {
     let tree = dir.join(TREE);
@@ -265,42 +377,92 @@ fn sync_into(root: &Path, dir: &Path, stack: &OverlayStack, sources: &[String]) 
             version: VERSION,
             files: BTreeMap::new(),
         };
+    } else {
+        // Normalize any pre-existing case-preserving keys so Windows/macOS lookups match.
+        manifest.files = manifest
+            .files
+            .into_iter()
+            .filter_map(|(name, file)| {
+                let rel = plain_relative(&name)?;
+                Some((crate::paths::key(&rel), file))
+            })
+            .collect();
     }
     let mut wanted: BTreeMap<String, PathBuf> = BTreeMap::new();
     for source in sources {
         if let Some(relative) = plain_relative(source) {
-            wanted.insert(relative.to_string_lossy().replace('\\', "/"), relative);
+            wanted.insert(crate::paths::key(&relative), relative);
         }
     }
     for (path, _) in stack.files() {
-        wanted.insert(path.to_string_lossy().replace('\\', "/"), path);
+        wanted.insert(crate::paths::key(&path), path);
     }
     let mut synced = Synced::default();
+    // Remove stale and explicitly deleted files BEFORE writing new ones so replacing a file
+    // with a directory (`foo` -> `foo/bar.rs`), a directory with a file (`foo/bar.rs` -> `foo`),
+    // or differing Windows casing never collides.
+    for key in manifest.files.keys() {
+        let deleted = match wanted.get(key) {
+            None => true,
+            Some(rel) => match stack.lookup(rel) {
+                Some(Content::Deleted) => true,
+                Some(_) => false,
+                None => !root.join(rel).is_file(),
+            },
+        };
+        if deleted && let Some(relative) = plain_relative(key) {
+            let dead = tree.join(relative);
+            if std::fs::remove_file(&dead).is_ok() {
+                prune_empty_ancestors(&tree, &dead);
+                synced.removed += 1;
+            }
+        }
+    }
     let mut next = BTreeMap::new();
-    for (name, relative) in wanted {
+    for (key, relative) in wanted {
         let target = tree.join(&relative);
         let layered = stack.lookup(&relative);
         if layered == Some(Content::Deleted) {
+            if !manifest.files.contains_key(&key) && std::fs::remove_file(&target).is_ok() {
+                prune_empty_ancestors(&tree, &target);
+                synced.removed += 1;
+            }
             continue;
         }
         let source = match layered {
             Some(_) => None,
             None => stamp(&root.join(&relative)),
         };
-        if let (Some(known), Some(stamp)) = (manifest.files.get(&name), source)
-            && known.source == Some(stamp)
+        let target_stamp = stamp(&target);
+        if let (Some(known), Some(src_stamp)) = (manifest.files.get(&key), source)
+            && known.source == Some(src_stamp)
+            && known.slot.is_some()
+            && known.slot == target_stamp
             && target.is_file()
         {
-            next.insert(name, known.clone());
+            next.insert(key, known.clone());
             continue;
         }
         let Ok(bytes) = stack.read(&relative) else {
-            // Listed but gone (deleted and not yet staged), or not a regular file.
+            // Listed by `git ls-files --cached` yet unlinked on disk: remove from slot too.
+            if std::fs::remove_file(&target).is_ok() {
+                prune_empty_ancestors(&tree, &target);
+                synced.removed += 1;
+            }
             continue;
         };
         let hash = content_hash(&bytes);
-        let current = manifest.files.get(&name).map(|known| known.hash.as_str());
-        if current != Some(hash.as_str()) || !target.is_file() {
+        let current = manifest.files.get(&key);
+        let target_unchanged = current.is_some_and(|known| {
+            known.hash == hash
+                && known.slot.is_some()
+                && known.slot == target_stamp
+                && target.is_file()
+        });
+        if !target_unchanged {
+            if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+                let _ = std::fs::remove_dir_all(&target);
+            }
             if let Some(parent) = target.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|err| persist::io_context("create", parent, err))?;
@@ -308,17 +470,8 @@ fn sync_into(root: &Path, dir: &Path, stack: &OverlayStack, sources: &[String]) 
             persist::write_atomic(&target, &bytes, false)?;
             synced.written += 1;
         }
-        next.insert(name, SlotFile { hash, source });
-    }
-    for name in manifest.files.keys() {
-        if next.contains_key(name) {
-            continue;
-        }
-        if let Some(relative) = plain_relative(name)
-            && std::fs::remove_file(tree.join(relative)).is_ok()
-        {
-            synced.removed += 1;
-        }
+        let slot = stamp(&target);
+        next.insert(key, SlotFile { hash, source, slot });
     }
     synced.files = next.len();
     persist::atomic_json(
@@ -352,7 +505,13 @@ impl CheckRun {
             .await
         {
             Ok(output) => Ok(output),
-            Err(err @ (Error::Approval(_) | Error::Cancelled | Error::Uncertain(_))) => Err(err),
+            Err(
+                err @ (Error::Approval(_)
+                | Error::Denied(_)
+                | Error::Unattended(_)
+                | Error::Cancelled
+                | Error::Uncertain(_)),
+            ) => Err(err),
             Err(err) => Ok(ToolOutput {
                 content: format!("check could not run: {err}"),
                 failed: true,
@@ -365,7 +524,6 @@ impl CheckRun {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::overlay::Overlay;
 
     #[test]
     fn a_sync_copies_sources_and_layers_then_only_what_changed() {
@@ -416,5 +574,29 @@ mod tests {
             std::fs::read(slot.tree().join("target/cache")).unwrap(),
             b"warm"
         );
+        // An unstaged deletion of a git-tracked file (still listed in `sources`) removes
+        // `<slot>/tree/<rel>` immediately and allows a directory of the same name.
+        std::fs::write(root.join("tracked"), "old").unwrap();
+        let tracked_sources = vec!["src/a.rs".to_owned(), "tracked".to_owned()];
+        slot.sync(&stack, &tracked_sources).unwrap();
+        assert!(slot.tree().join("tracked").is_file());
+        std::fs::remove_file(root.join("tracked")).unwrap();
+        std::fs::create_dir(root.join("tracked")).unwrap();
+        std::fs::write(root.join("tracked/sub.rs"), "sub").unwrap();
+        let replaced_sources = vec![
+            "src/a.rs".to_owned(),
+            "tracked".to_owned(),
+            "tracked/sub.rs".to_owned(),
+        ];
+        let replaced = slot.sync(&stack, &replaced_sources).unwrap();
+        assert_eq!(replaced.removed, 1);
+        assert!(slot.tree().join("tracked/sub.rs").is_file());
+        // And the reverse (`tracked/sub.rs` directory replaced back by regular file `tracked`).
+        std::fs::remove_dir_all(root.join("tracked")).unwrap();
+        std::fs::write(root.join("tracked"), "back").unwrap();
+        let back_sources = vec!["src/a.rs".to_owned(), "tracked".to_owned()];
+        let back = slot.sync(&stack, &back_sources).unwrap();
+        assert_eq!(back.removed, 1);
+        assert_eq!(std::fs::read(slot.tree().join("tracked")).unwrap(), b"back");
     }
 }

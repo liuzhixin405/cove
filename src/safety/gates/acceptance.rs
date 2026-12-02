@@ -263,7 +263,7 @@ impl TurnHook for Acceptance {
                 version: 1,
                 session_id: session.id.clone(),
                 task_id: session.task_id.clone(),
-                cwd: self.root.clone(),
+                cwd: crate::paths::plain(&self.root),
                 request: session.current_request.clone(),
                 started_at,
                 finished_at: crate::session::now(),

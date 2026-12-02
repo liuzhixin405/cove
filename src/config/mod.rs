@@ -810,9 +810,16 @@ impl Settings {
             _ => (FileConfig::default(), Value::Object(Default::default())),
         };
         crate::config::trust::set_data_dir(&data_dir);
-        // The cwd's .cove.json: safe keys always, sensitive ones only when trusted.
+        // The cwd's .cove.json: safe keys always, extension keys under --trust-extensions,
+        // and all sensitive keys when trusted via /config trust.
         let project_config = cli.cwd.canonicalize().ok().and_then(|cwd| {
-            crate::config::trust::apply_project_config(&mut raw, &cwd, &data_dir, &mut warnings)
+            crate::config::trust::apply_project_config_with_flags(
+                &mut raw,
+                &cwd,
+                &data_dir,
+                cli.trust_extensions,
+                &mut warnings,
+            )
         });
         if project_config
             .as_ref()

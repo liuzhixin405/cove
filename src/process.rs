@@ -1019,7 +1019,7 @@ async fn run(
     }
     let (mut command, stdin_script) = command_for(shell, script);
     command
-        .current_dir(cwd)
+        .current_dir(crate::paths::plain(cwd))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);

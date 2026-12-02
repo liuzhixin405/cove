@@ -15,14 +15,18 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::{
     app::{completion::Completer, console},
-    domain::{Error, Event as AgentEvent, Result, UserInput},
+    domain::{Error, Event as AgentEvent, Prompt, PromptKind, Result, UserInput},
     engine::agent::TaskReport,
 };
 
 pub struct ConsoleInput;
 
 impl UserInput for ConsoleInput {
-    fn answer(&self, prompt: String, cancel: CancellationToken) -> BoxFuture<'_, Result<String>> {
+    fn ask_prompt(
+        &self,
+        mut prompt: Prompt,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<String>> {
         Box::pin(async move {
             // One question at a time: a new one would withdraw the one being answered
             // (approvals, lock waits, gates, the question tool, loop detection).
@@ -32,13 +36,11 @@ impl UserInput for ConsoleInput {
                 () = cancel.cancelled() => return Err(Error::Cancelled),
             };
             if let Some(console) = console::active() {
-                let prompt = if console::rich() {
-                    approval_box(&prompt)
-                } else {
-                    prompt
-                };
+                if prompt.kind == PromptKind::Approval && console::rich() {
+                    prompt.text = approval_box(&prompt.text);
+                }
                 return tokio::select! {
-                    answer = console.ask(&prompt, false) => answer,
+                    answer = console.ask_prompt(prompt) => answer,
                     () = cancel.cancelled() => {
                         console.cancel_ask();
                         Err(Error::Cancelled)
@@ -48,22 +50,25 @@ impl UserInput for ConsoleInput {
             if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
                 return Err(Error::Approval("console input requires a terminal".into()));
             }
-            tokio::task::spawn_blocking(move || read_answer(&prompt, &cancel, false))
+            let text = prompt.text;
+            let masked = prompt.masked;
+            tokio::task::spawn_blocking(move || read_answer(&text, &cancel, masked))
                 .await
                 .map_err(|err| Error::Tool(format!("console input failed: {err}")))?
         })
     }
+
+    fn answer(&self, prompt: String, cancel: CancellationToken) -> BoxFuture<'_, Result<String>> {
+        self.ask_prompt(Prompt::line(prompt), cancel)
+    }
 }
 
 /// An approval question's leading lines framed in yellow, warnings in red; the
-/// last line (where the answer is typed) and other questions stay as they are.
+/// last line (where the answer is typed) stays below the frame.
 fn approval_box(prompt: &str) -> String {
     let Some((head, tail)) = prompt.rsplit_once('\n') else {
         return prompt.to_owned();
     };
-    if !head.starts_with("需要批准") {
-        return prompt.to_owned();
-    }
     let mut out = String::from("\n");
     for (index, line) in head.lines().enumerate() {
         if index == 0 {

@@ -154,12 +154,24 @@ impl Entry {
                     "exit_code={:?} timed_out={} truncated={} encoding_warning={}",
                     output.code, output.timed_out, output.truncated, output.encoding_warning
                 ),
+                meta: Some(crate::tools::ToolResultMeta::Shell {
+                    exit_code: output.code,
+                    timed_out: output.timed_out,
+                    stalled: output.stalled.is_some(),
+                    background_id: Some(self.id),
+                }),
                 ..Default::default()
             },
             _ => ToolOutput {
                 failed: true,
                 content: "exit_code=None timed_out=false truncated=false encoding_warning=false"
                     .into(),
+                meta: Some(crate::tools::ToolResultMeta::Shell {
+                    exit_code: None,
+                    timed_out: false,
+                    stalled: false,
+                    background_id: Some(self.id),
+                }),
                 ..Default::default()
             },
         }
@@ -173,7 +185,7 @@ impl Entry {
 pub struct Finished {
     pub notice: Option<String>,
     pub lines: Vec<String>,
-    pub results: Vec<(String, ToolOutput)>,
+    pub results: Vec<(u32, String, ToolOutput)>,
 }
 
 /// Told how many background commands still run.
@@ -271,7 +283,7 @@ impl Jobs {
     /// system's temporary directory.
     pub fn new(dir: Option<PathBuf>) -> Self {
         let dir = dir.unwrap_or_else(|| std::env::temp_dir().join("cove-shell"));
-        let scope = format!("agent-{}", &crate::session::new_id()[..12]);
+        let scope = format!("agent-{}", crate::text::head(&crate::session::new_id(), 12));
         Self {
             shared: Arc::new(Shared {
                 entries: Mutex::new(Vec::new()),
@@ -309,6 +321,10 @@ impl Jobs {
         let entry = entries.iter().find(|entry| entry.id == id)?;
         let (stdout, stderr, truncated) = entry.tap.snapshot();
         Some((stdout, stderr, truncated, entry.file()))
+    }
+
+    pub fn scope_name(&self) -> String {
+        self.scope.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     /// Output files of commands started from now on go under `scope` (the session id).
@@ -633,7 +649,7 @@ impl Jobs {
                 entry.observed = true;
                 finished
                     .results
-                    .push((entry.command.clone(), entry.as_result()));
+                    .push((entry.id, entry.command.clone(), entry.as_result()));
             }
             if entry.delivered {
                 continue;
@@ -853,10 +869,11 @@ mod tests {
         let finished = jobs.take_finished().unwrap();
         let (notice, lines) = (finished.notice.unwrap(), finished.lines);
         assert_eq!(finished.results.len(), 1);
-        assert!(!finished.results[0].1.failed);
+        assert_eq!(finished.results[0].0, 1);
+        assert!(!finished.results[0].2.failed);
         assert!(
             finished.results[0]
-                .1
+                .2
                 .content
                 .starts_with("exit_code=Some(0) timed_out=false")
         );
@@ -958,7 +975,7 @@ mod tests {
         // that it did not pass.
         let finished = jobs.take_finished().unwrap();
         assert!(finished.notice.is_none() && finished.lines.is_empty());
-        assert!(finished.results[0].1.failed);
+        assert!(finished.results[0].2.failed);
         assert!(jobs.take_finished().is_none() && !jobs.awaited());
         tokio::time::sleep(Duration::from_secs(5)).await;
         assert!(

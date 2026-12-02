@@ -685,15 +685,68 @@ pub(crate) fn discards(target: &str) -> bool {
 
 /// Installed toolchains whose version/help/listing flags only print.
 const TOOLCHAINS: &[&str] = &[
-    "dotnet", "node", "npm", "npx", "pnpm", "yarn", "bun", "deno", "python", "python3", "py",
-    "pip", "pip3", "go", "rustc", "cargo", "rustup", "java", "javac", "mvn", "gradle", "git",
-    "pwsh", "powershell", "cmake", "make", "ninja", "gcc", "g++", "clang", "tsc", "ruby", "gem",
-    "php", "composer", "perl", "dart", "flutter", "kotlin", "swift", "nuget", "msbuild",
-    "docker", "kubectl", "helm", "terraform", "gh", "uv", "poetry", "conda",
+    "dotnet",
+    "node",
+    "npm",
+    "npx",
+    "pnpm",
+    "yarn",
+    "bun",
+    "deno",
+    "python",
+    "python3",
+    "py",
+    "pip",
+    "pip3",
+    "go",
+    "rustc",
+    "cargo",
+    "rustup",
+    "java",
+    "javac",
+    "mvn",
+    "gradle",
+    "git",
+    "pwsh",
+    "powershell",
+    "cmake",
+    "make",
+    "ninja",
+    "gcc",
+    "g++",
+    "clang",
+    "tsc",
+    "ruby",
+    "gem",
+    "php",
+    "composer",
+    "perl",
+    "dart",
+    "flutter",
+    "kotlin",
+    "swift",
+    "nuget",
+    "msbuild",
+    "docker",
+    "kubectl",
+    "helm",
+    "terraform",
+    "gh",
+    "uv",
+    "poetry",
+    "conda",
 ];
 
 const INFO_ARGS: &[&str] = &[
-    "--version", "-version", "-v", "-V", "version", "--help", "-h", "--info", "--list-sdks",
+    "--version",
+    "-version",
+    "-v",
+    "-V",
+    "version",
+    "--help",
+    "-h",
+    "--info",
+    "--list-sdks",
     "--list-runtimes",
 ];
 
@@ -755,7 +808,11 @@ const QUERIES: &[(&str, &[&str])] = &[
 
 /// `args` start with one of `program`'s query subcommands and write no output file.
 fn query(program: &str, args: &[&str]) -> bool {
-    let positional: Vec<&str> = args.iter().copied().filter(|a| !a.starts_with('-')).collect();
+    let positional: Vec<&str> = args
+        .iter()
+        .copied()
+        .filter(|a| !a.starts_with('-'))
+        .collect();
     let writes = args.iter().any(|a| {
         *a == "-o" || a.starts_with("--output") || a.starts_with("--out") || a.starts_with("--web")
     });
@@ -770,19 +827,101 @@ fn query(program: &str, args: &[&str]) -> bool {
 /// Programs that only read and have no option that writes, deletes or runs something:
 /// an argument whose value is unknown (`"$f"`, `$_.FullName`, `%1`) cannot change that.
 const PURE: &[&str] = &[
-    "cat", "head", "tail", "wc", "ls", "dir", "pwd", "echo", "printf", "true", "false", ":",
-    "test", "[", "[[", "read", "cd", "chdir", "pushd", "popd", "basename", "dirname", "realpath",
-    "readlink", "stat", "du", "df", "grep", "egrep", "fgrep", "cut", "tr", "nl", "diff", "cmp",
-    "comm", "rev", "tac", "od", "hexdump", "md5sum", "sha1sum", "sha256sum", "seq", "column",
-    "expand", "fold", "paste", "jq", "which", "where", "type", "whoami", "uname", "cygpath",
-    "strings", "findstr", "more", "fc", "sleep", "exit", "return", "break", "continue", "shift",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "ls",
+    "dir",
+    "pwd",
+    "echo",
+    "printf",
+    "true",
+    "false",
+    ":",
+    "test",
+    "[",
+    "[[",
+    "read",
+    "cd",
+    "chdir",
+    "pushd",
+    "popd",
+    "basename",
+    "dirname",
+    "realpath",
+    "readlink",
+    "stat",
+    "du",
+    "df",
+    "grep",
+    "egrep",
+    "fgrep",
+    "cut",
+    "tr",
+    "nl",
+    "diff",
+    "cmp",
+    "comm",
+    "rev",
+    "tac",
+    "od",
+    "hexdump",
+    "md5sum",
+    "sha1sum",
+    "sha256sum",
+    "seq",
+    "column",
+    "expand",
+    "fold",
+    "paste",
+    "jq",
+    "which",
+    "where",
+    "type",
+    "whoami",
+    "uname",
+    "cygpath",
+    "strings",
+    "findstr",
+    "more",
+    "fc",
+    "sleep",
+    "exit",
+    "return",
+    "break",
+    "continue",
+    "shift",
     // Only reaches classification as `command -v NAME` (otherwise it is a runner).
     "command",
-    "get-childitem", "gci", "get-content", "gc", "select-string", "sls", "test-path", "get-item",
-    "gi", "resolve-path", "split-path", "join-path", "get-location", "gl", "set-location", "sl",
-    "write-output", "write-host", "measure-object", "sort-object", "select-object",
-    "format-list", "format-table", "out-string", "get-filehash", "get-itemproperty",
-    "get-command", "gcm",
+    "get-childitem",
+    "gci",
+    "get-content",
+    "gc",
+    "select-string",
+    "sls",
+    "test-path",
+    "get-item",
+    "gi",
+    "resolve-path",
+    "split-path",
+    "join-path",
+    "get-location",
+    "gl",
+    "set-location",
+    "sl",
+    "write-output",
+    "write-host",
+    "measure-object",
+    "sort-object",
+    "select-object",
+    "format-list",
+    "format-table",
+    "out-string",
+    "get-filehash",
+    "get-itemproperty",
+    "get-command",
+    "gcm",
 ];
 
 /// The words of `simple` that form a command, past control-flow keywords: `None` for
@@ -810,16 +949,45 @@ pub(crate) fn command_words(words: &[Word], dialect: Dialect) -> Option<&[Word]>
 /// Variables that change what the shell itself runs or how it splits words: a plain
 /// assignment of any other name only affects later expansions in the same line.
 const SHELL_CONTROL: &[&str] = &[
-    "PATH", "IFS", "CDPATH", "PS4", "PROMPT_COMMAND", "BASH_ENV", "ENV", "SHELLOPTS",
-    "BASHOPTS", "GLOBIGNORE", "HOME", "BASH_FUNC",
+    "PATH",
+    "IFS",
+    "CDPATH",
+    "PS4",
+    "PROMPT_COMMAND",
+    "BASH_ENV",
+    "ENV",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "GLOBIGNORE",
+    "HOME",
+    "BASH_FUNC",
 ];
 
 /// Exported, a variable also reaches child processes: these make them load or run code.
 fn runs_code_in_children(name: &str) -> bool {
     const PREFIXES: &[&str] = &[
-        "LD_", "DYLD_", "GIT_", "PYTHON", "NODE_", "NPM_CONFIG_", "RUSTC", "CARGO_", "PERL5",
-        "RUBY", "JAVA_", "_JAVA_", "DOTNET_", "MSBUILD", "COMSPEC", "PSMODULEPATH", "EDITOR",
-        "VISUAL", "PAGER", "SSH_", "LESSOPEN", "BROWSER",
+        "LD_",
+        "DYLD_",
+        "GIT_",
+        "PYTHON",
+        "NODE_",
+        "NPM_CONFIG_",
+        "RUSTC",
+        "CARGO_",
+        "PERL5",
+        "RUBY",
+        "JAVA_",
+        "_JAVA_",
+        "DOTNET_",
+        "MSBUILD",
+        "COMSPEC",
+        "PSMODULEPATH",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "SSH_",
+        "LESSOPEN",
+        "BROWSER",
     ];
     let upper = name.to_ascii_uppercase();
     SHELL_CONTROL.contains(&upper.as_str())
@@ -848,13 +1016,30 @@ fn inert_value(name: &str, value: &str) -> bool {
         return value.chars().all(|c| c.is_ascii_digit());
     }
     if upper.starts_with("GIT_CONFIG_KEY_") {
-        return !value.is_empty() && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        return !value.is_empty()
+            && value
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
     }
     !SHELL_CONTROL.contains(&upper.as_str())
         && matches!(
             value.to_ascii_lowercase().as_str(),
-            "" | "0" | "1" | "true" | "false" | "yes" | "no" | "cat" | ":" | "dumb" | "never"
-                | "always" | "auto" | "utf-8" | "utf8" | "off" | "on"
+            "" | "0"
+                | "1"
+                | "true"
+                | "false"
+                | "yes"
+                | "no"
+                | "cat"
+                | ":"
+                | "dumb"
+                | "never"
+                | "always"
+                | "auto"
+                | "utf-8"
+                | "utf8"
+                | "off"
+                | "on"
         )
 }
 
@@ -2008,6 +2193,24 @@ fn collect_runs(command: &str, dialect: Dialect, depth: usize, files: &mut Vec<S
         }
         let mut found = Vec::new();
         interpreted(&name, program, args, dialect, depth, &mut found);
+        if matches!(
+            name.as_str(),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" | "cmd" | "pwsh" | "powershell"
+        ) {
+            let inner = match name.as_str() {
+                "cmd" => Dialect::Cmd,
+                "pwsh" | "powershell" => Dialect::PowerShell,
+                _ => Dialect::Posix,
+            };
+            for body in simple
+                .heredocs
+                .iter()
+                .map(String::as_str)
+                .chain(simple.here_strings.iter().map(|w| w.text.as_str()))
+            {
+                collect_runs(body, inner, depth + 1, &mut found);
+            }
+        }
         files.extend(found.iter().map(|file| under(dir.as_deref(), file)));
     }
 }
@@ -2034,31 +2237,171 @@ fn interpreted(
         script_argument(args, inline, values, skip)
     };
     let file = match name {
-        "python" | "python3" | "py" | "pythonw" => first(&["-c", "-m", "-"], &["-W", "-X"], &[]),
-        _ if name
-            .strip_prefix("python")
-            .is_some_and(|version| version.chars().all(|c| c.is_ascii_digit() || c == '.')) =>
-        {
-            first(&["-c", "-m", "-"], &["-W", "-X"], &[])
+        _ if is_python_interpreter(name) => {
+            if let Some((module, rest)) = python_module_arg(args, |w| w.text.as_str())
+                && (module == "pytest" || module == "unittest")
+            {
+                test_runner_files(rest, module == "unittest", found);
+                None
+            } else {
+                first(
+                    &["-c", "-m", "-"],
+                    &["-W", "-X", "--check-hash-based-pycs"],
+                    &[],
+                )
+            }
         }
-        "node" => first(
-            &["-e", "--eval", "-p", "--print", "-"],
-            &[
-                "-r",
-                "--require",
-                "--import",
-                "--loader",
-                "-C",
-                "--conditions",
-            ],
-            &[],
-        ),
-        "bun" => first(
-            &["-e", "--eval", "-p", "--print"],
-            &["-r", "--preload"],
-            &["run"],
-        ),
-        "deno" => first(&["eval", "repl"], &[], &["run"]),
+        "uv" | "poetry" if args.first().is_some_and(|w| w.text == "run") => {
+            match skip_runner_options(&args[1..]) {
+                [flag, script, ..]
+                    if name == "uv"
+                        && matches!(flag.text.as_str(), "--script" | "-s" | "--gui-script") =>
+                {
+                    found.extend(literal_path(script));
+                }
+                [flag, module, rest @ ..] if matches!(flag.text.as_str(), "-m" | "--module") => {
+                    if module.text == "pytest" || module.text == "unittest" {
+                        test_runner_files(rest, module.text == "unittest", found);
+                    }
+                }
+                [inner_prog, inner_args @ ..] => {
+                    let inner_name = shell::program_name(&inner_prog.text);
+                    let lower = inner_prog.text.to_ascii_lowercase();
+                    if name == "uv" && (lower.ends_with(".py") || lower.ends_with(".pyw")) {
+                        found.extend(literal_path(inner_prog));
+                    } else {
+                        interpreted(
+                            &inner_name,
+                            inner_prog,
+                            inner_args,
+                            dialect,
+                            depth + 1,
+                            found,
+                        );
+                    }
+                }
+                [] => {}
+            }
+            None
+        }
+        "npx" | "pnpx" | "bunx" => {
+            if let Some((inner_prog, inner_args)) = skip_exec_options(args).split_first() {
+                let inner_name = shell::program_name(&inner_prog.text);
+                interpreted(
+                    &inner_name,
+                    inner_prog,
+                    inner_args,
+                    dialect,
+                    depth + 1,
+                    found,
+                );
+            }
+            None
+        }
+        "npm" | "pnpm" | "yarn" => {
+            let pos = skip_pkg_flags_words(args);
+            if let Some((sub, rest)) = pos.split_first()
+                && matches!(sub.text.as_str(), "exec" | "x" | "dlx")
+                && let Some((inner_prog, inner_args)) = skip_exec_options(rest).split_first()
+            {
+                let inner_name = shell::program_name(&inner_prog.text);
+                interpreted(
+                    &inner_name,
+                    inner_prog,
+                    inner_args,
+                    dialect,
+                    depth + 1,
+                    found,
+                );
+            }
+            None
+        }
+        "pytest" | "py.test" | "vitest" | "jest" | "mocha" => {
+            test_runner_files(args, false, found);
+            None
+        }
+        "go" if args
+            .first()
+            .is_some_and(|w| matches!(w.text.as_str(), "test" | "run")) =>
+        {
+            let is_run = args[0].text == "run";
+            let mut words = args[1..].iter();
+            while let Some(word) = words.next() {
+                if matches!(
+                    word.text.as_str(),
+                    "-run" | "-bench" | "-count" | "-timeout" | "-p" | "-tags" | "-o" | "-exec"
+                ) {
+                    words.next();
+                    continue;
+                }
+                if word.text.starts_with('-') || word.dynamic {
+                    continue;
+                }
+                let trimmed = word.text.trim_end_matches("/...").trim_end_matches("...");
+                if !trimmed.is_empty() && trimmed != "." {
+                    found.push(trimmed.to_owned());
+                }
+                if is_run && !word.text.ends_with(".go") {
+                    break;
+                }
+            }
+            None
+        }
+        "node" => {
+            if args.iter().any(|w| w.text == "--test") {
+                test_runner_files(args, false, found);
+                None
+            } else {
+                first(
+                    &["-e", "--eval", "-p", "--print", "-"],
+                    &[
+                        "-r",
+                        "--require",
+                        "--import",
+                        "--loader",
+                        "-C",
+                        "--conditions",
+                    ],
+                    &[],
+                )
+            }
+        }
+        "bun" => {
+            let pos = skip_pkg_flags_words(args);
+            if pos.first().is_some_and(|w| w.text == "test") {
+                test_runner_files(&pos[1..], false, found);
+                None
+            } else if let Some((sub, rest)) = pos.split_first()
+                && matches!(sub.text.as_str(), "x" | "exec")
+            {
+                if let Some((inner_prog, inner_args)) = skip_exec_options(rest).split_first() {
+                    let inner_name = shell::program_name(&inner_prog.text);
+                    interpreted(
+                        &inner_name,
+                        inner_prog,
+                        inner_args,
+                        dialect,
+                        depth + 1,
+                        found,
+                    );
+                }
+                None
+            } else {
+                first(
+                    &["-e", "--eval", "-p", "--print"],
+                    &["-r", "--preload"],
+                    &["run"],
+                )
+            }
+        }
+        "deno" => {
+            if args.first().is_some_and(|w| w.text == "test") {
+                test_runner_files(&args[1..], false, found);
+                None
+            } else {
+                first(&["eval", "repl"], &[], &["run"])
+            }
+        }
         "ruby" => first(&["-e"], &["-I", "-r"], &[]),
         "perl" => first(&["-e", "-E"], &["-I", "-M"], &[]),
         "php" => match args.iter().position(|word| word.text == "-f") {
@@ -2100,6 +2443,538 @@ fn interpreted(
         }
     };
     found.extend(file);
+}
+
+/// Positional file or directory arguments explicitly passed to a test runner
+/// (`pytest a/test_x.py::fn`, `pytest tests/`, `python -m unittest tests.test_x`).
+fn test_runner_files(args: &[Word], dotted_modules: bool, found: &mut Vec<String>) {
+    const FLAGS_WITH_VALUE: &[&str] = &[
+        "-k",
+        "-m",
+        "-c",
+        "-o",
+        "-p",
+        "-t",
+        "-W",
+        "-g",
+        "--grep",
+        "--filter",
+        "--config",
+        "--reporter",
+        "--shard",
+        "--project",
+        "--test-name-pattern",
+        "--testNamePattern",
+        "--rootdir",
+        "--confcutdir",
+        "--basetemp",
+        "--maxfail",
+        "--tb",
+        "--capture",
+        "--color",
+        "--import-mode",
+        "--junitxml",
+        "--log-level",
+    ];
+    let mut words = args.iter();
+    let mut options = true;
+    while let Some(word) = words.next() {
+        let text = word.text.as_str();
+        if options && text == "discover" {
+            continue;
+        }
+        if options && text == "--" {
+            options = false;
+            continue;
+        }
+        if options && let Some(dir) = text.strip_prefix("--rootdir=") {
+            if !dir.is_empty() && !dir.starts_with('-') {
+                found.push(dir.to_owned());
+            }
+            continue;
+        }
+        if options && ((dotted_modules && text == "-s") || FLAGS_WITH_VALUE.contains(&text)) {
+            let next = words.next();
+            if (text == "--rootdir" || (dotted_modules && text == "-s"))
+                && let Some(dir) = next
+                    .filter(|w| !w.text.starts_with('-'))
+                    .and_then(literal_path)
+            {
+                found.push(dir);
+            }
+            continue;
+        }
+        if options && text.starts_with('-') {
+            continue;
+        }
+        if word.dynamic {
+            continue;
+        }
+        let path_part = text.split("::").next().unwrap_or(text);
+        if !path_part.is_empty() {
+            found.push(path_part.to_owned());
+            if dotted_modules && !path_part.contains(['/', '\\']) && !path_part.ends_with(".py") {
+                let parts: Vec<&str> = path_part.split('.').collect();
+                for n in (1..=parts.len()).rev() {
+                    found.push(format!("{}.py", parts[..n].join("/")));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TestRunner {
+    Python,
+    Rust,
+    RustBuild,
+    RustRun,
+    Go,
+    GoRun,
+    DotnetTestBuild,
+    DotnetRun,
+    Js,
+    PackageScript,
+}
+
+const PKG_VALUE_FLAGS: &[&str] = &[
+    "-C",
+    "--prefix",
+    "--dir",
+    "--cwd",
+    "-w",
+    "--workspace",
+    "--filter",
+    "-F",
+    "--config",
+    "--userconfig",
+    "--loglevel",
+];
+
+fn skip_pkg_flags_words(words: &[Word]) -> &[Word] {
+    let mut i = 0;
+    while i < words.len() {
+        let t = words[i].text.as_str();
+        if t == "--" {
+            return &words[i + 1..];
+        }
+        if PKG_VALUE_FLAGS.contains(&t) {
+            i = (i + 2).min(words.len());
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    &words[i..]
+}
+
+const UV_POETRY_VALUE_FLAGS: &[&str] = &[
+    "-p",
+    "--python",
+    "--with",
+    "--with-editable",
+    "--with-requirements",
+    "--directory",
+    "-C",
+    "--project",
+    "--env-file",
+    "--index",
+    "--default-index",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--group",
+    "--only-group",
+    "--package",
+];
+
+const UV_TERMINAL_FLAGS: &[&str] = &["--script", "-s", "--gui-script", "-m", "--module"];
+
+const EXEC_VALUE_FLAGS: &[&str] = &["-p", "--package", "-c", "--call"];
+
+fn skip_runner_options(words: &[Word]) -> &[Word] {
+    let mut i = 0;
+    while i < words.len() {
+        let t = words[i].text.as_str();
+        if t == "--" {
+            return &words[i + 1..];
+        }
+        if UV_TERMINAL_FLAGS.contains(&t) {
+            break;
+        }
+        if UV_POETRY_VALUE_FLAGS.contains(&t) {
+            i = (i + 2).min(words.len());
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    &words[i..]
+}
+
+fn skip_exec_options(words: &[Word]) -> &[Word] {
+    let mut i = 0;
+    while i < words.len() {
+        let t = words[i].text.as_str();
+        if t == "--" {
+            return &words[i + 1..];
+        }
+        if EXEC_VALUE_FLAGS.contains(&t) {
+            i = (i + 2).min(words.len());
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    &words[i..]
+}
+
+fn skip_flag_strings<'a>(
+    words: &'a [String],
+    value_flags: &[&str],
+    stop_flags: &[&str],
+) -> &'a [String] {
+    let mut i = 0;
+    while i < words.len() {
+        let t = words[i].as_str();
+        if t == "--" {
+            return &words[i + 1..];
+        }
+        if stop_flags.contains(&t) {
+            break;
+        }
+        if value_flags.contains(&t) {
+            i = (i + 2).min(words.len());
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    &words[i..]
+}
+
+fn python_module_arg<'a, T, F>(args: &'a [T], text_of: F) -> Option<(&'a str, &'a [T])>
+where
+    F: Fn(&'a T) -> &'a str,
+{
+    let mut i = 0;
+    while i < args.len() {
+        let t = text_of(&args[i]);
+        if t == "-m" {
+            let module = text_of(args.get(i + 1)?);
+            return Some((module, &args[i + 2..]));
+        }
+        if matches!(t, "-c" | "-" | "--") {
+            return None;
+        }
+        if matches!(t, "-W" | "-X" | "--check-hash-based-pycs") {
+            i = (i + 2).min(args.len());
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn is_python_interpreter(name: &str) -> bool {
+    matches!(name, "python" | "python3" | "py" | "pythonw")
+        || name.strip_prefix("python").is_some_and(|version| {
+            !version.is_empty() && version.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+}
+
+fn push_python_module_candidates(py_modules: &mut Vec<String>, dir: Option<&str>, module: &str) {
+    let rel = module.replace('.', "/");
+    for candidate in [
+        rel.clone(),
+        format!("{rel}.py"),
+        format!("src/{rel}"),
+        format!("src/{rel}.py"),
+    ] {
+        py_modules.push(under(dir, &candidate));
+    }
+}
+
+fn skip_cargo_flags(words: &[String]) -> &[String] {
+    const CARGO_VALUE_FLAGS: &[&str] = &[
+        "--color",
+        "--target",
+        "--profile",
+        "--manifest-path",
+        "--config",
+        "--target-dir",
+        "-Z",
+        "-p",
+        "--package",
+        "-F",
+        "--features",
+    ];
+    let mut i = 0;
+    while i < words.len() {
+        let t = words[i].as_str();
+        if t == "--" {
+            return &words[i + 1..];
+        }
+        if t.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        if CARGO_VALUE_FLAGS.contains(&t) {
+            i = (i + 2).min(words.len());
+            continue;
+        }
+        if t.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    &words[i..]
+}
+
+fn push_runner(out: &mut Vec<TestRunner>, r: TestRunner) {
+    if !out.contains(&r) {
+        out.push(r);
+    }
+}
+
+fn collect_test_runners(
+    command: &str,
+    dialect: Dialect,
+    depth: usize,
+    out: &mut Vec<TestRunner>,
+    py_modules: &mut Vec<String>,
+) {
+    if depth >= 8 {
+        return;
+    }
+    let line = shell::parse(command, dialect);
+    let mut dir: Option<String> = None;
+    for simple in line.commands() {
+        let Some(cmd_words) = command_words(&simple.words, dialect) else {
+            continue;
+        };
+        let argv: Vec<String> = cmd_words.iter().map(|w| w.text.clone()).collect();
+        let mut words = shell::strip_runners(&argv);
+        if let Some((prog_raw, args_raw)) = words.split_first() {
+            let cd_name = shell::program_name(prog_raw);
+            if matches!(
+                cd_name.as_str(),
+                "cd" | "chdir"
+                    | "pushd"
+                    | "popd"
+                    | "set-location"
+                    | "sl"
+                    | "push-location"
+                    | "pop-location"
+            ) {
+                let target = args_raw.iter().find(|w| !w.starts_with('-'));
+                dir = match target {
+                    Some(t)
+                        if !t.is_empty()
+                            && !t.contains(['*', '?', '[', ']', '$', '~', '`'])
+                            && !matches!(cd_name.as_str(), "popd" | "pop-location") =>
+                    {
+                        Some(under(dir.as_deref(), t))
+                    }
+                    _ => None,
+                };
+                continue;
+            }
+        }
+        loop {
+            if let [u, r, rest @ ..] = words
+                && matches!(shell::program_name(u).as_str(), "uv" | "poetry")
+                && r == "run"
+            {
+                let after = skip_flag_strings(rest, UV_POETRY_VALUE_FLAGS, UV_TERMINAL_FLAGS);
+                if let [flag, module, ..] = after
+                    && matches!(flag.as_str(), "-m" | "--module")
+                {
+                    if module == "pytest" || module == "unittest" {
+                        push_runner(out, TestRunner::Python);
+                    } else if !matches!(
+                        module.as_str(),
+                        "pip" | "venv" | "py_compile" | "compileall" | "http.server" | "json.tool"
+                    ) && !module.starts_with('-')
+                    {
+                        push_python_module_candidates(py_modules, dir.as_deref(), module);
+                    }
+                    words = &[];
+                    break;
+                }
+                words = after;
+                continue;
+            }
+            if let [exec, rest @ ..] = words {
+                let exec_name = shell::program_name(exec);
+                if matches!(exec_name.as_str(), "npx" | "pnpx" | "bunx") {
+                    words = skip_flag_strings(rest, EXEC_VALUE_FLAGS, &[]);
+                    continue;
+                }
+                if matches!(exec_name.as_str(), "npm" | "pnpm" | "yarn" | "bun") {
+                    let pos = skip_flag_strings(rest, PKG_VALUE_FLAGS, &[]);
+                    if let [sub, tail @ ..] = pos
+                        && matches!(sub.as_str(), "exec" | "x" | "dlx")
+                    {
+                        words = skip_flag_strings(tail, EXEC_VALUE_FLAGS, &[]);
+                        continue;
+                    }
+                }
+            }
+            break;
+        }
+        let Some((prog, args)) = words.split_first() else {
+            continue;
+        };
+        let name = shell::program_name(prog);
+        match name.as_str() {
+            "pytest" | "py.test" => push_runner(out, TestRunner::Python),
+            _ if is_python_interpreter(&name) => {
+                if let Some((module, _)) = python_module_arg(args, String::as_str) {
+                    if module == "pytest" || module == "unittest" {
+                        push_runner(out, TestRunner::Python);
+                    } else if !matches!(
+                        module,
+                        "pip" | "venv" | "py_compile" | "compileall" | "http.server" | "json.tool"
+                    ) && !module.starts_with('-')
+                    {
+                        push_python_module_candidates(py_modules, dir.as_deref(), module);
+                    }
+                }
+            }
+            "cargo" => match skip_cargo_flags(args).first().map(String::as_str) {
+                Some("test" | "t" | "bench") => push_runner(out, TestRunner::Rust),
+                Some("run" | "r") => push_runner(out, TestRunner::RustRun),
+                Some("build" | "b" | "check" | "c" | "clippy" | "doc") => {
+                    push_runner(out, TestRunner::RustBuild);
+                }
+                _ => {}
+            },
+            "go" => match args.first().map(String::as_str) {
+                Some("test") => push_runner(out, TestRunner::Go),
+                Some("run") => push_runner(out, TestRunner::GoRun),
+                _ => {}
+            },
+            "dotnet" => {
+                match skip_flag_strings(args, &["-c", "--configuration", "-f", "--framework"], &[])
+                    .first()
+                    .map(String::as_str)
+                {
+                    Some("run") => push_runner(out, TestRunner::DotnetRun),
+                    Some("test" | "build" | "pack" | "publish") => {
+                        push_runner(out, TestRunner::DotnetTestBuild);
+                    }
+                    _ => {}
+                }
+            }
+            "vitest" | "jest" | "mocha" => push_runner(out, TestRunner::Js),
+            "bun" | "deno" | "npm" | "pnpm" | "yarn" => {
+                let pos = skip_flag_strings(args, PKG_VALUE_FLAGS, &[]);
+                match pos {
+                    [sub, ..] if matches!(sub.as_str(), "test" | "t" | "tst") => {
+                        push_runner(out, TestRunner::Js);
+                    }
+                    [sub, ..] if sub == "start" => {
+                        push_runner(out, TestRunner::PackageScript);
+                    }
+                    [run, script, ..] if matches!(run.as_str(), "run" | "run-script") => {
+                        if script == "test" || script.starts_with("test:") {
+                            push_runner(out, TestRunner::Js);
+                        } else {
+                            push_runner(out, TestRunner::PackageScript);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "node" if args.iter().any(|a| a == "--test") => push_runner(out, TestRunner::Js),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" | "cmd" => {
+                let inner = if name == "cmd" {
+                    Dialect::Cmd
+                } else {
+                    Dialect::Posix
+                };
+                if let Some(safety::Nested::Text(inner_text)) = safety::unwrap_shell(words) {
+                    let mut inner_mods = Vec::new();
+                    collect_test_runners(&inner_text, inner, depth + 1, out, &mut inner_mods);
+                    py_modules.extend(inner_mods.into_iter().map(|m| under(dir.as_deref(), &m)));
+                }
+                for body in simple
+                    .heredocs
+                    .iter()
+                    .map(String::as_str)
+                    .chain(simple.here_strings.iter().map(|w| w.text.as_str()))
+                {
+                    let mut inner_mods = Vec::new();
+                    collect_test_runners(body, inner, depth + 1, out, &mut inner_mods);
+                    py_modules.extend(inner_mods.into_iter().map(|m| under(dir.as_deref(), &m)));
+                }
+            }
+            "pwsh" | "powershell" => {
+                if let Some(at) = args.iter().position(|a| {
+                    a.eq_ignore_ascii_case("-c") || a.eq_ignore_ascii_case("-command")
+                }) && at + 1 < args.len()
+                {
+                    let inner_text = args[at + 1..].join(" ");
+                    let mut inner_mods = Vec::new();
+                    collect_test_runners(
+                        &inner_text,
+                        Dialect::PowerShell,
+                        depth + 1,
+                        out,
+                        &mut inner_mods,
+                    );
+                    py_modules.extend(inner_mods.into_iter().map(|m| under(dir.as_deref(), &m)));
+                }
+                for body in simple
+                    .heredocs
+                    .iter()
+                    .map(String::as_str)
+                    .chain(simple.here_strings.iter().map(|w| w.text.as_str()))
+                {
+                    let mut inner_mods = Vec::new();
+                    collect_test_runners(
+                        body,
+                        Dialect::PowerShell,
+                        depth + 1,
+                        out,
+                        &mut inner_mods,
+                    );
+                    py_modules.extend(inner_mods.into_iter().map(|m| under(dir.as_deref(), &m)));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Test runners and local `python -m <module>` candidate files invoked by `command`
+/// (unwrapping `uv run`, `npx`, `bash -c`, `cmd /c`, `pwsh -Command`), used after a refusal.
+pub fn discovered_test_runners_and_modules(
+    command: &str,
+    dialect: Dialect,
+) -> (Vec<TestRunner>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut py_modules = Vec::new();
+    collect_test_runners(command, dialect, 0, &mut out, &mut py_modules);
+    (out, py_modules)
 }
 
 /// The first argument that is not an option: `None` when an `inline` option (code or a
@@ -2553,10 +3428,20 @@ mod tests {
             assert_eq!(ps(unknown), Category::Unknown, "{unknown}");
         }
         let cmd = |c| classify(c, Dialect::Cmd);
-        for safe in ["dir /s /b src", "type a.txt | findstr foo", "echo %PATH%", "rem note"] {
+        for safe in [
+            "dir /s /b src",
+            "type a.txt | findstr foo",
+            "echo %PATH%",
+            "rem note",
+        ] {
             assert_eq!(cmd(safe), Category::Safe, "{safe}");
         }
-        for unknown in ["del /q x", "if exist a (del a)", "sort /o out.txt in.txt", "for %f in (*) do del %f"] {
+        for unknown in [
+            "del /q x",
+            "if exist a (del a)",
+            "sort /o out.txt in.txt",
+            "for %f in (*) do del %f",
+        ] {
             assert_eq!(cmd(unknown), Category::Unknown, "{unknown}");
         }
     }
@@ -2640,9 +3525,15 @@ mod tests {
         ] {
             assert_eq!(posix(command), Category::Build, "{command}");
         }
-        assert_eq!(classify(r".\gradlew.bat test", Dialect::PowerShell), Category::Build);
+        assert_eq!(
+            classify(r".\gradlew.bat test", Dialect::PowerShell),
+            Category::Build
+        );
         assert_eq!(posix("./gradlew publish"), Category::Unknown);
-        assert_eq!(posix("./gradlew test --init-script x.gradle"), Category::Unknown);
+        assert_eq!(
+            posix("./gradlew test --init-script x.gradle"),
+            Category::Unknown
+        );
         assert_eq!(posix("tools/gradlew test"), Category::Unknown);
     }
 
@@ -2720,9 +3611,16 @@ mod tests {
         assert_eq!(ps("python x.py; node y.js"), list(&["x.py", "y.js"]));
         assert_eq!(ps("Set-Location sub; python x.py"), list(&["sub/x.py"]));
         assert_eq!(ps("powershell -Command python c.py"), list(&["c.py"]));
+        assert_eq!(
+            posix("python -m unittest discover -s tests"),
+            list(&["tests"])
+        );
         // Modules, inline code, stdin and unknown words are no files.
         for command in [
             "python -m pytest",
+            "pytest -s -v",
+            "pytest -s -k test_foo",
+            "node --test --test-name-pattern foo",
             "python -m pip install pytest",
             r#"python -c "import os""#,
             "python - <<'EOF'\nprint(1)\nEOF",

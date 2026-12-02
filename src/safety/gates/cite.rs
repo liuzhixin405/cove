@@ -287,6 +287,7 @@ pub fn parse(prose: &str, exts: &HashSet<String>) -> Vec<Citation> {
                     .filter(|path| path.start() == 0)
                     .map(|path| normalize(path.as_str()))
             });
+            let is_named = named.is_some();
             let path = named.or_else(|| {
                 mentions
                     .iter()
@@ -303,7 +304,7 @@ pub fn parse(prose: &str, exts: &HashSet<String>) -> Vec<Citation> {
                     start,
                     end,
                     span: whole.range(),
-                    bound: true,
+                    bound: !is_named,
                 });
             }
         }
@@ -819,12 +820,15 @@ pub struct Analysis {
 }
 
 impl Analysis {
-    /// Something the model should correct (line offsets alone are only reported).
-    /// Wrong references and symbols the repository does not have. `unread` is recorded
-    /// but never nudges: replaying the real sessions it was nearly always a correct reply
-    /// that needed no reading (an MCP code tool, the project outline, a generic example).
+    /// Deterministic citation errors that warrant asking the model to correct its answer:
+    /// only explicit file references (`!citation.bound`) whose file does not exist or whose
+    /// line number exceeds the file's total lines. Heuristic signals (`Mismatch`,
+    /// `missing_symbols`, `unread`, and bare line numbers bound across sentences) are kept in
+    /// `CitationStats` for diagnostics without triggering duplicate full-text re-answers.
     pub fn needs_fix(&self) -> bool {
-        !self.missing_symbols.is_empty() || self.results.iter().any(|(_, verdict)| verdict.failed())
+        self.results.iter().any(|(citation, verdict)| {
+            !citation.bound && matches!(verdict, Verdict::Missing | Verdict::OutOfRange { .. })
+        })
     }
 
     pub fn stats(&self, nudged: bool) -> CitationStats {
@@ -1023,35 +1027,21 @@ pub fn analyze(files: &Files, input: &Input) -> Analysis {
     }
 }
 
-/// The model-facing request to correct the answer.
+/// The model-facing request to correct deterministic citation errors.
 pub fn nudge(analysis: &Analysis) -> String {
     let mut items = Vec::new();
     for (citation, verdict) in &analysis.results {
+        if citation.bound {
+            continue;
+        }
         let label = citation.label();
         match verdict {
             Verdict::Missing => items.push(format!("- {label} — no such file in the workspace")),
             Verdict::OutOfRange { lines } => {
                 items.push(format!("- {label} — the file has {lines} lines"))
             }
-            Verdict::Mismatch { anchor } => {
-                items.push(format!("- {label} — `{anchor}` is not in that file"))
-            }
-            Verdict::Offset { anchor, line } => items.push(format!(
-                "- {label} — `{anchor}` is not near that line (found at line {line})"
-            )),
             _ => {}
         }
-    }
-    if !analysis.missing_symbols.is_empty() {
-        let names: Vec<String> = analysis
-            .missing_symbols
-            .iter()
-            .map(|name| format!("`{name}`"))
-            .collect();
-        items.push(format!(
-            "- {} — not found anywhere in the workspace",
-            names.join(", ")
-        ));
     }
     let mut out = String::from("[system: ");
     if !items.is_empty() {
@@ -1063,6 +1053,27 @@ pub fn nudge(analysis: &Analysis) -> String {
     }
     out.push_str(" Give the final answer again, no longer than before; change only what was wrong and do not add a sources section.]");
     out
+}
+
+/// Terminal notice shown before asking the model to fix deterministic citation errors.
+fn recheck_notice(analysis: &Analysis) -> String {
+    let items: Vec<String> = analysis
+        .results
+        .iter()
+        .filter(|(citation, _)| !citation.bound)
+        .filter_map(|(citation, verdict)| match verdict {
+            Verdict::Missing => Some(format!("{}（文件不存在）", citation.label())),
+            Verdict::OutOfRange { lines } => {
+                Some(format!("{}（文件共 {lines} 行）", citation.label()))
+            }
+            _ => None,
+        })
+        .take(3)
+        .collect();
+    format!(
+        "[引用核实] 回复中引用的文件或行号有误：{}；正在核实修正",
+        items.join("、")
+    )
 }
 
 /// The user-facing notice for line offsets (no model call is spent on them).
@@ -1331,6 +1342,7 @@ impl TurnHook for Citations {
                         state.nudged = true;
                     }
                     self.evidence.set_citations(analysis.stats(true));
+                    self.notice(recheck_notice(&analysis)).await;
                     return Some(nudge(&analysis));
                 }
                 self.evidence.set_citations(analysis.stats(true));
@@ -1978,35 +1990,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gate_records_unread_and_nudges_missing_symbols() {
-        // Unread is recorded, not nudged: replaying real sessions showed nudging it misfires.
+    async fn gate_records_unread_and_heuristics_without_false_nudge() {
+        // Unread, comparison symbols (`Mismatch`/`missing_symbols`), and cross-sentence bare
+        // line numbers (`ADR 000043 第 44 行` after `shop/pricing.py:4`) are recorded in stats
+        // without triggering duplicate re-answers.
         let mut unread = gate(50);
         unread.start(false).await;
         assert_eq!(unread.finish(GOOD).await, None);
         assert!(unread.evidence.citations().unwrap().unread);
-        let mut missing = gate(50);
-        missing.start(true).await;
-        let nudge = missing
-            .finish("`src/QuoteHub.Wire` 里的解码器类叫 `Decoder`，它先 `Wrap` 到缓冲区上，`Codec` 负责整数。")
-            .await
-            .unwrap();
-        assert!(
-            nudge.contains("`Decoder`, `Wrap` — not found anywhere in the workspace"),
-            "{nudge}"
-        );
-        // The corrected answer passes; the nudge text itself is no source.
-        missing
-            .session
-            .messages
-            .push(crate::domain::Message::notice(nudge));
+        let mut heuristic = gate(50);
+        heuristic.start(true).await;
         assert_eq!(
-            missing
-                .finish("`src/QuoteHub.Wire` 的编解码是手写的，`Codec`（`src/QuoteHub.Wire/Codec.cs:2`）读整数。")
+            heuristic
+                .finish("`src/QuoteHub.Wire` 里的解码器类叫 `Decoder`，它先 `Wrap` 到缓冲区上，`Codec` 负责整数。")
                 .await,
             None
         );
-        let stats = missing.evidence.citations().unwrap();
-        assert_eq!((stats.missing_symbols, stats.nudged), (0, true));
+        let stats = heuristic.evidence.citations().unwrap();
+        assert_eq!((stats.missing_symbols, stats.nudged), (2, false));
+
+        let mut bare_adr = gate(50);
+        bare_adr.start(true).await;
+        assert_eq!(
+            bare_adr
+                .finish("结算折扣在 `shop/pricing.py:4` 的 `apply_discount`；设计规定默认关闭（ADR 000043 第 44 行）。")
+                .await,
+            None
+        );
+        assert!(!bare_adr.evidence.citations().unwrap().nudged);
     }
 
     /// Replays the final answers of saved sessions through the check, without calling a

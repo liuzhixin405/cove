@@ -122,7 +122,7 @@ impl Authorizer for MemoryOnly {
                 return Err(Error::Cancelled);
             }
             match effect {
-                Effect::Read => Ok(()),
+                Effect::Read | Effect::ReadPath(_) => Ok(()),
                 Effect::Write(path) if self.directories.iter().any(|dir| path.starts_with(dir)) => {
                     Ok(())
                 }
@@ -901,12 +901,16 @@ Finish with a brief summary of what you merged, updated or pruned (or that nothi
                 .is_ok_and(|dreamed| !dreamed.contains(&session.id))
     }
 
-    /// Cancels a background run (its completed entry writes are atomic) and waits briefly.
+    /// Cancels a background run (its completed entry writes are atomic) and waits briefly;
+    /// aborts the task if it still has not stopped when `limit` expires.
     pub async fn shutdown(&self, limit: Duration) {
         self.cancel.cancel();
         let task = self.task.lock().ok().and_then(|mut task| task.take());
-        if let Some(task) = task {
-            let _ = tokio::time::timeout(limit, task).await;
+        if let Some(mut task) = task
+            && tokio::time::timeout(limit, &mut task).await.is_err()
+        {
+            task.abort();
+            let _ = task.await;
         }
     }
 }

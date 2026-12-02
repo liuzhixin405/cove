@@ -198,7 +198,11 @@ impl Reviewer {
 /// The review before a commit, shared by the pre-commit gate and `/commit`.
 pub enum CommitReview {
     /// `commit_review`: `On` or `Auto` (an `Off` review is not built).
-    Builtin { mode: Switch, reviewer: Reviewer },
+    Builtin {
+        mode: Switch,
+        block: Severity,
+        reviewer: Reviewer,
+    },
     /// `review_commands` with `review_when` `commit` or `both`.
     Project(Arc<CommandReview>),
 }
@@ -220,48 +224,97 @@ impl CommitReview {
         }
     }
 
+    /// Critical finding when a project review script or configuration file was altered since startup.
+    pub fn tampered_finding(&self) -> Option<Finding> {
+        let Self::Project(review) = self else {
+            return None;
+        };
+        let tampered = review.tampered();
+        (!tampered.is_empty()).then(|| Finding {
+            severity: Severity::Critical,
+            file: tampered.first().cloned(),
+            line: None,
+            title: format!(
+                "the project's review depends on {} and it changed since cove started",
+                tampered.join(", ")
+            ),
+            detail: "Restore it; do not change the review command or its configuration to pass the review. If it really needs a change, tell the user.".into(),
+        })
+    }
+
     /// The verdict on the staged change; `Issues` holds only what blocks the commit.
     pub async fn review(&self, request: &str, diff: &str, cancel: CancellationToken) -> Verdict {
+        self.review_detailed(request, diff, cancel).await.0
+    }
+
+    /// Like [`Self::review`], additionally returning the count of non-blocking advisory findings.
+    pub async fn review_detailed(
+        &self,
+        request: &str,
+        diff: &str,
+        cancel: CancellationToken,
+    ) -> (Verdict, usize) {
         match self {
-            Self::Builtin { reviewer, .. } => {
-                reviewer.review(commit_task(request, diff), cancel).await
-            }
+            Self::Builtin {
+                block, reviewer, ..
+            } => match reviewer.review(commit_task(request, diff), cancel).await {
+                Verdict::Issues(findings) => {
+                    let total = findings.len();
+                    let blocking: Vec<Finding> = findings
+                        .into_iter()
+                        .filter(|f| f.severity >= *block)
+                        .collect();
+                    let advisory = total.saturating_sub(blocking.len());
+                    if blocking.is_empty() {
+                        (Verdict::Passed, advisory)
+                    } else {
+                        (Verdict::Issues(blocking), advisory)
+                    }
+                }
+                other => (other, 0),
+            },
             Self::Project(review) => {
                 let tampered = review.tampered();
                 if !tampered.is_empty() {
                     // A skipped review lets a commit through; one whose command was
                     // changed must not.
-                    return Verdict::Issues(vec![Finding {
-                        severity: Severity::Critical,
-                        file: tampered.first().cloned(),
-                        line: None,
-                        title: format!(
-                            "the project's review depends on {} and it changed since cove started",
-                            tampered.join(", ")
-                        ),
-                        detail: "Restore it; do not change the review command or its configuration to pass the review. If it really needs a change, tell the user.".into(),
-                    }]);
+                    return (
+                        Verdict::Issues(vec![Finding {
+                            severity: Severity::Critical,
+                            file: tampered.first().cloned(),
+                            line: None,
+                            title: format!(
+                                "the project's review depends on {} and it changed since cove started",
+                                tampered.join(", ")
+                            ),
+                            detail: "Restore it; do not change the review command or its configuration to pass the review. If it really needs a change, tell the user.".into(),
+                        }]),
+                        0,
+                    );
                 }
                 if review.passed_now() {
-                    return Verdict::Passed;
+                    return (Verdict::Passed, 0);
                 }
                 match review.run(Point::Commit, 1, None, request, cancel).await {
-                    Err(err) => Verdict::Skipped(err.to_string()),
+                    Err(err) => (Verdict::Skipped(err.to_string()), 0),
                     Ok(run) => match run.verdict {
                         Verdict::Issues(findings) => {
-                            let (blocking, _) = review.blocking(&findings);
+                            let (blocking, rest) = review.blocking(&findings);
                             if blocking.is_empty() {
-                                Verdict::Passed
+                                (Verdict::Passed, rest.len())
                             } else {
-                                Verdict::Issues(blocking)
+                                (Verdict::Issues(blocking), rest.len())
                             }
                         }
                         // An unreadable review does not hold every commit back.
-                        Verdict::Unparsed(_) => Verdict::Skipped(
-                            "审查命令的输出格式无法识别（JSON、[HIGH] 级别标记或 NO_ISSUES）"
-                                .into(),
+                        Verdict::Unparsed(_) => (
+                            Verdict::Skipped(
+                                "审查命令的输出格式无法识别（JSON、[HIGH] 级别标记或 NO_ISSUES）"
+                                    .into(),
+                            ),
+                            0,
                         ),
-                        other => other,
+                        other => (other, 0),
                     },
                 }
             }
@@ -608,9 +661,12 @@ impl DoneReview {
                             &diff,
                             self.evidence.callers().as_deref(),
                         ),
-                        cancel,
+                        cancel.clone(),
                     )
                     .await;
+                if cancel.is_cancelled() {
+                    return Err(crate::domain::Error::Cancelled);
+                }
                 (verdict, 1, Severity::Low)
             }
             DoneReviewer::Project(review) => {

@@ -1364,22 +1364,7 @@ pub fn read_only_shell(command: &str) -> bool {
 
 /// Tools whose effects a snapshot must precede.
 pub fn mutating(name: &str, input: &Value) -> bool {
-    match name {
-        "write" | "edit" | "draw_image" | "execute_plan" => true,
-        // Sub-agents default to read mode; write mode or a writing agent type mutates.
-        "agent" => {
-            input.get("mode").and_then(Value::as_str) == Some("write")
-                || input
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .is_some_and(|kind| !matches!(kind, "read" | "explore" | "plan" | "review"))
-        }
-        "shell" => input
-            .get("command")
-            .and_then(Value::as_str)
-            .is_none_or(|command| !read_only_shell(command)),
-        _ => false,
-    }
+    crate::tools::meta::needs_snapshot(name, input)
 }
 
 fn label(name: &str, input: &Value) -> String {
@@ -1528,7 +1513,11 @@ mod tests {
             &serde_json::json!({"command":"python x.py"})
         ));
         assert!(!mutating("agent", &serde_json::json!({"mode":"read"})));
-        assert!(!mutating("agent", &serde_json::json!({"prompt":"look"})));
+        assert!(!mutating(
+            "agent",
+            &serde_json::json!({"type":"Explore","prompt":"look"})
+        ));
+        assert!(mutating("agent", &serde_json::json!({"prompt":"look"})));
         assert!(mutating("agent", &serde_json::json!({"type":"general"})));
         assert!(mutating("agent", &serde_json::json!({"mode":"write"})));
     }

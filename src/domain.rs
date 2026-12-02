@@ -29,7 +29,7 @@ pub enum Error {
     Unattended(String),
     #[error("模型服务：{0}")]
     Provider(String),
-    #[error("tool: {0}")]
+    #[error("{0}")]
     Tool(String),
     #[error("事件接收端已断开")]
     ConsumerClosed,
@@ -231,8 +231,157 @@ pub trait Provider: Send + Sync {
     ) -> BoxFuture<'_, Result<ModelResponse>>;
 }
 
+/// Framing and single-key behavior of an interactive terminal prompt.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PromptKind {
+    /// Free-text line input; always waits for Enter and never intercepts single keys.
+    #[default]
+    Line,
+    /// Choice or confirmation prompt with explicit `single_keys` / `options`.
+    Confirm,
+    /// Yellow-framed permission approval box.
+    Approval,
+}
+
+#[derive(Clone, Debug)]
+pub struct Prompt {
+    pub text: String,
+    pub kind: PromptKind,
+    /// Lowercase ASCII keys that submit immediately on an empty input line.
+    pub single_keys: Vec<char>,
+    /// Numbered options `(number, label)` walked by Up/Down.
+    pub options: Vec<(String, String)>,
+    pub masked: bool,
+}
+
+impl Prompt {
+    pub fn line(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: PromptKind::Line,
+            single_keys: Vec::new(),
+            options: Vec::new(),
+            masked: false,
+        }
+    }
+
+    pub fn masked(text: impl Into<String>) -> Self {
+        Self {
+            masked: true,
+            ..Self::line(text)
+        }
+    }
+
+    pub fn confirm(text: impl Into<String>, single_keys: &[char]) -> Self {
+        Self {
+            text: text.into(),
+            kind: PromptKind::Confirm,
+            single_keys: single_keys.iter().map(char::to_ascii_lowercase).collect(),
+            options: Vec::new(),
+            masked: false,
+        }
+    }
+
+    pub fn choice(
+        text: impl Into<String>,
+        single_keys: Vec<char>,
+        options: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            kind: PromptKind::Confirm,
+            single_keys: single_keys
+                .into_iter()
+                .map(|c| c.to_ascii_lowercase())
+                .collect(),
+            options,
+            masked: false,
+        }
+    }
+
+    pub fn approval(
+        text: impl Into<String>,
+        single_keys: Vec<char>,
+        options: Vec<(String, String)>,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            kind: PromptKind::Approval,
+            single_keys: single_keys
+                .into_iter()
+                .map(|c| c.to_ascii_lowercase())
+                .collect(),
+            options,
+            masked: false,
+        }
+    }
+}
+
 pub trait UserInput: Send + Sync {
+    fn ask_prompt(
+        &self,
+        prompt: Prompt,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<String>> {
+        self.answer(prompt.text, cancel)
+    }
+
     fn answer(&self, prompt: String, cancel: CancellationToken) -> BoxFuture<'_, Result<String>>;
+}
+
+/// Shared signal allowing `Ctrl+S` in the console to skip end-of-turn checks (`verifier`
+/// and `DoneReview`) only while one is actively running, without race windows.
+#[derive(Default)]
+pub struct SkipChecks {
+    active: std::sync::atomic::AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl SkipChecks {
+    pub fn is_active(&self) -> bool {
+        self.active.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn trigger(&self) -> bool {
+        if self.is_active() {
+            self.notify.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Runs `fut` while marking finish checks active so `Ctrl+S` may skip them.
+    /// On skip, cancels `child_cancel` and awaits `fut` to completion (`AGENTS.md` §一) so
+    /// sub-agent spend is recorded in `Ledger` and child processes clean up deterministically.
+    pub async fn run<T, F: std::future::Future<Output = T>>(
+        &self,
+        fut: F,
+        child_cancel: &CancellationToken,
+    ) -> Option<T> {
+        struct Guard<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let notified = self.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        tokio::pin!(fut);
+        self.active
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _guard = Guard(&self.active);
+        tokio::select! {
+            biased;
+            res = &mut fut => Some(res),
+            () = &mut notified => {
+                child_cancel.cancel();
+                let _ = fut.await;
+                None
+            }
+        }
+    }
 }
 
 /// Guidance typed while a task runs. The agent waits on it during a model call; when

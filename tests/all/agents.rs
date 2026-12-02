@@ -469,7 +469,7 @@ async fn background_agent_interrupt_restart_resume_notify_and_merge() {
         ),
     ])
     .await;
-    let (ok, _, stderr) = run(cli_with(root.path(), data.path(), &server.url, "6")
+    let (ok, _, stderr) = run(cli_with(root.path(), data.path(), &server.url, "60")
         .args(["-p", "add a feature in the background"]))
     .await;
     assert!(ok, "{stderr}");

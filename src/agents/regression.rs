@@ -1,11 +1,10 @@
 //! `regression` tool: proves a test catches the defect a change fixed.
 //!
-//! The listed production files are temporarily restored to their baseline (the task
-//! checkpoint's before-image, or a git revision), the selected tests run and must really
-//! fail; then the current content is restored and the same tests must pass. Build errors,
-//! skipped or absent tests and timeouts are `unverified`, never proof. The swap is journaled
-//! through [`Workspace::swap_in`] before any file changes, so a crash leaves a journal that
-//! `/resolve` (or `/status agents repair`) uses to put the current content back.
+//! The listed production files are restored to their baseline inside an isolated
+//! [`crate::session::check_slot::CheckSlot`] (never overwriting files in the user's
+//! real workspace), the selected tests run there and must really fail; then the same
+//! tests run on the current workspace and must pass. Build errors, skipped or absent
+//! tests and timeouts are `unverified`, never proof.
 
 use std::{
     collections::BTreeMap,
@@ -335,7 +334,7 @@ impl Regression {
         args: &Args,
         files: &[PathBuf],
         cancel: &CancellationToken,
-    ) -> Result<Vec<(PathBuf, String)>> {
+    ) -> Result<Vec<(PathBuf, Vec<u8>)>> {
         let mut out = Vec::new();
         match args.baseline.as_deref().unwrap_or("checkpoint") {
             "checkpoint" => {
@@ -343,7 +342,7 @@ impl Regression {
                     Error::Tool("no task checkpoint here; pass baseline=\"git:<rev>\"".into())
                 })?;
                 for file in files {
-                    let baseline = workspace.baseline(file)?.ok_or_else(|| {
+                    let baseline = workspace.baseline_bytes(file)?.ok_or_else(|| {
                         Error::Tool(format!(
                             "{} was created by this task; there is no earlier version to test against",
                             crate::paths::display(file)
@@ -366,12 +365,14 @@ impl Regression {
                 }
                 for file in files {
                     let spec = format!("{rev}:{}", file.to_string_lossy().replace('\\', "/"));
-                    let output =
-                        crate::agents::worktree::git(&self.root, &["show", &spec], cancel).await?;
+                    let output = crate::process::git::Git::new(&self.root)
+                        .args(["show", &spec])
+                        .output(cancel)
+                        .await?;
                     if !output.ok {
                         return Err(Error::Tool(format!(
                             "git show {spec} failed: {}",
-                            output.text()
+                            output.stderr_text().trim()
                         )));
                     }
                     out.push((file.clone(), output.stdout));
@@ -396,7 +397,7 @@ impl Regression {
         }
         // Tests run while they keep working; `timeout` only bounds the total.
         let output = process::shell_live(
-            &self.root,
+            &crate::paths::plain(&self.root),
             command,
             process::Limit::watched(timeout, process::IDLE_LIMIT),
             cancel.clone(),
@@ -458,25 +459,44 @@ impl Regression {
         let Some(workspace) = self.workspace.clone() else {
             return failed("regression verification needs a workspace journal here".into());
         };
-        let _ = workspace.note_shell();
         let timeout = Duration::from_secs(args.timeout_seconds.unwrap_or(3600).clamp(10, 3600));
-        if let Err(err) = workspace.swap_in(baselines) {
-            return match err {
-                Error::Uncertain(_) => Err(err),
-                err => failed(format!("could not restore the baseline: {err}")),
-            };
+        let slot = crate::session::check_slot::CheckSlot::new(
+            workspace.store_root(),
+            &self.root,
+            String::new(),
+        );
+        if let Some(progress) = &self.progress {
+            progress
+                .line(format!("[regression:baseline] $ {command}"), false)
+                .await;
         }
-        let before = self
-            .run(args.runner, &command, "baseline", timeout, &cancel)
-            .await;
-        // Always put the current content back before anything else, cancellation included.
-        let restored = workspace.swap_restore();
-        if let Err(err) = restored {
-            return Err(Error::Uncertain(format!(
-                "regression verification could not restore current files: {err}"
-            )));
-        }
-        let before = before?;
+        let baseline_output = match slot
+            .run_with_overrides(
+                &baselines,
+                &[],
+                &command,
+                process::Limit::watched(timeout, process::IDLE_LIMIT),
+                &[],
+                false,
+                self.progress.clone(),
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(err @ (Error::Cancelled | Error::Uncertain(_))) => return Err(err),
+            Err(err) => return failed(err.to_string()),
+        };
+        let baseline_outcomes = match args.runner {
+            Runner::Cargo => Ok(cargo_outcomes(&baseline_output.stdout)),
+            Runner::Go => go_outcomes(&baseline_output.stdout),
+            Runner::Command => Ok(BTreeMap::new()),
+        };
+        let before = Run {
+            output: baseline_output,
+            outcomes: baseline_outcomes,
+        };
+        let _ = workspace.note_shell();
         let after = self
             .run(args.runner, &command, "current", timeout, &cancel)
             .await?;
@@ -507,24 +527,6 @@ impl Regression {
             ..Default::default()
         })
     }
-}
-
-/// Repairs a regression swap a crash left behind; used by `/resolve` and `/status agents repair`.
-pub fn repair(workspace: &Workspace) -> Result<Option<String>> {
-    if workspace.pending_swap().is_none() {
-        return Ok(None);
-    }
-    workspace.swap_restore().map(Some)
-}
-
-pub fn pending_files(workspace: &Workspace) -> Option<String> {
-    workspace.pending_swap().map(|files| {
-        files
-            .iter()
-            .map(|file| crate::paths::display(file))
-            .collect::<Vec<_>>()
-            .join(", ")
-    })
 }
 
 #[cfg(test)]
@@ -613,13 +615,14 @@ mod tests {
         assert!(relative("src/lib.rs").is_ok());
     }
 
-    #[test]
-    fn swap_is_journaled_and_restored_after_a_crash() {
+    #[tokio::test]
+    async fn baseline_runs_in_isolated_slot_without_touching_workspace() {
         let data = tempfile::tempdir().unwrap();
         let root = tempfile::tempdir().unwrap();
         let store = crate::session::Store::open(data.path()).unwrap();
-        std::fs::write(root.path().join("lib.rs"), "old\n").unwrap();
-        let workspace = Workspace::new(root.path().into(), store.clone()).unwrap();
+        let file = root.path().join("lib.rs");
+        std::fs::write(&file, "old\n").unwrap();
+        let workspace = Workspace::new(root.path().into(), store).unwrap();
         workspace.begin().unwrap();
         workspace
             .replace(
@@ -628,50 +631,39 @@ mod tests {
                 "new\n",
             )
             .unwrap();
-        let baseline = workspace.baseline(std::path::Path::new("lib.rs")).unwrap().unwrap();
-        assert_eq!(baseline, "old\n");
-        workspace
-            .swap_in(vec![(PathBuf::from("lib.rs"), baseline)])
+        let mtime_before = std::fs::metadata(&file).unwrap().modified().unwrap();
+        let baseline = workspace
+            .baseline(std::path::Path::new("lib.rs"))
+            .unwrap()
             .unwrap();
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("lib.rs")).unwrap(),
-            "old\n"
+        let slot = crate::session::check_slot::CheckSlot::new(
+            workspace.store_root(),
+            &root.path().canonicalize().unwrap(),
+            String::new(),
         );
-        // Edits are refused while the file holds its baseline.
-        assert!(
-            workspace
-                .replace(
-                    &root.path().canonicalize().unwrap().join("lib.rs"),
-                    Some("old\n"),
-                    "x"
-                )
-                .is_err()
-        );
-        // "Crash": a fresh Workspace sees the journal and repairs it.
-        drop(workspace);
-        let reopened = Workspace::new(root.path().into(), store).unwrap();
-        assert!(pending_files(&reopened).unwrap().contains("lib.rs"));
-        assert!(repair(&reopened).unwrap().is_some());
-        assert_eq!(
-            std::fs::read_to_string(root.path().join("lib.rs")).unwrap(),
-            "new\n"
-        );
-        assert!(reopened.pending_swap().is_none());
-        assert!(repair(&reopened).unwrap().is_none());
-    }
-
-    #[test]
-    fn restore_refuses_to_overwrite_foreign_changes() {
-        let data = tempfile::tempdir().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        let store = crate::session::Store::open(data.path()).unwrap();
-        std::fs::write(root.path().join("a.rs"), "new\n").unwrap();
-        let workspace = Workspace::new(root.path().into(), store).unwrap();
-        workspace
-            .swap_in(vec![(PathBuf::from("a.rs"), "old\n".into())])
+        let cmd = if cfg!(windows) {
+            "Get-Content -LiteralPath lib.rs"
+        } else {
+            "cat lib.rs"
+        };
+        let out = slot
+            .run_with_overrides(
+                &[(PathBuf::from("lib.rs"), baseline.into_bytes())],
+                &[],
+                cmd,
+                process::Limit::from(Duration::from_secs(15)),
+                &[],
+                false,
+                None,
+                CancellationToken::new(),
+            )
+            .await
             .unwrap();
-        std::fs::write(root.path().join("a.rs"), "someone else\n").unwrap();
-        assert!(matches!(workspace.swap_restore(), Err(Error::Uncertain(_))));
-        assert!(workspace.pending_swap().is_some());
+        assert_eq!(out.stdout.trim(), "old");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().modified().unwrap(),
+            mtime_before
+        );
     }
 }

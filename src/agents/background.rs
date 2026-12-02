@@ -101,6 +101,9 @@ pub struct BackgroundAuthorizer {
     pub mode: Mode,
     /// The agent's own tree (its worktree); "inside the project" is judged against it.
     pub root: std::path::PathBuf,
+    /// Main workspace root + parent authorizer so `policies.json` `deny` rules apply in worktrees too.
+    pub main_root: Option<std::path::PathBuf>,
+    pub policy: Option<Arc<dyn Authorizer>>,
     pub queue: Arc<ApprovalQueue>,
     pub agent: String,
     /// Something this run was refused: scripts it wrote ask too.
@@ -110,11 +113,60 @@ pub struct BackgroundAuthorizer {
     pub live: Option<Arc<dyn UserInput>>,
 }
 
+impl BackgroundAuthorizer {
+    fn denied_by_policy(&self, effect: &Effect) -> bool {
+        let Some(policy) = &self.policy else {
+            return false;
+        };
+        policy.is_denied(effect)
+            || self
+                .main_root
+                .as_ref()
+                .and_then(|main| {
+                    crate::safety::permission::rebase_effect_for_worktree(effect, &self.root, main)
+                })
+                .is_some_and(|rebased| policy.is_denied(&rebased))
+    }
+
+    fn rule_decision(&self, effect: &Effect) -> crate::safety::permission::policy::RuleDecision {
+        use crate::safety::permission::policy::RuleDecision;
+        let Some(policy) = &self.policy else {
+            return RuleDecision::None;
+        };
+        if self.denied_by_policy(effect) {
+            return RuleDecision::Deny;
+        }
+        let raw = policy.policy_rule_decision(effect);
+        let reb = self
+            .main_root
+            .as_ref()
+            .and_then(|main| {
+                crate::safety::permission::rebase_effect_for_worktree(effect, &self.root, main)
+            })
+            .map_or(RuleDecision::None, |r| policy.policy_rule_decision(&r));
+        match (raw, reb) {
+            (RuleDecision::Deny, _) | (_, RuleDecision::Deny) => RuleDecision::Deny,
+            (RuleDecision::Ask, _) | (_, RuleDecision::Ask) => RuleDecision::Ask,
+            (RuleDecision::Allow, _) | (_, RuleDecision::Allow) => RuleDecision::Allow,
+            _ => RuleDecision::None,
+        }
+    }
+}
+
 impl Authorizer for BackgroundAuthorizer {
     fn authorize(&self, effect: Effect, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
+        let rule_dec = self.rule_decision(&effect);
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
+            }
+            if rule_dec == crate::safety::permission::policy::RuleDecision::Deny {
+                self.refused
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(Error::Denied(format!(
+                    "{}: denied by policy rule",
+                    describe(&effect)
+                )));
             }
             // Same decision as the foreground task, judged in the agent's own tree.
             let roots = [self.root.clone()];
@@ -125,7 +177,7 @@ impl Authorizer for BackgroundAuthorizer {
                 _ => crate::safety::permission::shell::Dialect::host(),
             };
             let refused = &self.refused;
-            let decision = crate::safety::permission::decide_after(
+            let base_decision = crate::safety::permission::decide_after(
                 self.mode,
                 &effect,
                 &[],
@@ -134,17 +186,39 @@ impl Authorizer for BackgroundAuthorizer {
                 dialect,
                 refused.load(std::sync::atomic::Ordering::Relaxed),
             );
+            let decision = match (&base_decision, rule_dec) {
+                (Decision::Deny(_), _) => base_decision,
+                (_, _) if self.mode == Mode::Bypass => base_decision,
+                (_, crate::safety::permission::policy::RuleDecision::Ask) => Decision::Ask,
+                (_, crate::safety::permission::policy::RuleDecision::Allow)
+                    if self.mode != Mode::Plan || matches!(effect, Effect::ReadOutside(_)) =>
+                {
+                    Decision::Allow
+                }
+                _ => base_decision,
+            };
             let refuse = || refused.store(true, std::sync::atomic::Ordering::Relaxed);
             let description = describe(&effect);
             match decision {
                 Decision::Allow => Ok(()),
-                Decision::Deny(reason) => Err(Error::Approval(format!("{description}: {reason}"))),
+                Decision::Deny(reason) => {
+                    if self.mode != Mode::Plan
+                        || reason.starts_with("blocked")
+                        || reason.contains("policy")
+                    {
+                        refuse();
+                    }
+                    Err(Error::Denied(format!("{description}: {reason}")))
+                }
                 Decision::Ask if self.live.is_some() => {
                     let input = self.live.as_ref().expect("checked");
-                    let prompt = format!("[{}] 批准 {description}？[y/N] ", self.agent);
+                    let prompt = crate::domain::Prompt::confirm(
+                        format!("[{}] 批准 {description}？[y/N] ", self.agent),
+                        &['y'],
+                    );
                     let answer = tokio::select! {
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
-                        answer = input.answer(prompt, cancel.clone()) => answer?,
+                        answer = input.ask_prompt(prompt, cancel.clone()) => answer?,
                     };
                     if answer.trim().eq_ignore_ascii_case("y") {
                         Ok(())
@@ -184,6 +258,24 @@ impl Authorizer for BackgroundAuthorizer {
                 }
             }
         })
+    }
+
+    fn is_denied(&self, effect: &Effect) -> bool {
+        self.denied_by_policy(effect)
+    }
+
+    fn blocks_walk_entry(&self, effect: &Effect) -> bool {
+        self.denied_by_policy(effect)
+            || (self.mode != Mode::Bypass
+                && matches!(effect, Effect::ReadPath(_) | Effect::ReadOutside(_))
+                && self.rule_decision(effect)
+                    == crate::safety::permission::policy::RuleDecision::Ask)
+    }
+
+    fn has_read_deny_rules(&self) -> bool {
+        self.policy
+            .as_ref()
+            .is_some_and(|policy| policy.has_read_deny_rules())
     }
 }
 
@@ -740,6 +832,8 @@ impl AgentHub {
         let authorizer = Arc::new(BackgroundAuthorizer {
             mode: self.permission,
             root: root.clone(),
+            main_root: Some(self.root.clone()),
+            policy: Some(self.authorizer.clone()),
             queue: self.approvals.clone(),
             agent: format!("agent {short}"),
             refused: Default::default(),
@@ -1020,6 +1114,7 @@ impl AgentHub {
                         content: "Interrupted with unknown outcome; the operator confirmed resuming without replay. Inspect the effects before relying on them.".into(),
                         failed: true, ..Default::default() });
                     session.task_failures += 1;
+                    session.task_sticky_failure = true;
                 }
             }
             self.store.save(&session)?;
@@ -1458,6 +1553,8 @@ mod tests {
         let authorizer = BackgroundAuthorizer {
             mode: Mode::Ask,
             root: std::env::temp_dir(),
+            main_root: None,
+            policy: None,
             queue: queue.clone(),
             agent: "agent x".into(),
             refused: Default::default(),
@@ -1485,6 +1582,8 @@ mod tests {
         let headless = BackgroundAuthorizer {
             mode: Mode::Ask,
             root: std::env::temp_dir(),
+            main_root: None,
+            policy: None,
             queue: Arc::new(ApprovalQueue::new(false, Arc::default())),
             agent: "agent y".into(),
             refused: Default::default(),
@@ -1520,6 +1619,8 @@ mod tests {
         let authorizer = BackgroundAuthorizer {
             mode: Mode::Ask,
             root: std::env::temp_dir(),
+            main_root: None,
+            policy: None,
             queue: queue.clone(),
             agent: "race b".into(),
             refused: Default::default(),
@@ -1545,6 +1646,8 @@ mod tests {
         let authorizer = BackgroundAuthorizer {
             mode: Mode::Ask,
             root: std::env::temp_dir(),
+            main_root: None,
+            policy: None,
             queue: queue.clone(),
             agent: "race b".into(),
             refused: Default::default(),

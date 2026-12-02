@@ -31,6 +31,11 @@ pub enum Purpose {
 pub trait ModelPolicy: Send + Sync {
     /// A new task starts.
     fn begin_task(&self, prompt: &str);
+    /// A new task starts, knowing whether user image attachments are already present.
+    fn begin_task_with_images(&self, prompt: &str, has_images: bool) {
+        let _ = has_images;
+        self.begin_task(prompt);
+    }
     /// Model for the next request; `None` lets the provider use its default.
     fn model_for(&self, purpose: Purpose) -> Option<String>;
     /// The verification gate failed; returns a notice when the task moved models.
@@ -54,6 +59,10 @@ const COMPLEX_KEYWORDS: &[&str] = &[
     "optimize",
     "performance",
     "security audit",
+    "investigate",
+    "root cause",
+    "diagnose",
+    "incident",
     "重构",
     "架构",
     "设计",
@@ -63,6 +72,18 @@ const COMPLEX_KEYWORDS: &[&str] = &[
     "优化",
     "性能",
     "安全审计",
+    "排查",
+    "分析",
+    "定位",
+    "为什么",
+    "原因",
+    "故障",
+    "偶发",
+    "对比",
+    "审查",
+    "实现",
+    "跨仓",
+    "修复",
 ];
 const WEIGHT_KEYWORD: f64 = 0.45;
 const WEIGHT_LENGTH: f64 = 0.20;
@@ -110,6 +131,7 @@ struct State {
     task: Option<String>,
     /// `/model next` pins the next task's model, once; routing resumes after it.
     pin_next: Option<String>,
+    pinned: bool,
     routed_fast: bool,
     last: Option<String>,
     fell_back: bool,
@@ -235,6 +257,7 @@ impl ModelRouter {
         state.fast = fast.filter(|fast| !fast.trim().is_empty());
         state.configured_prices = configured_prices;
         state.task = None;
+        state.pinned = false;
         state.routed_fast = false;
         state.last = None;
     }
@@ -296,11 +319,17 @@ impl ModelRouter {
 
 impl ModelPolicy for ModelRouter {
     fn begin_task(&self, prompt: &str) {
+        self.begin_task_with_images(prompt, false);
+    }
+
+    fn begin_task_with_images(&self, prompt: &str, has_images: bool) {
         let mut state = self.state();
         state.fell_back = false;
         state.failed_batches = 0;
+        state.pinned = false;
         state.routed_fast = false;
         if let Some(pinned) = state.pin_next.take() {
+            state.pinned = true;
             state.routed_fast = state.fast_distinct() == Some(pinned.as_str());
             state.announce = Some(format!("本任务用 {pinned}（/model next 指定）"));
             state.task = Some(pinned);
@@ -316,7 +345,7 @@ impl ModelPolicy for ModelRouter {
             state.fast_failures.iter().filter(|failed| **failed).count() as f64
                 / state.fast_failures.len() as f64
         };
-        let premium = classify(prompt, failure_rate);
+        let premium = has_images || classify(prompt, failure_rate);
         let mut model = if premium {
             state.main.clone()
         } else {
@@ -398,16 +427,26 @@ impl ModelPolicy for ModelRouter {
     }
 }
 
-impl Provider for ModelRouter {
-    fn stream(
+impl ModelRouter {
+    fn stream_inner(
         &self,
         mut request: ModelRequest,
         events: mpsc::Sender<Event>,
         cancel: CancellationToken,
+        background: bool,
     ) -> BoxFuture<'_, Result<ModelResponse>> {
         Box::pin(async move {
+            let images = has_images(&request);
             let (mut model, announce, candidates) = {
                 let mut state = self.state();
+                if !background && images && state.routed_fast && !state.pinned {
+                    if state.fast_distinct() == request.model.as_deref() {
+                        request.model = Some(state.main.clone());
+                    }
+                    state.routed_fast = false;
+                    state.task = Some(state.main.clone());
+                    state.announce = None;
+                }
                 let model = request
                     .model
                     .clone()
@@ -417,12 +456,16 @@ impl Provider for ModelRouter {
                     .into_iter()
                     .flatten()
                     .collect();
-                (model, state.announce.take(), candidates)
+                let announce = if background {
+                    None
+                } else {
+                    state.announce.take()
+                };
+                (model, announce, candidates)
             };
             if let Some(announce) = announce {
                 emit(&events, &cancel, Event::Notice(announce)).await?;
             }
-            let images = has_images(&request);
             if images && !models::vision_capable(&model) {
                 match candidates
                     .iter()
@@ -495,6 +538,17 @@ impl Provider for ModelRouter {
     }
 }
 
+impl Provider for ModelRouter {
+    fn stream(
+        &self,
+        request: ModelRequest,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ModelResponse>> {
+        self.stream_inner(request, events, cancel, false)
+    }
+}
+
 /// `ModelRouter::background`: requests without a model go to the fast model.
 struct Background(Arc<ModelRouter>);
 
@@ -508,7 +562,7 @@ impl Provider for Background {
         if request.model.is_none() {
             request.model = self.0.model_for(Purpose::Background);
         }
-        self.0.stream(request, events, cancel)
+        self.0.stream_inner(request, events, cancel, true)
     }
 }
 

@@ -162,49 +162,172 @@ fn cargo_package(manifest: &Path) -> Option<String> {
     None
 }
 
+fn lib_declares_module(lib_rs: &Path, name: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(lib_rs) else {
+        return false;
+    };
+    let needle = format!("mod {name}");
+    let mut prev_has_path_attr = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue;
+        }
+        let line_has_path = trimmed.contains("#[path");
+        if !prev_has_path_attr
+            && !line_has_path
+            && trimmed.find(&needle).is_some_and(|at| {
+                let before_ok = at == 0
+                    || trimmed[..at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(|c| c.is_whitespace());
+                let after = &trimmed[at + needle.len()..];
+                before_ok
+                    && (after.starts_with(';')
+                        || after.starts_with(char::is_whitespace)
+                        || after.starts_with('{'))
+            })
+        {
+            return true;
+        }
+        prev_has_path_attr = line_has_path;
+    }
+    false
+}
+
+fn manifest_has_custom_tests(root: &Path) -> bool {
+    std::fs::read_to_string(root.join("Cargo.toml")).is_ok_and(|text| {
+        text.lines().any(|line| {
+            let trimmed = line.trim();
+            !trimmed.starts_with('#')
+                && (trimmed.starts_with("[[test]]") || trimmed.starts_with("autotests"))
+        })
+    })
+}
+
+/// Scopes a single-crate Rust project's `cargo test` when changes stay inside one top-level
+/// library module (`src/<mod>/...` or `src/<mod>.rs`) or integration test binary (`tests/<t>.rs`).
+fn single_crate_rust_test(root: &Path, changed: &[PathBuf]) -> String {
+    let lib_rs = root.join("src").join("lib.rs");
+    if changed.is_empty() || !lib_rs.is_file() {
+        return "cargo test".into();
+    }
+    let custom_tests = manifest_has_custom_tests(root);
+    let mut modules: Vec<String> = Vec::new();
+    let mut integration: Vec<String> = Vec::new();
+    for path in changed {
+        if documentation(path) {
+            continue;
+        }
+        let parts: Vec<String> = path
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        match parts.as_slice() {
+            [first, second] if first == "src" && (second == "lib.rs" || second == "main.rs") => {
+                return "cargo test".into();
+            }
+            [first, second, ..] if first == "src" && second == "bin" => {
+                return "cargo test".into();
+            }
+            [first, second, ..] if first == "src" => {
+                let name = second.strip_suffix(".rs").unwrap_or(second);
+                if name.is_empty()
+                    || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    || !lib_declares_module(&lib_rs, name)
+                    || root.join("tests").join(format!("{name}.rs")).is_file()
+                {
+                    return "cargo test".into();
+                }
+                if !modules.iter().any(|m| m == name) {
+                    modules.push(name.to_owned());
+                }
+            }
+            [first, second] if first == "tests" && second.ends_with(".rs") && !custom_tests => {
+                let name = second.trim_end_matches(".rs");
+                if !integration.iter().any(|t| t == name) {
+                    integration.push(name.to_owned());
+                }
+            }
+            [first, dir, _, ..]
+                if first == "tests"
+                    && !custom_tests
+                    && root.join("tests").join(dir).join("main.rs").is_file() =>
+            {
+                if !integration.iter().any(|t| t == dir) {
+                    integration.push(dir.clone());
+                }
+            }
+            _ => return "cargo test".into(),
+        }
+    }
+    if modules.len() == 1 && integration.is_empty() {
+        format!("cargo test --lib {}::", modules[0])
+    } else if modules.is_empty() && !integration.is_empty() {
+        format!(
+            "cargo test {}",
+            integration
+                .iter()
+                .map(|t| format!("--test {t}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        )
+    } else {
+        "cargo test".into()
+    }
+}
+
 /// Test commands for the project, scoped to the packages the changed files belong to.
 pub fn test_commands(root: &Path, changed: &[PathBuf]) -> Vec<String> {
     let mut commands = Vec::new();
     if root.join("Cargo.toml").is_file() {
         let workspace = std::fs::read_to_string(root.join("Cargo.toml"))
             .is_ok_and(|t| t.lines().any(|l| l.trim() == "[workspace]"));
-        let mut packages: Vec<String> = Vec::new();
-        let mut whole = !workspace || changed.is_empty();
-        for path in changed {
-            let mut dir = root.join(path).parent().map(Path::to_path_buf);
-            let mut found = None;
-            while let Some(current) = dir {
-                if !current.starts_with(root) {
-                    break;
-                }
-                let manifest = current.join("Cargo.toml");
-                if manifest.is_file() {
-                    found = Some((current.clone(), cargo_package(&manifest)));
-                    break;
-                }
-                dir = current.parent().map(Path::to_path_buf);
-            }
-            match found {
-                Some((dir, Some(name))) if dir != root => {
-                    if !packages.contains(&name) {
-                        packages.push(name);
-                    }
-                }
-                _ => whole = true,
-            }
-        }
-        commands.push(if whole || packages.is_empty() {
-            "cargo test".into()
+        if !workspace {
+            commands.push(single_crate_rust_test(root, changed));
         } else {
-            format!(
-                "cargo test {}",
-                packages
-                    .iter()
-                    .map(|p| format!("-p {p}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-            )
-        });
+            let mut packages: Vec<String> = Vec::new();
+            let mut whole = changed.is_empty();
+            for path in changed {
+                let mut dir = root.join(path).parent().map(Path::to_path_buf);
+                let mut found = None;
+                while let Some(current) = dir {
+                    if !current.starts_with(root) {
+                        break;
+                    }
+                    let manifest = current.join("Cargo.toml");
+                    if manifest.is_file() {
+                        found = Some((current.clone(), cargo_package(&manifest)));
+                        break;
+                    }
+                    dir = current.parent().map(Path::to_path_buf);
+                }
+                match found {
+                    Some((dir, Some(name))) if dir != root => {
+                        if !packages.contains(&name) {
+                            packages.push(name);
+                        }
+                    }
+                    _ => whole = true,
+                }
+            }
+            commands.push(if whole || packages.is_empty() {
+                "cargo test".into()
+            } else {
+                format!(
+                    "cargo test {}",
+                    packages
+                        .iter()
+                        .map(|p| format!("-p {p}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                )
+            });
+        }
     }
     if root.join("go.mod").is_file() {
         let mut dirs: Vec<String> = changed
@@ -848,9 +971,23 @@ impl CommandVerifier {
     }
 
     fn turn_commands(&self, changed: &[PathBuf]) -> Vec<String> {
+        self.commands_for(changed, false)
+    }
+
+    fn commit_commands(&self, changed: &[PathBuf]) -> Vec<String> {
+        self.commands_for(changed, true)
+    }
+
+    fn commands_for(&self, changed: &[PathBuf], commit: bool) -> Vec<String> {
         let mut commands = self.commands.clone();
         if let Some((true, _)) = &self.detected {
-            for command in test_commands(&self.root, changed) {
+            for mut command in test_commands(&self.root, changed) {
+                if commit
+                    && (command.starts_with("cargo test --lib ")
+                        || command.starts_with("cargo test --test "))
+                {
+                    command = "cargo test".into();
+                }
                 if !commands.contains(&command) {
                     commands.push(command);
                 }
@@ -887,7 +1024,7 @@ impl CommandVerifier {
         if let Some(path) = &self.ledger {
             let line = serde_json::json!({
                 "time": crate::session::now(),
-                "cwd": self.root,
+                "cwd": crate::paths::display(&self.root),
                 "command": check.command,
                 "status": check.status,
                 "exit_code": check.exit_code,
@@ -922,7 +1059,7 @@ impl CommandVerifier {
                 detail: String::new(),
             });
         }
-        let commands = self.turn_commands(&paths);
+        let commands = self.commit_commands(&paths);
         // Staged content may hold more than this task: the task's before is no baseline.
         let verification = self
             .run(&commands, false, false, staged.map(str::to_owned), cancel)
@@ -961,6 +1098,9 @@ impl CommandVerifier {
             Some(_) => work_tree_hash(&self.root, &cancel).await,
             None => None,
         };
+        if let (Some(evidence), Some(tree)) = (&self.evidence, &before) {
+            evidence.snapshot_tree_passes(tree);
+        }
         let judged = judged.or_else(|| before.clone());
         for command in commands {
             let this_task = self
@@ -1018,7 +1158,9 @@ impl CommandVerifier {
                 {
                     Ok(()) => {}
                     // Declined by the user or not askable: the check did not run.
-                    Err(Error::Approval(reason) | Error::Denied(reason)) => {
+                    Err(
+                        Error::Approval(reason) | Error::Denied(reason) | Error::Unattended(reason),
+                    ) => {
                         summary.push_str(&format!("not run  {command} ({reason})\n"));
                         self.record(CheckRecord {
                             command: command.clone(),
@@ -1046,8 +1188,9 @@ impl CommandVerifier {
                     .with_status(progress.clone(), format!("{stage} · {command}")),
                 None => limit.clone(),
             };
+            let plain_root = crate::paths::plain(&self.root);
             let output =
-                process::shell_live(&self.root, command, watched, cancel.clone(), None).await?;
+                process::shell_live(&plain_root, command, watched, cancel.clone(), None).await?;
             let duration_ms = started.elapsed().as_millis();
             if let Some(progress) = &self.progress {
                 let state = if output.stalled.is_some() {
@@ -1245,7 +1388,14 @@ impl CommandVerifier {
             Some(before) => before,
             None => {
                 let before = self
-                    .run_baseline(runner, command, task.files, limit.clone(), cancel)
+                    .run_baseline(
+                        runner,
+                        command,
+                        task.files,
+                        task.created,
+                        limit.clone(),
+                        cancel,
+                    )
                     .await?;
                 lock()?.insert(key, before.clone());
                 before
@@ -1254,34 +1404,102 @@ impl CommandVerifier {
         Ok(before.map(|before| Judged::split(runner, failing, &before, &created)))
     }
 
-    /// Runs `command` with `files` back at their content before the task; the failing tests,
-    /// or `None` when the files could not be swapped or the run timed out.
+    fn baseline_command(runner: Runner, command: &str, created: &[PathBuf]) -> Option<String> {
+        if created.is_empty() {
+            return Some(command.to_owned());
+        }
+        let created_keys: BTreeSet<String> = created.iter().map(|p| crate::paths::key(p)).collect();
+        match runner {
+            Runner::Pytest => {
+                if let Some((prefix, rest)) = command.split_once("pytest -q ") {
+                    let kept: Vec<&str> = rest
+                        .split_whitespace()
+                        .filter(|arg| {
+                            arg.starts_with('-')
+                                || !created_keys.contains(&crate::paths::key(Path::new(arg)))
+                        })
+                        .collect();
+                    let has_target = kept.iter().any(|arg| !arg.starts_with('-'));
+                    if !has_target {
+                        return None;
+                    }
+                    return Some(format!("{prefix}pytest -q {}", kept.join(" ")));
+                }
+                Some(command.to_owned())
+            }
+            Runner::Go => {
+                if let Some(rest) = command.strip_prefix("go test ")
+                    && rest != "./..."
+                {
+                    let kept: Vec<&str> = rest
+                        .split_whitespace()
+                        .filter(|pkg| {
+                            if pkg.starts_with('-') || *pkg == "." {
+                                return true;
+                            }
+                            let dir = pkg.trim_start_matches("./").trim_end_matches('/');
+                            let dir_prefix = format!("{}/", dir.to_ascii_lowercase());
+                            !created_keys.iter().any(|c| c.starts_with(&dir_prefix))
+                                || self_has_uncreated_go_file(dir, &created_keys)
+                        })
+                        .collect();
+                    let has_pkg = kept.iter().any(|arg| !arg.starts_with('-'));
+                    if !has_pkg {
+                        return None;
+                    }
+                    return Some(format!("go test {}", kept.join(" ")));
+                }
+                Some(command.to_owned())
+            }
+        }
+    }
+
+    /// Runs `command` with `files` back at their content before the task inside an isolated
+    /// `CheckSlot` (never modifying the real workspace); returns the failing tests, or `None`
+    /// when the run timed out.
     async fn run_baseline(
         &self,
         runner: Runner,
         command: &str,
-        files: Vec<(PathBuf, String)>,
+        files: Vec<(PathBuf, Vec<u8>)>,
+        created: Vec<PathBuf>,
         limit: process::Limit,
         cancel: &CancellationToken,
     ) -> Result<Option<BTreeSet<String>>> {
+        let baseline_cmd = match Self::baseline_command(runner, command, &created) {
+            Some(mut cmd) => {
+                if runner == Runner::Go
+                    && let Some(rest) = cmd.strip_prefix("go test ")
+                    && rest != "./..."
+                {
+                    let created_keys: BTreeSet<String> =
+                        created.iter().map(|p| crate::paths::key(p)).collect();
+                    let kept: Vec<&str> = rest
+                        .split_whitespace()
+                        .filter(|pkg| {
+                            if pkg.starts_with('-') || *pkg == "." {
+                                return true;
+                            }
+                            let dir = pkg.trim_start_matches("./").trim_end_matches('/');
+                            self.dir_has_existing_go_file(dir, &created_keys)
+                        })
+                        .collect();
+                    if !kept.iter().any(|arg| !arg.starts_with('-')) {
+                        return Ok(Some(BTreeSet::new()));
+                    }
+                    cmd = format!("go test {}", kept.join(" "));
+                }
+                cmd
+            }
+            // Every target on the command line was newly created in this task: 0 pre-existing failures.
+            None => return Ok(Some(BTreeSet::new())),
+        };
         if let Some(progress) = &self.progress {
             progress
-                .line(format!("[验证] 改动前基准 $ {command}"), false)
+                .line(format!("[验证] 改动前基准 $ {baseline_cmd}"), false)
                 .await;
         }
-        match self.workspace.swap_in(files) {
-            Ok(()) => {}
-            Err(err @ Error::Uncertain(_)) => return Err(err),
-            // An earlier swap still pending, a file that changed meanwhile: no baseline.
-            Err(_) => return Ok(None),
-        }
-        let swap = Swapped {
-            workspace: &self.workspace,
-            restored: false,
-        };
         let started = Instant::now();
-        // Bytecode caches go by mtime and size: a swapped-in file written in the same second
-        // as a same-sized edit would run stale code. Read none and write none.
         let env: Vec<(&str, String)> = match runner {
             Runner::Pytest => vec![
                 ("PYTHONDONTWRITEBYTECODE", "1".into()),
@@ -1293,14 +1511,33 @@ impl CommandVerifier {
                         .into_owned(),
                 ),
             ],
-            // Go caches by content.
             Runner::Go => Vec::new(),
         };
-        let output =
-            process::shell_with_env(&self.root, command, limit, cancel.clone(), &env).await;
-        // The current content goes back first, whatever the run did (cancellation too).
-        swap.restore()?;
-        let output = output?;
+        let slot = crate::session::check_slot::CheckSlot::new(
+            self.workspace.store_root(),
+            &self.root,
+            String::new(),
+        );
+        let output = match slot
+            .run_with_overrides(
+                &files,
+                &created,
+                &baseline_cmd,
+                limit,
+                &env,
+                runner == Runner::Pytest,
+                None,
+                cancel.clone(),
+            )
+            .await
+        {
+            Ok(output) => output,
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => return Ok(None),
+        };
+        if runner == Runner::Pytest && output.code == Some(4) {
+            return Ok(None);
+        }
         let failing =
             (!output.timed_out).then(|| failing_tests(runner, &output, false).unwrap_or_default());
         if let Some(progress) = &self.progress {
@@ -1310,37 +1547,33 @@ impl CommandVerifier {
                 None => format!("超时，不作比较（{seconds:.0}s）"),
             };
             progress
-                .line(format!("[验证] 改动前基准 {command} → {result}"), false)
+                .line(
+                    format!("[验证] 改动前基准 {baseline_cmd} → {result}"),
+                    false,
+                )
                 .await;
         }
         Ok(failing.map(|failing| failing.into_iter().collect()))
     }
-}
 
-/// Puts the swapped files back when dropped, should the verification future be dropped
-/// mid-run; `restore` does it explicitly and reports failure.
-struct Swapped<'a> {
-    workspace: &'a Workspace,
-    restored: bool,
-}
-
-impl Swapped<'_> {
-    fn restore(mut self) -> Result<()> {
-        self.restored = true;
-        self.workspace.swap_restore().map(|_| ()).map_err(|err| {
-            Error::Uncertain(format!(
-                "自动验证跑完改动前基准后没能放回改动后的文件：{err}；用 /resolve 恢复"
-            ))
+    fn dir_has_existing_go_file(&self, dir: &str, created_keys: &BTreeSet<String>) -> bool {
+        let Ok(entries) = std::fs::read_dir(self.root.join(dir)) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !name_str.ends_with(".go") {
+                return false;
+            }
+            let rel = crate::paths::key(&Path::new(dir).join(name));
+            !created_keys.contains(&rel)
         })
     }
 }
 
-impl Drop for Swapped<'_> {
-    fn drop(&mut self) {
-        if !self.restored {
-            let _ = self.workspace.swap_restore();
-        }
-    }
+fn self_has_uncreated_go_file(_dir: &str, _created: &BTreeSet<String>) -> bool {
+    true
 }
 
 /// Test runners whose output names each failing test.
@@ -1619,6 +1852,58 @@ mod tests {
         std::fs::write(root.join("go.mod"), "module x").unwrap();
         let changed = [PathBuf::from("pkg/a/a.go"), PathBuf::from("main.go")];
         assert_eq!(test_commands(root, &changed)[1], "go test . ./pkg/a");
+
+        // Single-crate Rust: turn verification scopes to module or integration binary;
+        // commit verification runs full `cargo test` (`0075 P6`).
+        let single_dir = tempfile::tempdir().unwrap();
+        let single = single_dir.path().canonicalize().unwrap();
+        std::fs::create_dir_all(single.join("src/ledger")).unwrap();
+        std::fs::create_dir_all(single.join("tests/all")).unwrap();
+        std::fs::write(single.join("Cargo.toml"), "[package]\nname = \"mini\"\n").unwrap();
+        std::fs::write(single.join("src/lib.rs"), "pub mod ledger;\n").unwrap();
+        std::fs::write(single.join("src/ledger/mod.rs"), "").unwrap();
+        std::fs::write(single.join("tests/all/main.rs"), "").unwrap();
+        std::fs::write(single.join("tests/all/cli.rs"), "").unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let store = crate::session::Store::open(data.path()).unwrap();
+        let workspace = Arc::new(Workspace::new(single.clone(), store).unwrap());
+        let verifier = CommandVerifier::new(
+            single.clone(),
+            vec!["cargo check --all-targets".into()],
+            None,
+            workspace,
+            Arc::new(crate::safety::permission::LocalAuthorizer {
+                mode: crate::safety::permission::Mode::Bypass,
+                input: None,
+            }),
+        )
+        .with_detection(true, Arc::new(|_| true));
+        assert_eq!(
+            verifier.turn_commands(&[PathBuf::from("src/ledger/mod.rs")]),
+            ["cargo check --all-targets", "cargo test --lib ledger::"]
+        );
+        assert_eq!(
+            verifier.turn_commands(&[PathBuf::from("tests/all/cli.rs")]),
+            ["cargo check --all-targets", "cargo test --test all"]
+        );
+        assert_eq!(
+            verifier.commit_commands(&[PathBuf::from("src/ledger/mod.rs")]),
+            ["cargo test"]
+        );
+        // Unmounted modules in pure lib crates and custom `[[test]]` targets fall back to `cargo test`.
+        assert_eq!(
+            verifier.turn_commands(&[PathBuf::from("src/unmounted/ops.rs")]),
+            ["cargo test"]
+        );
+        std::fs::write(
+            single.join("Cargo.toml"),
+            "[package]\nname = \"mini\"\n[[test]]\nname = \"custom\"\npath = \"tests/all/main.rs\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            verifier.turn_commands(&[PathBuf::from("tests/all/cli.rs")]),
+            ["cargo test"]
+        );
     }
 
     #[tokio::test]
@@ -2401,11 +2686,16 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         write(&root, "a.py", "old\n");
         write(&root, "gone.py", "x\n");
+        let gbk_before = b"\xc4\xe3\xba\xc3\n";
+        std::fs::write(root.join("gbk.py"), gbk_before).unwrap();
         let store = crate::session::Store::open(data.path()).unwrap();
         let workspace = Workspace::new(root.clone(), store).unwrap();
         workspace.begin().unwrap();
         workspace
             .replace(&root.join("a.py"), Some("old\n"), "new\n")
+            .unwrap();
+        workspace
+            .replace_bytes(&root.join("gbk.py"), Some(gbk_before), b"ascii\n")
             .unwrap();
         workspace.replace(&root.join("b.py"), None, "b\n").unwrap();
         workspace
@@ -2415,7 +2705,10 @@ mod tests {
         let baseline = workspace.task_baseline().unwrap().unwrap();
         assert_eq!(
             baseline.files,
-            [(PathBuf::from("a.py"), "old\n".to_owned())]
+            [
+                (PathBuf::from("a.py"), b"old\n".to_vec()),
+                (PathBuf::from("gbk.py"), gbk_before.to_vec()),
+            ]
         );
         assert_eq!(baseline.created, [PathBuf::from("b.py")]);
         // A project file the task changed and that is gone cannot be swapped back.
@@ -2486,7 +2779,6 @@ mod tests {
             verification.summary
         );
         assert_eq!(std::fs::read_to_string(root.join("calc.py")).unwrap(), kept);
-        assert!(workspace.pending_swap().is_none());
         // The commit gate does not compare.
         let commit = verifier
             .run(&checks, false, false, None, CancellationToken::new())

@@ -172,25 +172,11 @@ struct Checkpoint {
     created_dirs: Vec<PathBuf>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct SwapJournal {
-    version: u32,
-    root: PathBuf,
-    files: Vec<SwapFile>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct SwapFile {
-    path: PathBuf,
-    current: String,
-    baseline: String,
-}
-
 /// See [`Workspace::task_baseline`].
 #[derive(Debug, Default)]
 pub struct TaskBaseline {
-    /// Workspace-relative path and content before the task, for [`Workspace::swap_in`].
-    pub files: Vec<(PathBuf, String)>,
+    /// Workspace-relative path and raw bytes before the task (UTF-8, GBK, or binary).
+    pub files: Vec<(PathBuf, Vec<u8>)>,
     /// Files the task created that still exist.
     pub created: Vec<PathBuf>,
 }
@@ -201,8 +187,6 @@ pub struct Workspace {
     current: Mutex<Option<Checkpoint>>,
     /// Lines added and removed by edits since the last `take_line_changes`.
     lines: Mutex<(u64, u64)>,
-    /// Files temporarily holding baseline content during regression verification.
-    swapped: Mutex<std::collections::HashSet<PathBuf>>,
 }
 
 impl Workspace {
@@ -212,8 +196,11 @@ impl Workspace {
             store,
             current: Mutex::new(None),
             lines: Mutex::default(),
-            swapped: Mutex::default(),
         })
+    }
+
+    pub fn store_root(&self) -> &Path {
+        self.store.root()
     }
 
     /// Lines added and removed by edits since the previous call.
@@ -330,11 +317,48 @@ impl Workspace {
         let relative = dir
             .strip_prefix(&self.root)
             .map_err(|_| Error::Workspace("directory outside workspace".into()))?;
-        if relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|part| !matches!(part, Component::Normal(_)))
         {
             return Err(Error::Workspace("invalid directory path".into()));
+        }
+        #[cfg(windows)]
+        if relative
+            .components()
+            .any(|part| part.as_os_str().to_string_lossy().contains(':'))
+        {
+            return Err(Error::Workspace(
+                "alternate data stream in directory path".into(),
+            ));
+        }
+        if relative.components().any(|part| {
+            part.as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(".git")
+        }) {
+            return Err(Error::Workspace("Git metadata in directory path".into()));
+        }
+        // Verify the deepest existing ancestor before touching disk, so a symlink or
+        // Windows junction inside the workspace cannot create directories outside it.
+        let candidate = self.root.join(relative);
+        let mut existing = candidate.as_path();
+        while !existing.exists() {
+            existing = existing
+                .parent()
+                .ok_or_else(|| Error::Workspace("missing parent".into()))?;
+        }
+        let real = existing.canonicalize()?;
+        if !real.starts_with(&self.root) {
+            return Err(Error::Workspace(
+                "directory path escaped workspace through a link".into(),
+            ));
+        }
+        if crate::safety::protected::is_protected_in(&self.root, &real) {
+            return Err(Error::Workspace(
+                "directory path is inside cove's protected data directory".into(),
+            ));
         }
         let mut missing = Vec::new();
         let mut path = PathBuf::new();
@@ -362,7 +386,12 @@ impl Workspace {
             }
             self.persist(cp)?;
         }
-        std::fs::create_dir_all(dir)?;
+        std::fs::create_dir_all(&candidate)?;
+        if !candidate.canonicalize()?.starts_with(&self.root) {
+            return Err(Error::Workspace(
+                "directory escaped workspace during creation".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -382,16 +411,6 @@ impl Workspace {
             .map_err(|_| Error::Workspace("edit outside workspace".into()))?
             .to_path_buf();
         let resolved = self.resolve(&relative)?;
-        if self
-            .swapped
-            .lock()
-            .map_err(|_| Error::Workspace("swap lock poisoned".into()))?
-            .contains(&relative)
-        {
-            return Err(Error::Workspace(
-                "file temporarily holds its baseline for regression verification; retry after it finishes".into(),
-            ));
-        }
         let before = image(&resolved)?;
         if before.as_ref().map(|image| image.bytes()).as_deref() != expected {
             return Err(Error::Workspace("file changed before snapshot".into()));
@@ -800,11 +819,33 @@ impl Workspace {
         Ok(change.before.as_ref().map(|image| image.text.clone()))
     }
 
+    /// Raw bytes of `relative` before the current task first changed it: `Ok(None)` when the
+    /// task created it; an error when the checkpoint does not track it.
+    pub fn baseline_bytes(&self, relative: &Path) -> Result<Option<Vec<u8>>> {
+        let guard = self
+            .current
+            .lock()
+            .map_err(|_| Error::Workspace("checkpoint lock poisoned".into()))?;
+        let cp = guard
+            .as_ref()
+            .ok_or_else(|| Error::Workspace("no active checkpoint".into()))?;
+        let change = cp
+            .changes
+            .iter()
+            .find(|change| change.path == relative)
+            .ok_or_else(|| {
+                Error::Workspace(format!(
+                    "{} was not changed by file tools in this task; no baseline",
+                    relative.to_string_lossy()
+                ))
+            })?;
+        Ok(change.before.as_ref().map(|image| image.bytes().to_vec()))
+    }
+
     /// What it takes to put the project back as it was before the current task's file-tool
-    /// changes: the before-text of each changed file, and the files the task created (which
-    /// a swap cannot remove). `None` when a swap cannot rebuild that state: an edit with an
-    /// uncertain result, content that is not UTF-8 (`swap_in` swaps text), or a project file
-    /// the task changed that is gone now. Created files that are gone again are skipped.
+    /// changes: the before-bytes of each changed file (including GBK/binary), and the files
+    /// the task created. `None` when an edit has an uncertain result or a changed project
+    /// file is gone now. Created files that are gone again are skipped.
     pub fn task_baseline(&self) -> Result<Option<TaskBaseline>> {
         let guard = self
             .current
@@ -828,128 +869,15 @@ impl Workspace {
             match (&change.before, current) {
                 (None, None) => {}
                 (None, Some(_)) => baseline.created.push(change.path.clone()),
-                (Some(before), Some(current)) if before.raw.is_none() && current.raw.is_none() => {
+                (Some(before), Some(_)) => {
                     baseline
                         .files
-                        .push((change.path.clone(), before.text.clone()));
+                        .push((change.path.clone(), before.bytes().to_vec()));
                 }
-                _ => return Ok(None),
+                (Some(_), None) => return Ok(None),
             }
         }
         Ok(Some(baseline))
-    }
-
-    fn swap_path(&self) -> PathBuf {
-        self.store.root().join("checkpoints").join(format!(
-            "swap-{}.json",
-            crate::agents::lifecycle::project_key(&self.root)
-        ))
-    }
-
-    /// Files a crashed regression verification left holding their baseline, if any.
-    pub fn pending_swap(&self) -> Option<Vec<PathBuf>> {
-        let journal: SwapJournal = read_json(&self.swap_path()).ok()?;
-        Some(journal.files.into_iter().map(|file| file.path).collect())
-    }
-
-    /// Temporarily replaces each `(relative path, baseline)` with its baseline. The current
-    /// content is journaled first, so `swap_restore` can put it back even after a crash.
-    pub fn swap_in(&self, files: Vec<(PathBuf, String)>) -> Result<()> {
-        if self.swap_path().exists() {
-            return Err(Error::Workspace(
-                "an earlier regression swap was not restored; run /resolve or /status agents repair".into(),
-            ));
-        }
-        let mut journal = SwapJournal {
-            version: 1,
-            root: self.root.clone(),
-            files: Vec::new(),
-        };
-        for (path, baseline) in files {
-            let current = image(&self.resolve(&path)?)?
-                .ok_or_else(|| {
-                    Error::Workspace(format!("{} does not exist", crate::paths::display(&path)))
-                })?
-                .text;
-            journal.files.push(SwapFile {
-                path,
-                current,
-                baseline,
-            });
-        }
-        {
-            let mut swapped = self
-                .swapped
-                .lock()
-                .map_err(|_| Error::Workspace("swap lock poisoned".into()))?;
-            swapped.extend(journal.files.iter().map(|file| file.path.clone()));
-        }
-        if let Err(err) = atomic_json(&self.swap_path(), &journal) {
-            self.swapped
-                .lock()
-                .map_err(|_| Error::Workspace("swap lock poisoned".into()))?
-                .clear();
-            return Err(err);
-        }
-        for file in &journal.files {
-            let path = self.resolve(&file.path)?;
-            if let Err(err) = replace_file(&path, Some(&file.current), Some(&file.baseline)) {
-                return match self.swap_restore() {
-                    Ok(_) => Err(err),
-                    Err(restore) => Err(Error::Uncertain(format!(
-                        "baseline swap failed ({err}) and restore failed: {restore}"
-                    ))),
-                };
-            }
-        }
-        Ok(())
-    }
-
-    /// Restores every journaled file whose content is still the baseline written by
-    /// `swap_in`. Content changed by anyone else is left alone and reported as uncertain.
-    pub fn swap_restore(&self) -> Result<String> {
-        let path = self.swap_path();
-        let journal: SwapJournal = match read_json(&path) {
-            Ok(journal) => journal,
-            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok("no regression swap pending".into());
-            }
-            Err(err) => return Err(err),
-        };
-        if journal.version != 1 || journal.root != self.root {
-            return Err(Error::Workspace("swap journal identity mismatch".into()));
-        }
-        let mut drifted = Vec::new();
-        let mut restored = 0;
-        for file in &journal.files {
-            let resolved = self.resolve(&file.path)?;
-            let actual = image(&resolved)?.map(|image| image.text);
-            if actual.as_deref() == Some(file.current.as_str()) {
-                continue;
-            }
-            if actual.as_deref() == Some(file.baseline.as_str()) {
-                replace_file(&resolved, Some(&file.baseline), Some(&file.current))?;
-                restored += 1;
-            } else {
-                drifted.push(file.path.to_string_lossy().into_owned());
-            }
-        }
-        if !drifted.is_empty() {
-            return Err(Error::Uncertain(format!(
-                "regression swap: {} changed while it held its baseline; restore manually (journal kept at {})",
-                drifted.join(", "),
-                crate::paths::display(&path)
-            )));
-        }
-        std::fs::remove_file(&path)?;
-        self.swapped
-            .lock()
-            .map_err(|_| Error::Workspace("swap lock poisoned".into()))?
-            .clear();
-        Ok(format!(
-            "regression swap restored ({restored} of {} files needed it)",
-            journal.files.len()
-        ))
     }
 
     pub fn undo(&self) -> Result<()> {

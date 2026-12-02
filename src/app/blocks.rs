@@ -108,6 +108,7 @@ impl Blocks {
 /// Inline display of a finished tool: the first lines, the tag, and a pointer to
 /// `/expand` when lines were left out.
 pub fn inline(output: &str, id: u64) -> String {
+    let output = crate::tools::external::unwrap_display(output);
     let lines: Vec<&str> = output.lines().collect();
     let shown = if VERBOSE.load(std::sync::atomic::Ordering::Relaxed) {
         usize::MAX

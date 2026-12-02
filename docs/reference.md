@@ -331,7 +331,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 
 - 启动时读取 cwd 下的 `.cove.json`（必须是不超过 1 MiB 的普通文件，不跟随链接；格式错误只警告）。它合并到用户配置的顶层，选中的 profile 仍覆盖其上。
 - **无需信任**即生效的安全字段：`model`、`model_fast`、`permission_mode` 为 `default`/`plan`、只做减法的 `done_verify_auto`/`done_verify_tests`（设为 `false`）、`commit_gate`/`commit_review`（设为 `off`）、`review_commands` 设为 `[]`、`overlay_check` 设为 `""`、不比已生效值更松的 `review_block`（级别相同或更低）和 `review_max_rounds`（不多于已生效值，默认 3）、`review_when`、`review_timeout_seconds`、`review_instructions`、`done_verify_timeout_seconds`、`done_verify_idle_seconds`、`done_self_review`、`done_check`、`cite_check`、`change_impact`、`thinking`、`effort`、`show_reasoning`、`disabled_skills`、`split_suggest_minutes`、`max_iterations`、`stall_rounds` 等限额。
-- **需要信任**的敏感字段：`auto`/`bypass` 权限、`system_prompt`、`mcp_servers`、`done_verify_commands`、`review_commands`（会运行仓库里的代码）、`overlay_check`（设为空字符串关闭时无需信任）、`mergiraf_path`、放松的 `review_block`/`review_max_rounds`、开启校验、`web_search`、`provider`、`memory_embedding`、`skills_registry`、单价等。未信任时启动会列出被忽略的字段；不支持的字段（如 `profiles`、`extensions`）单独列出。
+- **需要信任**的敏感字段：`auto`/`bypass` 权限、`system_prompt`、`mcp_servers`、`done_verify_commands`、`review_commands`（会运行仓库里的代码）、`overlay_check`（设为空字符串关闭时无需信任）、`mergiraf_path`、放松的 `review_block`/`review_max_rounds`、开启校验、`web_search`、`provider`、`memory_embedding`、`skills_registry`、单价等（命令行显式传入 `--trust-extensions` 时也会放开 `mcp_servers` 与 `skills_registry`，但未执行 `/config trust` 前不会覆盖用户配置中已有的同名 MCP 服务）。未信任时启动会列出被忽略的字段；不支持的字段（如 `profiles`、`extensions`）单独列出。
 - `/config trust` 把项目根目录（git 根，否则 cwd）记为可信，并按**本次启动读到的内容**记录 `.cove.json` 的 sha256，写入 `<data_dir>/trusted_projects.json`；文件之后再改动就需要重新信任。重启后生效。可信项目等同于加了 `--trust-extensions`，自动验证门禁也通过 `cove::trust::is_trusted(cwd)` 查询同一份记录。按内容信任过的 `.cove.json` 里的 `review_commands` 运行时不再逐次审批（等于你批准了这条命令；否则 `-p`、`auto` 模式下 `bash x.sh` 这类命令会因为没人可问而不运行），用户配置里写的同样不审批。
 
 ## 会话、恢复与交互
@@ -361,7 +361,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 | `/resolve <call-id> not-run` | 检查证据确认未执行后允许重试 |
 | `/config` | Skills、MCP、Hooks、插件及记忆管理；`/mcp`、`/plugins`、`/hooks`、`/memory` 是 `/config mcp` 等的简写 |
 | `/memory`（同 `/config memory`）`[list\|add [global] <文本>\|remove <id>\|search <查询>\|stats\|source <id>\|dream [status\|run\|backups\|show <备份>\|preview <备份> <id>\|restore <token>]]` | 记忆管理；`/config memory <JSON>` 仍按 memory 工具参数执行 |
-| `/status agents [show\|stop\|park\|resume\|send\|merge\|discard <id\|main> …]` | 子 Agent 与主任务的生命周期：列表、查看完整报告、中断、暂存、唤醒、发消息、合并/丢弃后台 Agent 的分支；`/status agents repair` 修复中断后遗留的回归验证临时还原 |
+| `/status agents [show\|stop\|park\|resume\|send\|merge\|discard <id\|main> …]` | 子 Agent 与主任务的生命周期：列表、查看完整报告、中断、暂存、唤醒、发消息、合并/丢弃后台 Agent 的分支 |
 | `/exit` | 保存并退出；EOF（Ctrl+D）同样保存 |
 
 未知斜杠命令报错，不发送给模型。
@@ -405,7 +405,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 - **显示规则**：模型回复的 Markdown 边接收边渲染：标题加粗（一、二级加下划线），`**粗体**`，反引号里的代码名、路径和命令为浅橙色，列表符号换成 `•`，引用以 `│` 开头，分隔线画成横线，代码块保留原文（围栏行为暗色）便于复制。表格收齐后按终端宽度对齐，长单元格在列内换行并分隔多行记录；列太多时改为带列名的纵向展示。工具调用一行写明动作和关键参数（读取的文件、搜索的内容、运行的命令），下面用 `└` 给出摘要（行数、匹配数、退出码等），`#n` 可用 `/expand n` 看完整输出。同时运行的多个工具，各自的标题和结果放在一起。`-p`、管道和简单模式保持原来的机器可读行（`[tool]`、`[ok]`、`[summary]`），供脚本和测试解析。
 
 - **任务运行中输入**：普通文字作为插话，默认在工具结束或本轮回复完成时自动送入；以 `!` 开头则优先插话并打断生成。被中断的请求可能照常计费，但未返回的费用按零累计。插话标注为任务运行时输入的指令，最多排 16 条。回复结束后的收尾验证和评审期间输入的内容，在这一轮里接着交给模型（提示“收尾检查期间收到你的输入，在这一轮接着处理”；验证期间收到时跳过这一次评审）。只有任务已经结束、还没送达的插话，才成为下一条消息。已经随工具结果送达的 `!` 插话，不会再打断下一次生成。斜杠命令和带附件的消息排队，等当前任务结束后依次执行。
-- **中断**：任务运行中连按两次 **Esc**（2 秒内）或按 **Ctrl+C** 中断任务，`/continue` 可以继续。空闲时在空行上按 Ctrl+C 只提示用 `/exit` 或 Ctrl+D 退出；**Ctrl+D** 在空行上保存并退出。
+- **中断**：任务运行中连按两次 **Esc**（2 秒内）或按 **Ctrl+C** 中断任务，`/continue` 可以继续；收尾自动验证或审查运行期间按 **Ctrl+S** 可跳过本轮收尾检查而不中断任务。空闲时在空行上按 Ctrl+C 只提示用 `/exit` 或 Ctrl+D 退出；**Ctrl+D** 在空行上保存并退出。
 - **审批与提问**：在同一输入行上作答。审批显示在黄色边框里：第一行是“需要批准”，接着是命令类型（只读、构建/测试、未识别等）或需要审批的原因（如“删除文件（rm）”“推送到远端（git push）”），然后是要执行的操作和红色的风险警告，接着是编号选项（参照 Claude Code 和 Codex）：`1. 允许这一次 (y)`、`2. 本次会话不再询问 (s)`、`3. 本项目以后都不再询问 (a)`、`4. 拒绝 (n)`，“不再询问”两项后面写明这条规则会放行什么（如“git 常规操作（push、pull、merge 等；--force、reset、clean 仍会询问）”“以 `npm run` 开头的命令”“本项目内的文件修改”）。会话规则只在内存里，退出即失效；项目规则写入 policies.json；没有 policies.json 时不提供第 3 项，生成不了规则的操作（如扩展进程）只有 1 和拒绝。按 `y`/`s`/`a` 立即提交，上下键在选项间切换后回车；大写的 `N` 是默认值，直接回车即拒绝。输入 `n <原因>` 或任何不是选项的文字，都当作拒绝理由交给模型。也接受 `yes`/`always`/`session`/`no` 和中文“是、允许、本次会话、总是、否、拒绝”。Esc 或 Ctrl+C 取消当前提问。
 - **拒绝后任务继续**：拒绝一次调用不会结束任务。模型收到“用户拒绝了”和你的理由，被要求不要重试、也不要换个等价命令绕过，而是换别的办法或询问你；屏幕上这一步显示为 `└ 已拒绝：<理由>（已告诉模型）`。拒绝不算工具失败。后台 Agent 和远程审批的拒绝同样处理。
 - **补全**：Tab 补全斜杠命令、子命令（由 `/help` 的用法行自动生成，新增子命令无需另外登记）、技能名、插件命令和 `@路径`；候选列在输入行下方，上下键选择。
@@ -465,7 +465,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 - `--file <路径>`（可重复）把不超过 256 KiB 的 UTF-8 文本文件作为数据附加到 `-p` 提示词；`--image <路径>`（可重复）附加 PNG/JPEG/GIF/WebP 图片，处理方式与 `@路径` 附件相同（缩放到 ≤1568 px、≤5 MB）。
 - `-r` 是 `--resume` 的简写；`--dump-system-prompt` 打印按当前目录生成的完整系统提示词后退出（恢复的会话沿用自己记下的项目上下文，见“历史”一节）。
 - **构建标识**：`cove --version`、`/status` 的最后一行和 `/doctor report` 的“版本”显示 `<版本号>+3fa9c1d2e4b7（构建于 2026-11-24 10:00 本地时间）`。`+` 后面是构建时对 `src/`、`assets/`、`marketplace/` 下的全部文件和 `Cargo.toml`、`Cargo.lock` 按路径排序后算出的 sha256 前 12 位：这些文件的内容不变，哈希就不变（只更新修改时间不算改动）；`docs/`、`tests/` 不参与。版本号不随每次改动变化，区分两次构建看哈希。trace、错误日志、验收报告里的 `build` 和会话里的 `builds` 记的是 `<版本号>+<哈希>` 这一段，分析本机数据时可以按它筛选；没有这个字段的旧记录来自 2026-11-24（0033）之前的版本。
-- 退出码：`0` 成功，`1` 失败，`2` 参数错误（含 `-p` 缺少提示词），`130` 被 Ctrl+C 中断。
+- 退出码：`0` 成功（含过程中探索工具曾失败但后续工具轮已自愈完成的任务，摘要仍保留失败计数），`1` 失败（含任务超限停下、验证失败或最后一轮工具失败未恢复），`2` 参数错误（含 `-p` 缺少提示词），`130` 被 Ctrl+C 中断。
 
 ### 历史
 
@@ -545,7 +545,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 - 保留当前需求原文、近期完整消息/工具交换和相应 thinking signature；更早历史归档后摘要化。不会保留所有历史决策原文，必要时检查归档。压缩摘要的输出上限为配置的 `max_output_tokens` 与 8192 中较小者；实际输出和思考用量由供应商计费，不会自动重试。摘要失败、不完整或不能缩小时，保留原上下文并明确停止；截断时显示实际输出上限，手动压缩可用 `/compact` 重试，中断任务可用 `/continue`。
 - 最新不可拆分交换本身过大时明确失败，不静默截断需求。会话超过 `max_sessions` 时自动清理最旧的会话及其归档。
 - 单个工具结果按模型窗口限长：read/grep 约 6000 token，shell 和网络工具约 3000，其他约 4000；窗口大于 128K 时按比例放大（最多 4 倍，且不超过窗口的 1/8）。被截断的 read 结果末尾给出正确的 `[next: offset=N]`。
-- 旧工具输出外置：最近约 50K token（不随窗口放大）之外的旧工具输出累计超过 30K token 时，移到数据目录的 `tool-outputs/`，历史中只留一行占位说明文件位置（可用 Shell 查看）；`question`、`todo` 等计划类结果不外置。重复出现的相同结果只保留最新一份，较早的改成指向它的说明。外置文件 7 天后自动清理。
+- 旧工具输出外置：最近约 50K token（不随窗口放大）之外的旧工具输出累计超过 30K token 时，移到数据目录的 `tool-outputs/`，历史中只留一行占位说明文件位置（可用 `read` 工具直接读取，无需启动 Shell）；`question`、`todo` 等计划类结果不外置。重复出现的相同结果只保留最新一份，较早的改成指向它的说明。外置文件 7 天后自动清理。
 - 工具访问到工作区子目录时，会把该目录及其上级（最多 5 层，不超过工作区根）的 `AGENTS.md`、`CLAUDE.md`、`.cursorrules`、`.cove.md` 附在结果后，标注 `[Context from <路径>]`；每个文件只附一次（压缩后的新任务重新附），单文件 12 KB、单次 24 KB 封顶。Shell 命令中的路径也会识别。
 - 每个新任务建立一个检查点，最多跟踪 100 个文本文件；重复编辑保留本轮首次修改前的原件。回退前检查全部文件，再逐文件复核并记录进度。
 - 文件工具回滚（没有 Git 快照时的 `/undo confirm`）只还原 **文件工具**产生的变化，保留已有未提交改动和用户后续修改，**不回滚 Shell、Git、网络或外部进程副作用**；工作区内的 Shell 文件改动可用 Git 快照还原（见上文），工作区外的副作用和网络请求都无法撤销。回退后原验证证据失效，需要重新检查。
@@ -566,13 +566,13 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 
 `-p` 永不读取审批输入，也不会注册提问工具；不要通过管道传入 `y` 来绕过审批。没有终端可以询问时（`-p`、管道输入、后台 agent），需要审批的调用**不执行**，模型收到"没人能批准、不要重试同类命令，换不需要审批的做法，或在最终回复里写明你要手动做什么"的说明后继续；stderr 上每个这样的调用显示一行"未执行（没有终端可以询问）"。它不计为工具失败，退出码由任务本身的结果决定。`auto` 只放行能用 `/undo` 恢复的删除（见上表；`git rm` 等其他删除被拒绝时，说明里会附上哪种删除可以直接执行），仍会询问其他改文件、执行代码等命令，要让这类命令在无人值守时运行，用 `--permission bypass` 或在 `policies.json` 加允许规则。
 
-被拒之后不能用脚本绕过：`default` 和 `auto` 下，一个任务里有调用因为没有终端而没执行，或者你在审批里选了拒绝（含远程审批拒绝），这个任务后面运行本任务文件工具（`write`、`edit` 等）新建或修改过的文件就要审批，无终端时同样不执行。认得的写法：`python`/`python3`/`py`、`node`、`deno run`、`bun`、`ruby`、`perl`、`php`、`bash`/`sh`/`zsh`、`source`/`.` 后面的脚本，`pwsh -File a.ps1`、`pwsh a.ps1`、`cmd /c x.bat`，以及按路径直接运行的 `./x.sh`、`.\x.ps1`；`bash -c`、`cmd /c`、`pwsh -Command` 里面的命令和它前面字面写出的 `cd` 也算在内。`python -m` 的模块、`-c`/`-e` 的内联代码不算运行文件（它们按下一段的规则判断）。项目里原有、本任务没改过的脚本照常运行；`policies.json` 或“本次会话不再询问”的允许规则仍然放行；新任务开始时重新计算。这类拒绝的说明里会写明“运行本任务新建或修改的脚本、python -c 这类内联代码同样需要批准”。
+被拒之后不能用脚本绕过：`default` 和 `auto` 下，一个任务里有调用因为没有终端而没执行，或者你在审批里选了拒绝（含远程审批拒绝），这个任务后面运行本任务文件工具（`write`、`edit` 等）新建或修改过的文件就要审批，无终端时同样不执行。认得的写法：`python`/`python3`/`py`（含 `python -m` 指向的本地模块与 `uv run`）、`node`、`deno run`、`bun`、`ruby`、`perl`、`php`、`bash`/`sh`/`zsh`、`source`/`.` 后面的脚本，`go run`、`cargo run`、`dotnet run`、`npm/pnpm/yarn exec`、`pwsh -File a.ps1`、`pwsh a.ps1`、`cmd /c x.bat`，按路径直接运行的 `./x.sh`、`.\x.ps1`，以及本任务新建或修改了测试文件、自动加载钩子（`conftest.py`、`build.rs`、`Directory.Build.*`）或运行器配置清单（`package.json`、`pyproject.toml`、`Cargo.toml`、`go.mod`、`*.csproj`）后调用的测试/构建运行器（`pytest`、`cargo test`/`build`/`check`、`go test`、`vitest`/`jest`/`npm test`/`node --test`、`dotnet test`/`build` 等）；`bash -c`、`cmd /c`、`pwsh -Command`、shell heredoc 里面的命令和它前面字面写出的 `cd` 也算在内。`-c`/`-e` 的内联代码按下一段的规则判断。项目里原有、本任务没改过的脚本，以及只改普通业务模块后运行原有测试套件，照常放行（保证无终端模式下 `pip install` 等被拒后仍可正常改业务代码并跑现有测试自验；Shell 与测试运行器不是沙箱，不能阻止原有测试所 import 模块里的代码执行）；`policies.json` 或“本次会话不再询问”的允许规则仍然放行；新任务开始时重新计算。这类拒绝的说明里会写明“运行本任务新建或修改的脚本、python -c 这类内联代码同样需要批准”。
 
 内联代码：`auto` 下，代码完整写在命令行里的调用按本任务写的脚本对待，本任务没有调用被拒过时直接运行，被拒过之后要审批（无终端时不执行）。包括 `python -c`、`python - <<'PY'`、`python <<< '…'`、`node -e`/`-p`、`bun -e`、`ruby -e`、`perl -e`、`php -r`、`deno eval`、`Rscript -e`、`lua -e`，以及从 here-document 读代码的这些解释器；PowerShell 里的 `python -c '…'` 同样适用。仍然要审批的：同一行还有别的需要审批的原因（重定向写文件、`git push` 等）；代码来自命令行以外（`curl … | python -`、`cat a.py | python -`、`python -c "$(…)"`）；代码里有变量展开（`python -c "…$X…"`、定界符不带引号且正文有 `$` 的 here-document）；`perl -i`（原地改文件）；`osascript -e`；PowerShell here-string（`@'…'@ | python -`）。`default` 下内联代码仍然要审批。另外，`default` 和 `auto` 下定界符不带引号的 here-document 正文里有 `$(…)` 或反引号时都要审批（shell 会先执行它们）；`bash <<'EOF'` 这类喂给 shell 的 here-document 按 `bash -c` 一样判断里面的命令。后台 Agent 和竞速方案按各自的一次运行计算。
 
 cove 统计并显示费用，但不设花费上限，也不会因费用停止任务。OpenRouter 官方端点优先使用响应中的 `usage.cost`；自带上游密钥时，上游单独收取的费用可能不包含在内。其他情况用报告的 token 和已知单价估算。缺少费用、请求失败、中断或崩溃时，未能确定的单次费用按零计入，已知金额不丢失，因此累计可能低估，实际费用以供应商账单为准。旧会话历史费用若已未知则仍显示未知。
 
-文件工具限制在解析后的工作区内，拒绝父目录穿越、外部链接目标、直接访问 Git 元数据和 Windows ADS；这不是对恶意并发文件系统变化的沙箱。Shell 具有宿主权限，可能修改工作区外的数据、访问网络或启动程序。授权前务必检查命令。
+写入类文件工具（`write`、`edit`、`draw_image`）严格限制在解析后的工作区内，拒绝父目录穿越、外部链接目标、直接访问 Git 元数据和 Windows ADS；只读文件与搜索工具（`read`、`glob`、`grep`）支持跨仓读取工作区外路径（`bypass` 放行，其他模式按 `Effect::ReadOutside` 询问，且始终严拒访问 `<data_dir>` 与 `.git`，唯独放行 `<data_dir>/tool-outputs/` 外置输出回读）。这不是对恶意并发文件系统变化的沙箱。Shell 具有宿主权限，可能修改工作区外的数据、访问网络或启动程序。授权前务必检查命令。
 
 ### 权限模式与规则
 
@@ -591,7 +591,7 @@ cove 统计并显示费用，但不设花费上限，也不会因费用停止任
 ]
 ```
 
-- `tool_pattern` 是工具名 glob：`shell`（也认 `bash`、`powershell`）、`write`/`edit`、`web_fetch`/`web_search`、`mcp`/`hook`。`command_prefix` 按词匹配；`command_group` 是常规操作组（`git` 含 add/commit/push/pull/switch 等但不含 `--force`、reset、clean、checkout；另有 `cargo`、`npm`、`go`、`dotnet`）；`command_exact` 要求 Shell 命令整行完全相同；`command_directory` 将确认范围限制为指定目录下程序的 `--help` / `--version` 只读查询；`command_executable` 将确认范围限制为指定原生程序路径；`command_endpoint` / `command_output` 将确认范围限制为本地模型推理端点和同一个输出文件；`param_match` 按字段 glob（`command`、`path`、`url`）；`input_equals` 要求字段完全相等；`scope` 限定项目根目录；`enabled: false` 停用。允许规则必须覆盖整行的每一条命令才生效，拒绝规则只要命中其中一条（含 `bash -c` 内层文本）就生效。
+- `tool_pattern` 是工具名 glob：`shell`（也认 `bash`、`powershell`）、`write`/`edit`、`read`/`glob`/`grep`/`read_outside`、`web_fetch`/`web_search`、`mcp`/`hook`。`command_prefix` 按词匹配；`command_group` 是常规操作组（`git` 含 add/commit/push/pull/switch 等但不含 `--force`、reset、clean、checkout；另有 `cargo`、`npm`、`go`、`dotnet`）；`command_exact` 要求 Shell 命令整行完全相同；`command_directory` 将确认范围限制为指定目录下程序的 `--help` / `--version` 只读查询；`command_executable` 将确认范围限制为指定原生程序路径；`command_endpoint` / `command_output` 将确认范围限制为本地模型推理端点和同一个输出文件；`param_match` 按字段 glob（`command`、`path`、`url`，其中 `path` 同时支持完整路径与相对项目根路径）；`input_equals` 要求字段完全相等；`scope` 限定项目根目录；`enabled: false` 停用。允许规则必须覆盖整行的每一条命令才生效，拒绝规则只要命中其中一条（含 `bash -c` 内层文本）就生效。
 - **记住本项目 / 本次会话**：选 `a` 会向 policies.json 追加一条限定本项目的允许规则，选 `s` 生成同样的规则但只保存在本进程内存里（常规命令记成组或“程序 + 子命令”前缀；只读帮助/版本查询可记住同一目录；其他复合命令只记住整行；本地模型完成请求可变更 JSON 提示内容，但限制在同一 loopback 端点与同一结果文件；明确路径的原生程序可记住同一个程序路径，后续参数可变，但不覆盖管道或重定向）。含动态变量或解析不确定的命令不会生成命令族规则；无疑似密钥且长度不超过 8 KiB 时，可以选择只记住完全相同的命令行。这种"完全相同的命令行"规则在 policies.json 里最多保留最近允许的 100 条，更早的自动删除（几乎都是一次性的命令）；再次允许已有的同一条时，它算作最新。
 - 拒绝规则和灾难命令被拦截时，模型收到拒绝说明并继续；你在审批里拒绝时同样如此（见“交互控制台”）。需要询问但没有终端时（如 `-p`）也一样：这次调用不执行，模型收到说明并继续（见上文 `-p` 一段）。
 
@@ -750,15 +750,15 @@ cove 统计并显示费用，但不设花费上限，也不会因费用停止任
 
 `regression {files, runner, filter, package?, baseline?, timeout_seconds?}` 证明某个测试确实能抓住被修复的缺陷，需要审批，会运行项目测试代码（不是沙箱）。
 
-1. 把列出的生产文件临时恢复成基线：默认是本任务检查点里改动前的内容，也可以用 `baseline="git:<rev>"`。
-2. 运行所选测试，要求它真实失败。
-3. 恢复当前内容，再运行同一组测试，要求通过。
+1. 在 `<数据目录>/check-slots/<项目哈希>/tree` 隔离检查槽中把列出的生产文件恢复成基线（默认是本任务检查点里改动前的内容，也可以用 `baseline="git:<rev>"`），主工作区文件保持不动。
+2. 在隔离槽内运行所选测试，要求它真实失败。
+3. 在当前工作区内容上运行同一组测试，要求通过。
 
 - `runner=cargo` 运行 `cargo test <filter>`，按 libtest 的 `test … ok/FAILED` 行判断。
 - `runner=go` 运行 `go test -json -run <filter> <package>`。
 - `runner=command` 运行配置里的 `regression_command`。这种方式只看退出码，无法区分编译失败，结果里会写明。
 - 编译错误、跳过或不存在的测试、超时、卡住（180 秒没有任何活动）都记为 `unverified`，不算证据。`timeout_seconds` 是每次运行的总时限，默认 3600 秒，范围 10–3600。测试本身必须写在没列出的文件里（如 `tests/`）。
-- 临时还原前，先通过 Workspace 记下当前内容。还原期间，文件工具拒绝修改这些文件。进程崩溃后，`/resolve` 或 `/status agents repair` 会把仍是基线内容的文件恢复成当前内容；被别人改过的文件不覆盖，标记为不确定。
+- 基线运行全程在隔离槽内执行，不改写主工作区文件，进程中断也不会在主工作区留下未恢复的基线内容。
 - 证据是 `RegressionEvidence` 结构（status/reason/runner/selector/files/baseline/tests/before/after），可以通过 `AgentHub::evidence()` 提供给验收报告。
 
 ### 后台 Agent 与生命周期

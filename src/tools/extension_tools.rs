@@ -116,9 +116,8 @@ impl ToolExecutor for ExtensionTools {
                             .map_err(|err| Error::Tool(format!("skill reader failed: {err}")))??;
                         Ok(ToolOutput {
                             failed: false,
-                            images: Vec::new(),
-                            refused: false,
                             content: output(value)?,
+                            ..Default::default()
                         })
                     }
                     "memory" => {
@@ -137,9 +136,8 @@ impl ToolExecutor for ExtensionTools {
                                 })??;
                         Ok(ToolOutput {
                             failed: false,
-                            images: Vec::new(),
-                            refused: false,
                             content: output(value)?,
+                            ..Default::default()
                         })
                     }
                     "mcp" => {
@@ -153,14 +151,17 @@ impl ToolExecutor for ExtensionTools {
             }
             .await;
             match result {
-                Err(err @ (Error::Approval(_) | Error::Cancelled | Error::Uncertain(_))) => {
-                    Err(err)
-                }
+                Err(
+                    err @ (Error::Approval(_)
+                    | Error::Denied(_)
+                    | Error::Unattended(_)
+                    | Error::Cancelled
+                    | Error::Uncertain(_)),
+                ) => Err(err),
                 Err(err) => Ok(ToolOutput {
                     failed: true,
-                    images: Vec::new(),
-                    refused: false,
                     content: err.to_string(),
+                    ..Default::default()
                 }),
                 result => result,
             }

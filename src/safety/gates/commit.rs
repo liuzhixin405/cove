@@ -24,6 +24,13 @@ use crate::{
     tools::{ToolExecutor, ToolOutput},
 };
 
+#[derive(Clone)]
+pub enum JudgedTree {
+    Passed,
+    VerifyFailed(String),
+    ReviewFailed { task_seq: u64, message: String },
+}
+
 pub struct WithCommitGate {
     pub inner: Arc<dyn ToolExecutor>,
     /// The checks; `None` when there are none or `commit_gate` is off.
@@ -31,11 +38,14 @@ pub struct WithCommitGate {
     /// The review; `None` when there is none at commits.
     pub review: Option<Arc<CommitReview>>,
     pub progress: Option<Arc<Progress>>,
+    pub evidence: Option<Arc<super::Evidence>>,
+    pub max_review_rounds: u32,
     pub root: PathBuf,
     /// Staged trees already judged (`git write-tree` → passed, or the failure): a retried
     /// commit of the same content does not run, or ask for, the checks again.
-    pub judged:
-        std::sync::Mutex<std::collections::HashMap<String, std::result::Result<(), String>>>,
+    pub judged: std::sync::Mutex<std::collections::HashMap<String, JudgedTree>>,
+    /// Pre-commit review rejections in the current task `(task_seq, count)`.
+    review_rounds: std::sync::Mutex<(u64, u32)>,
 }
 
 impl WithCommitGate {
@@ -50,13 +60,26 @@ impl WithCommitGate {
             verifier: verifier.filter(|verifier| verifier.enabled()),
             review,
             progress: None,
+            evidence: None,
+            max_review_rounds: super::review_command::DEFAULT_ROUNDS,
             root,
             judged: Default::default(),
+            review_rounds: std::sync::Mutex::new((0, 0)),
         }
     }
 
     pub fn with_progress(mut self, progress: Arc<Progress>) -> Self {
         self.progress = Some(progress);
+        self
+    }
+
+    pub fn with_evidence(mut self, evidence: Arc<super::Evidence>) -> Self {
+        self.evidence = Some(evidence);
+        self
+    }
+
+    pub fn with_max_review_rounds(mut self, max_rounds: u32) -> Self {
+        self.max_review_rounds = max_rounds.max(1);
         self
     }
 
@@ -66,8 +89,35 @@ impl WithCommitGate {
         }
     }
 
-    /// The review's verdict on the staged change; a review that cannot run blocks nothing.
-    async fn review(&self, review: &CommitReview, cancel: CancellationToken) -> Verdict {
+    /// The review's verdict on the staged change; `(verdict, passed_only_by_round_cap)`.
+    async fn review(&self, review: &CommitReview, cancel: CancellationToken) -> (Verdict, bool) {
+        if let Some(tampered) = review.tampered_finding() {
+            return (Verdict::Issues(vec![tampered]), false);
+        }
+        let request = self
+            .evidence
+            .as_ref()
+            .and_then(|e| e.request())
+            .unwrap_or_default();
+        let task_seq = self.evidence.as_ref().map_or(0, |e| e.task_seq());
+        let over_limit = {
+            if let Ok(mut state) = self.review_rounds.lock() {
+                if state.0 != task_seq {
+                    *state = (task_seq, 0);
+                }
+                state.1 >= self.max_review_rounds
+            } else {
+                false
+            }
+        };
+        if over_limit {
+            self.say(&format!(
+                "[提交前审查] 本任务已达审查轮数上限（{} 轮），不再拦截提交",
+                self.max_review_rounds
+            ))
+            .await;
+            return (Verdict::Passed, true);
+        }
         let Ok(diff) = git(
             &self.root,
             &["diff", "--cached", "--no-color", "--no-ext-diff"],
@@ -75,23 +125,34 @@ impl WithCommitGate {
         .await
         else {
             self.say("[提交前审查] 读不到暂存的改动，已跳过").await;
-            return Verdict::Skipped("读不到暂存的改动".into());
+            return (Verdict::Skipped("读不到暂存的改动".into()), false);
         };
         if !review.wanted(&diff) {
-            return Verdict::Passed;
+            return (Verdict::Passed, false);
         }
         self.say(&format!("[提交前审查] 正在{}…", review.describe()))
             .await;
-        let verdict = review.review("", &diff, cancel).await;
+        let (verdict, advisory) = review.review_detailed(&request, &diff, cancel).await;
         match &verdict {
             Verdict::Skipped(reason) => {
                 self.say(&format!("[提交前审查] 没有完成，已跳过：{reason}"))
                     .await;
             }
+            Verdict::Passed if advisory > 0 => {
+                self.say(&format!(
+                    "[提交前审查] 通过（另有 {advisory} 条低优先级建议，不阻断提交）"
+                ))
+                .await;
+            }
             Verdict::Passed => self.say("[提交前审查] 通过").await,
-            _ => {}
+            Verdict::Issues(_) => {
+                if let Ok(mut state) = self.review_rounds.lock() {
+                    state.1 = state.1.saturating_add(1);
+                }
+            }
+            Verdict::Unparsed(_) => {}
         }
-        verdict
+        (verdict, false)
     }
 }
 
@@ -167,6 +228,7 @@ async fn git(root: &Path, args: &[&str]) -> std::result::Result<String, String> 
     crate::process::git::Git::new(root)
         .args(args.iter().copied())
         .timeout(Duration::from_secs(30))
+        .limit(32 * 1024 * 1024)
         .text(&tokio_util::sync::CancellationToken::new())
         .await
         .map_err(|err| crate::process::git::error_text(&err))
@@ -177,13 +239,23 @@ impl WithCommitGate {
         if paths.is_empty() {
             return Ok(());
         }
-        let mut args = vec!["--literal-pathspecs", "diff", "--name-only", "--"];
-        args.extend(paths.iter().map(String::as_str));
-        let changed = git(&self.root, &args).await?;
-        if !changed.trim().is_empty() {
+        let staged_set: std::collections::HashSet<&str> =
+            paths.iter().map(String::as_str).collect();
+        let unstaged = git(&self.root, &["diff", "--name-only", "-z"]).await?;
+        let differed: Vec<&str> = unstaged
+            .split('\0')
+            .filter(|path| !path.is_empty() && staged_set.contains(*path))
+            .collect();
+        if !differed.is_empty() {
+            let shown: Vec<&str> = differed.iter().copied().take(20).collect();
+            let suffix = if differed.len() > 20 {
+                format!(" (+{} more)", differed.len() - 20)
+            } else {
+                String::new()
+            };
             return Err(format!(
-                "the staged snapshot differs from the worktree; stage again (git add) so the checked content is what gets committed: {}",
-                changed.split_whitespace().collect::<Vec<_>>().join(", ")
+                "the staged snapshot differs from the worktree; stage again (git add) so the checked content is what gets committed: {}{suffix}",
+                shown.join(", ")
             ));
         }
         Ok(())
@@ -213,60 +285,90 @@ impl WithCommitGate {
             return Ok(Ok(()));
         }
         let tree = match git(&self.root, &["write-tree"]).await {
-            Ok(tree) => tree,
+            Ok(tree) => tree.trim().to_owned(),
             Err(err) => return Ok(Err(err)),
         };
         if let Err(err) = self.staged_matches(&paths).await {
             return Ok(Err(err));
         }
+        let current_seq = self.evidence.as_ref().map_or(0, |e| e.task_seq());
+        let review_cap_reached = self
+            .review_rounds
+            .lock()
+            .ok()
+            .is_some_and(|state| state.0 == current_seq && state.1 >= self.max_review_rounds);
         let known = self
             .judged
             .lock()
             .ok()
             .and_then(|judged| judged.get(&tree).cloned());
         match known {
-            Some(Ok(())) => return Ok(Ok(())),
-            Some(Err(failure)) => {
+            Some(JudgedTree::Passed) => return Ok(Ok(())),
+            Some(JudgedTree::VerifyFailed(failure)) => {
                 return Ok(Err(format!(
                     "this exact staged content already failed, or the user declined, the pre-commit checks (not run or asked again); nothing was committed. Change the staged content, or tell the user the checks fail and ask how to proceed instead of retrying.\n{failure}"
                 )));
             }
-            None => {}
+            Some(JudgedTree::ReviewFailed { task_seq, message })
+                if task_seq == current_seq && !review_cap_reached =>
+            {
+                return Ok(Err(format!(
+                    "this exact staged content already failed, or the user declined, the pre-commit checks (not run or asked again); nothing was committed. Change the staged content, or tell the user the checks fail and ask how to proceed instead of retrying.\n{message}"
+                )));
+            }
+            Some(JudgedTree::ReviewFailed { .. }) | None => {}
         }
-        let mut verdict = Ok(());
+        let mut entry = JudgedTree::Passed;
         if let Some(verifier) = &self.verifier {
             let changed: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
             let verification = verifier
                 .verify_commit(&changed, Some(&tree), cancel.clone())
                 .await?;
+            if cancel.is_cancelled() {
+                return Err(crate::domain::Error::Cancelled);
+            }
             if verification.outcome != Outcome::Passed {
-                verdict = Err(format!(
+                entry = JudgedTree::VerifyFailed(format!(
                     "pre-commit verification did not pass; nothing was committed.\n{}{}",
                     verification.summary, verification.detail
                 ));
             }
         }
-        if verdict.is_ok()
+        let mut passed_by_cap = false;
+        if matches!(entry, JudgedTree::Passed)
             && let Some(review) = &self.review
-            && let Verdict::Issues(findings) = self.review(review, cancel).await
         {
-            verdict = Err(format!(
-                "the pre-commit review found issues; nothing was committed. Fix the real ones, stage and commit again. If a finding is wrong, do not commit around it: tell the user why and let them decide.\n{}",
-                super::review::findings_text(&findings)
-            ));
+            let (verdict, by_cap) = self.review(review, cancel.clone()).await;
+            passed_by_cap = by_cap;
+            if cancel.is_cancelled() {
+                return Err(crate::domain::Error::Cancelled);
+            }
+            if let Verdict::Issues(findings) = verdict {
+                entry = JudgedTree::ReviewFailed {
+                    task_seq: current_seq,
+                    message: format!(
+                        "the pre-commit review found issues; nothing was committed. Fix the real ones, stage and commit again. If a finding is wrong, do not commit around it: tell the user why and let them decide.\n{}",
+                        super::review::findings_text(&findings)
+                    ),
+                };
+            }
         }
         // Declined checks count too: asking again on a retry is what made commits drag.
-        if let Ok(mut judged) = self.judged.lock() {
-            judged.insert(tree.clone(), verdict.clone());
+        if !passed_by_cap && let Ok(mut judged) = self.judged.lock() {
+            judged.insert(tree.clone(), entry.clone());
         }
-        if let Err(failure) = verdict {
-            return Ok(Err(failure));
+        match entry {
+            JudgedTree::Passed => {}
+            JudgedTree::VerifyFailed(failure)
+            | JudgedTree::ReviewFailed {
+                message: failure, ..
+            } => return Ok(Err(failure)),
         }
         if let Err(err) = self.staged_matches(&paths).await {
             return Ok(Err(err));
         }
         match git(&self.root, &["write-tree"]).await {
-            Ok(current) if current == tree => Ok(Ok(())),
+            Ok(current) if current.trim() == tree => Ok(Ok(())),
             Ok(_) => Ok(Err(
                 "the index changed during verification; nothing was committed".into(),
             )),
@@ -439,6 +541,7 @@ mod tests {
             });
             let review = Arc::new(CommitReview::Builtin {
                 mode: crate::safety::gates::Switch::On,
+                block: crate::safety::gates::review_command::Severity::High,
                 reviewer: Reviewer {
                     provider: model.clone(),
                     tools: tools.clone(),

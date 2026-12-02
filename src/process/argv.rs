@@ -141,7 +141,7 @@ pub async fn run_argv(argv: Argv, cancel: &CancellationToken) -> Result<RawOutpu
     };
     command
         .args(&argv.args)
-        .current_dir(&argv.cwd)
+        .current_dir(crate::paths::plain(&argv.cwd))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

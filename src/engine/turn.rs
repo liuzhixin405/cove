@@ -42,7 +42,7 @@ pub trait TurnHook: Send + Sync {
 
     /// A shell command that went on in the background has ended;
     /// `output` reads like the result of a `shell` call that ran it to the end.
-    fn background_finished(&self, _command: &str, _output: &ToolOutput) {}
+    fn background_finished(&self, _id: u32, _command: &str, _output: &ToolOutput) {}
 
     /// Called when the model ends without tool calls. `Some(message)` sends `message`
     /// back as a user notice and continues the task (empty reply, unfinished todo,

@@ -71,6 +71,10 @@ impl Mode {
 #[derive(Clone, Debug)]
 pub enum Effect {
     Read,
+    /// Reading or searching a specific path inside the workspace (allowed by all modes unless denied by policy).
+    ReadPath(PathBuf),
+    /// Reading or searching a path outside the workspace (`bypass` allows; other modes ask).
+    ReadOutside(PathBuf),
     Write(PathBuf),
     Shell(String),
     /// Outbound request whose URL or query leaves this machine.
@@ -82,6 +86,10 @@ pub enum Effect {
 impl Effect {
     pub fn describe(&self) -> String {
         match self {
+            Effect::ReadPath(path) => format!("读取 {}", crate::paths::display(path)),
+            Effect::ReadOutside(path) => {
+                format!("读取工作区外路径 {}", crate::paths::display(path))
+            }
             Effect::Write(path) => format!("写入 {}", crate::paths::display(path)),
             Effect::Shell(command) => format!("运行 shell 命令（无沙箱）：{command}"),
             Effect::Network(request) => format!("访问网络：{request}"),
@@ -93,6 +101,24 @@ impl Effect {
 
 pub trait Authorizer: Send + Sync {
     fn authorize(&self, effect: Effect, cancel: CancellationToken) -> BoxFuture<'_, Result<()>>;
+
+    fn is_denied(&self, _effect: &Effect) -> bool {
+        false
+    }
+
+    fn blocks_walk_entry(&self, effect: &Effect) -> bool {
+        self.is_denied(effect)
+    }
+
+    fn policy_rule_decision(&self, _effect: &Effect) -> policy::RuleDecision {
+        policy::RuleDecision::None
+    }
+
+    fn has_read_deny_rules(&self) -> bool {
+        false
+    }
+
+    fn note_policy_refusal(&self) {}
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -134,6 +160,8 @@ struct Written {
     cwd: PathBuf,
     /// `paths::key` of each changed file.
     keys: std::collections::HashSet<String>,
+    /// Normalized workspace-relative paths of each changed file.
+    rel_paths: Vec<PathBuf>,
 }
 
 tokio::task_local! {
@@ -153,9 +181,11 @@ pub async fn with_written<F: std::future::Future>(
         .iter()
         .map(|path| crate::paths::key(&lexical(&crate::paths::plain(&root.join(path)))))
         .collect();
+    let rel_paths = changed.iter().map(|path| lexical(path)).collect();
     let written = Written {
         cwd: crate::paths::plain(cwd),
         keys,
+        rel_paths,
     };
     WRITTEN.scope(written, call).await
 }
@@ -200,15 +230,141 @@ fn file_key(cwd: &Path, file: &str) -> String {
     crate::paths::key(&lexical(&cwd.join(file)))
 }
 
-/// Whether `command` runs a file the task's file tools wrote (for the shell call whose
-/// approval `with_written` wraps).
+fn path_has_dir_component(rel: &Path, targets: &[&str]) -> bool {
+    let Some(parent) = rel.parent() else {
+        return false;
+    };
+    parent.components().any(|comp| match comp {
+        std::path::Component::Normal(name) => {
+            let s = name.to_string_lossy();
+            targets.iter().any(|t| s.eq_ignore_ascii_case(t))
+        }
+        _ => false,
+    })
+}
+
+fn path_has_dir_suffix_or_component(rel: &Path, exact: &[&str], suffixes: &[&str]) -> bool {
+    let Some(parent) = rel.parent() else {
+        return false;
+    };
+    parent.components().any(|comp| match comp {
+        std::path::Component::Normal(name) => {
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            exact.contains(&lower.as_str()) || suffixes.iter().any(|suf| lower.ends_with(suf))
+        }
+        _ => false,
+    })
+}
+
+fn runner_matches_written_rel(runner: classify::TestRunner, rel: &Path) -> bool {
+    let Some(raw_name) = rel.file_name().map(|n| n.to_string_lossy()) else {
+        return false;
+    };
+    let name = raw_name.to_ascii_lowercase();
+    let ext = name.rsplit('.').next().unwrap_or_default();
+    let is_js_ext = matches!(ext, "js" | "ts" | "mjs" | "cjs" | "jsx" | "tsx");
+    let is_dotnet_proj = matches!(ext, "csproj" | "fsproj" | "vbproj" | "props" | "targets");
+    match runner {
+        classify::TestRunner::Python => {
+            matches!(
+                name.as_str(),
+                "conftest.py"
+                    | "pytest.ini"
+                    | ".pytest.ini"
+                    | "pyproject.toml"
+                    | "setup.cfg"
+                    | "tox.ini"
+            ) || (name.ends_with(".py")
+                && (name.starts_with("test_")
+                    || name.ends_with("_test.py")
+                    || path_has_dir_component(rel, &["tests", "test"])))
+        }
+        classify::TestRunner::RustRun => name.ends_with(".rs") || name == "cargo.toml",
+        classify::TestRunner::RustBuild => name == "build.rs" || name == "cargo.toml",
+        classify::TestRunner::Rust => {
+            name == "build.rs"
+                || name == "cargo.toml"
+                || name.ends_with("_test.rs")
+                || (name.ends_with(".rs")
+                    && path_has_dir_component(rel, &["tests", "benches", "examples"]))
+        }
+        classify::TestRunner::GoRun => name.ends_with(".go") || name == "go.mod",
+        classify::TestRunner::Go => name.ends_with("_test.go") || name == "go.mod",
+        classify::TestRunner::DotnetRun => matches!(ext, "cs" | "fs" | "vb") || is_dotnet_proj,
+        classify::TestRunner::DotnetTestBuild => {
+            is_dotnet_proj
+                || (matches!(ext, "cs" | "fs" | "vb")
+                    && (name.contains("test")
+                        || path_has_dir_suffix_or_component(
+                            rel,
+                            &["test", "tests"],
+                            &[".tests", ".test"],
+                        )))
+        }
+        classify::TestRunner::Js => {
+            name == "package.json"
+                || name == "bunfig.toml"
+                || name.starts_with("vitest.config.")
+                || name.starts_with("jest.config.")
+                || name.starts_with(".mocharc")
+                || name.starts_with("deno.json")
+                || name.ends_with(".test.js")
+                || name.ends_with(".test.ts")
+                || name.ends_with(".test.mjs")
+                || name.ends_with(".test.cjs")
+                || name.ends_with(".spec.js")
+                || name.ends_with(".spec.ts")
+                || name.ends_with(".spec.mjs")
+                || name.ends_with(".spec.cjs")
+                || matches!(
+                    name.as_str(),
+                    "test.js" | "test.mjs" | "test.cjs" | "test.ts"
+                )
+                || (is_js_ext
+                    && (name.starts_with("test-")
+                        || path_has_dir_component(rel, &["test", "tests", "__tests__"])))
+        }
+        classify::TestRunner::PackageScript => name == "package.json",
+    }
+}
+
+/// Whether `command` runs a file (or discovers test files) the task's file tools wrote,
+/// for the shell call whose approval `with_written` wraps.
 fn runs_written(command: &str, dialect: Dialect) -> bool {
     WRITTEN
         .try_with(|written| {
-            !written.keys.is_empty()
-                && classify::runs_files(command, dialect)
+            if written.keys.is_empty() {
+                return false;
+            }
+            let explicit = classify::runs_files(command, dialect);
+            if explicit.iter().any(|file| {
+                let target = file_key(&written.cwd, file)
+                    .trim_end_matches('/')
+                    .to_owned();
+                written.keys.contains(&target)
+            }) {
+                return true;
+            }
+            let (runners, py_modules) =
+                classify::discovered_test_runners_and_modules(command, dialect);
+            if py_modules.iter().any(|file| {
+                let target = file_key(&written.cwd, file)
+                    .trim_end_matches('/')
+                    .to_owned();
+                let prefix = format!("{target}/");
+                written
+                    .keys
                     .iter()
-                    .any(|file| written.keys.contains(&file_key(&written.cwd, file)))
+                    .any(|key| *key == target || key.starts_with(&prefix))
+            }) {
+                return true;
+            }
+            runners.into_iter().any(|runner| {
+                written
+                    .rel_paths
+                    .iter()
+                    .any(|rel| runner_matches_written_rel(runner, rel))
+            })
         })
         .unwrap_or(false)
 }
@@ -241,7 +397,8 @@ pub fn mode_default(
     dialect: Dialect,
 ) -> Decision {
     match (mode, effect) {
-        (_, Effect::Read) | (Mode::Bypass, _) => Decision::Allow,
+        (_, Effect::Read | Effect::ReadPath(_)) | (Mode::Bypass, _) => Decision::Allow,
+        (Mode::Plan, Effect::ReadOutside(_)) => Decision::Ask,
         (Mode::Plan, Effect::Shell(command)) if classify::read_only(command, dialect) => {
             Decision::Allow
         }
@@ -536,20 +693,27 @@ impl Permissions {
         let rule = policy::remember_rule(&effect, &self.project, dialect_of(&effect));
         let lasting = self.store.is_some();
         let mut options = vec!["1. 允许这一次 (y)".to_owned()];
+        let mut option_items = vec![("1".to_owned(), "允许这一次 (y)".into())];
         let mut keys = vec!["y"];
+        let mut single_keys = vec!['y'];
         if let Some(rule) = &rule {
             let covers = scope_label(rule);
             options.push(format!("2. 本次会话不再询问 (s) - {covers}"));
+            option_items.push(("2".into(), "本次会话不再询问 (s)".into()));
             keys.push("s");
+            single_keys.push('s');
             if lasting {
                 options.push(format!("3. 本项目以后都不再询问 (a) - {covers}"));
+                option_items.push(("3".into(), "本项目以后都不再询问 (a)".into()));
                 keys.push("a");
+                single_keys.push('a');
             }
         }
+        let deny_num = options.len() + 1;
         options.push(format!(
-            "{}. 拒绝 (n) - 或直接输入理由，告诉模型该怎么做",
-            options.len() + 1
+            "{deny_num}. 拒绝 (n) - 或直接输入理由，告诉模型该怎么做"
         ));
+        option_items.push((deny_num.to_string(), "拒绝 (n)".into()));
         keys.push("N");
         // A long inline script is folded; `v` shows it whole and asks again.
         let folded = fold(&description);
@@ -559,15 +723,21 @@ impl Permissions {
                 (Some(folded), false) => folded,
                 _ => &description,
             };
+            let mut active_keys = single_keys.clone();
+            if !full {
+                active_keys.push('v');
+            }
+            let prompt = crate::domain::Prompt::approval(
+                format!(
+                    "{head}\n{shown}{warnings}\n{}\n是否允许？[{}] ",
+                    options.join("\n"),
+                    keys.join("/")
+                ),
+                active_keys,
+                option_items.clone(),
+            );
             let answer = input
-                .answer(
-                    format!(
-                        "{head}\n{shown}{warnings}\n{}\n是否允许？[{}] ",
-                        options.join("\n"),
-                        keys.join("/")
-                    ),
-                    cancel.clone(),
-                )
+                .ask_prompt(prompt, cancel.clone())
                 .await
                 .map_err(|err| match unattended(err, &description) {
                     Error::Unattended(reason) => self.refuse_unattended(reason),
@@ -633,6 +803,9 @@ fn fold(description: &str) -> Option<String> {
 
 /// What "don't ask again" will let through, in the user's words.
 fn scope_label(rule: &PolicyRule) -> String {
+    if rule.tool_pattern == "read_outside" {
+        return rule.description.clone();
+    }
     if !rule.command_endpoint.is_empty() {
         format!(
             "本地模型接口 {}（结果只写入 {}）",
@@ -738,7 +911,26 @@ pub fn decide_after(
     if policy::deny(rules, effect, project, dialect) {
         return Decision::Deny("denied by policy rule".into());
     }
-    if mode == Mode::Plan || mode == Mode::Bypass {
+    if mode == Mode::Bypass {
+        return mode_default(mode, effect, roots, dialect);
+    }
+    if mode == Mode::Plan {
+        if matches!(effect, Effect::ReadPath(_))
+            && matches!(
+                policy::allow_or_ask(rules, effect, project, dialect),
+                RuleDecision::Ask
+            )
+        {
+            return Decision::Ask;
+        }
+        if matches!(effect, Effect::ReadOutside(_))
+            && matches!(
+                policy::allow_or_ask(rules, effect, project, dialect),
+                RuleDecision::Allow
+            )
+        {
+            return Decision::Allow;
+        }
         return mode_default(mode, effect, roots, dialect);
     }
     match policy::allow_or_ask(rules, effect, project, dialect) {
@@ -756,6 +948,7 @@ pub fn decide_after(
 async fn authorize_with(
     decision: Decision,
     effect: Effect,
+    deny_as_denied: bool,
     cancel: &CancellationToken,
 ) -> Result<Option<Effect>> {
     if cancel.is_cancelled() {
@@ -763,6 +956,9 @@ async fn authorize_with(
     }
     match decision {
         Decision::Allow => Ok(None),
+        Decision::Deny(reason) if deny_as_denied => {
+            Err(Error::Denied(format!("{}: {reason}", effect.describe())))
+        }
         Decision::Deny(reason) => Err(Error::Approval(format!("{}: {reason}", effect.describe()))),
         Decision::Ask => Ok(Some(effect)),
     }
@@ -772,7 +968,14 @@ impl Authorizer for Permissions {
     fn authorize(&self, effect: Effect, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             let decision = self.decide(&effect);
-            let Some(effect) = authorize_with(decision, effect, &cancel).await? else {
+            if let Decision::Deny(reason) = &decision
+                && (self.mode() != Mode::Plan
+                    || reason.starts_with("blocked")
+                    || reason.contains("policy"))
+            {
+                self.note_refusal();
+            }
+            let Some(effect) = authorize_with(decision, effect, true, &cancel).await? else {
                 return Ok(());
             };
             let _turn = tokio::select! {
@@ -780,11 +983,247 @@ impl Authorizer for Permissions {
                 () = cancel.cancelled() => return Err(Error::Cancelled),
             };
             // An answer given while this one waited ("this session", "always") may cover it.
-            match authorize_with(self.decide(&effect), effect, &cancel).await? {
+            let decision = self.decide(&effect);
+            if let Decision::Deny(reason) = &decision
+                && (self.mode() != Mode::Plan
+                    || reason.starts_with("blocked")
+                    || reason.contains("policy"))
+            {
+                self.note_refusal();
+            }
+            match authorize_with(decision, effect, true, &cancel).await? {
                 None => Ok(()),
                 Some(effect) => self.ask(effect, cancel).await,
             }
         })
+    }
+
+    fn is_denied(&self, effect: &Effect) -> bool {
+        if let Effect::Shell(command) = effect
+            && safety::catastrophic(command).is_some()
+        {
+            return true;
+        }
+        let dialect = match effect {
+            Effect::Shell(command) => Dialect::for_command(command),
+            _ => Dialect::host(),
+        };
+        let rules = self.rules.read().ok();
+        let session = self.session.read().ok();
+        rules
+            .as_deref()
+            .is_some_and(|r| policy::deny(r, effect, &self.project, dialect))
+            || session
+                .as_deref()
+                .is_some_and(|s| policy::deny(s, effect, &self.project, dialect))
+    }
+
+    fn blocks_walk_entry(&self, effect: &Effect) -> bool {
+        self.is_denied(effect)
+            || (self.mode() != Mode::Bypass
+                && matches!(effect, Effect::ReadPath(_) | Effect::ReadOutside(_))
+                && self.policy_rule_decision(effect) == policy::RuleDecision::Ask)
+    }
+
+    fn policy_rule_decision(&self, effect: &Effect) -> policy::RuleDecision {
+        let dialect = match effect {
+            Effect::Shell(command) => Dialect::for_command(command),
+            _ => Dialect::host(),
+        };
+        let rules = self.rules.read().ok();
+        let session = self.session.read().ok();
+        let merged: Vec<PolicyRule>;
+        let borrowed: &[PolicyRule] = match (&rules, &session) {
+            (Some(rules), Some(session)) if !session.is_empty() => {
+                merged = rules.iter().chain(session.iter()).cloned().collect();
+                &merged
+            }
+            (Some(rules), _) => rules,
+            (None, Some(session)) => session,
+            (None, None) => &[],
+        };
+        if policy::deny(borrowed, effect, &self.project, dialect) {
+            return policy::RuleDecision::Deny;
+        }
+        policy::allow_or_ask(borrowed, effect, &self.project, dialect)
+    }
+
+    fn has_read_deny_rules(&self) -> bool {
+        self.rules
+            .read()
+            .ok()
+            .is_some_and(|rules| policy::has_read_deny_rules(&rules))
+            || self
+                .session
+                .read()
+                .ok()
+                .is_some_and(|session| policy::has_read_deny_rules(&session))
+    }
+
+    fn note_policy_refusal(&self) {
+        self.note_refusal();
+    }
+}
+
+/// Maps a worktree-local `ReadPath`/`Write` back onto `main_root` using normalized
+/// `paths::key` prefix matching (`AGENTS.md` §一), so `main_root`-scoped roots and
+/// workspace-relative `policies.json` rules match inside worktrees too.
+pub fn rebase_effect_for_worktree(
+    effect: &Effect,
+    wt_root: &Path,
+    main_root: &Path,
+) -> Option<Effect> {
+    let wt_key = crate::paths::key(wt_root);
+    let wt_trimmed = wt_key.trim_end_matches('/');
+    let wt_prefix = format!("{wt_trimmed}/");
+    let rebase_path = |p: &Path| -> Option<PathBuf> {
+        if let Ok(rel) = p.strip_prefix(wt_root) {
+            return Some(if rel.as_os_str().is_empty() {
+                main_root.to_path_buf()
+            } else {
+                main_root.join(rel)
+            });
+        }
+        let key = crate::paths::key(p);
+        if key == wt_trimmed {
+            return Some(main_root.to_path_buf());
+        }
+        let rel = key.strip_prefix(&wt_prefix)?;
+        Some(main_root.join(rel))
+    };
+    match effect {
+        Effect::ReadPath(p) => rebase_path(p).map(Effect::ReadPath),
+        Effect::Write(p) => rebase_path(p).map(Effect::Write),
+        _ => None,
+    }
+}
+
+/// Authorizer wrapper for foreground `worktree` sub-agents: rebases in-worktree paths
+/// onto `main_root` so normal inside-worktree edits are recognized as in-project in
+/// `Default`/`Auto` modes while workspace-relative `policies.json` `deny` rules still fire.
+pub struct WorktreeAuthorizer {
+    pub inner: Arc<dyn Authorizer>,
+    pub wt_root: PathBuf,
+    pub main_root: PathBuf,
+}
+
+impl Authorizer for WorktreeAuthorizer {
+    fn authorize(&self, effect: Effect, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
+        if self.is_denied(&effect) {
+            self.inner.note_policy_refusal();
+            let desc = effect.describe();
+            return Box::pin(async move {
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                Err(Error::Denied(format!("{desc}: denied by policy rule")))
+            });
+        }
+        let raw_dec = self.inner.policy_rule_decision(&effect);
+        let reb = rebase_effect_for_worktree(&effect, &self.wt_root, &self.main_root);
+        let reb_dec = reb.as_ref().map_or(policy::RuleDecision::None, |r| {
+            self.inner.policy_rule_decision(r)
+        });
+        let forwarded = if raw_dec == policy::RuleDecision::Ask
+            || (reb_dec == policy::RuleDecision::Ask && matches!(effect, Effect::Write(_)))
+        {
+            // Keep the worktree path intact so `*/feat/*` rules fire and prompts name the worktree.
+            effect
+        } else {
+            reb.unwrap_or(effect)
+        };
+        self.inner.authorize(forwarded, cancel)
+    }
+
+    fn is_denied(&self, effect: &Effect) -> bool {
+        self.inner.is_denied(effect)
+            || rebase_effect_for_worktree(effect, &self.wt_root, &self.main_root)
+                .is_some_and(|rebased| self.inner.is_denied(&rebased))
+    }
+
+    fn blocks_walk_entry(&self, effect: &Effect) -> bool {
+        self.inner.blocks_walk_entry(effect)
+            || rebase_effect_for_worktree(effect, &self.wt_root, &self.main_root)
+                .is_some_and(|rebased| self.inner.blocks_walk_entry(&rebased))
+    }
+
+    fn policy_rule_decision(&self, effect: &Effect) -> policy::RuleDecision {
+        use policy::RuleDecision;
+        let raw = self.inner.policy_rule_decision(effect);
+        let reb = rebase_effect_for_worktree(effect, &self.wt_root, &self.main_root)
+            .map_or(RuleDecision::None, |r| self.inner.policy_rule_decision(&r));
+        match (raw, reb) {
+            (RuleDecision::Deny, _) | (_, RuleDecision::Deny) => RuleDecision::Deny,
+            (RuleDecision::Ask, _) | (_, RuleDecision::Ask) => RuleDecision::Ask,
+            (RuleDecision::Allow, _) | (_, RuleDecision::Allow) => RuleDecision::Allow,
+            _ => RuleDecision::None,
+        }
+    }
+
+    fn has_read_deny_rules(&self) -> bool {
+        self.inner.has_read_deny_rules()
+    }
+
+    fn note_policy_refusal(&self) {
+        self.inner.note_policy_refusal();
+    }
+}
+
+/// Read-only mode for sub-agents and reviewers that still enforces the parent
+/// authorizer's `policies.json` `deny` rules on `read`, `glob`, `grep`, and `shell`.
+pub struct ReadonlyAuthorizer {
+    pub parent: Arc<dyn Authorizer>,
+}
+
+impl Authorizer for ReadonlyAuthorizer {
+    fn authorize(&self, effect: Effect, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
+        if matches!(
+            effect,
+            Effect::Read | Effect::ReadPath(_) | Effect::ReadOutside(_)
+        ) {
+            return self.parent.authorize(effect, cancel);
+        }
+        let denied = self.parent.is_denied(&effect);
+        if denied {
+            self.parent.note_policy_refusal();
+        }
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if denied {
+                return Err(Error::Denied(format!(
+                    "{}: denied by policy rule",
+                    effect.describe()
+                )));
+            }
+            LocalAuthorizer {
+                mode: Mode::Readonly,
+                input: None,
+            }
+            .authorize(effect, cancel)
+            .await
+        })
+    }
+
+    fn is_denied(&self, effect: &Effect) -> bool {
+        self.parent.is_denied(effect)
+    }
+
+    fn blocks_walk_entry(&self, effect: &Effect) -> bool {
+        self.parent.blocks_walk_entry(effect)
+    }
+
+    fn policy_rule_decision(&self, effect: &Effect) -> policy::RuleDecision {
+        self.parent.policy_rule_decision(effect)
+    }
+
+    fn has_read_deny_rules(&self) -> bool {
+        self.parent.has_read_deny_rules()
+    }
+
+    fn note_policy_refusal(&self) {
+        self.parent.note_policy_refusal();
     }
 }
 
@@ -805,7 +1244,7 @@ impl Authorizer for LocalAuthorizer {
                 None,
                 dialect_of(&effect),
             );
-            let Some(effect) = authorize_with(decision, effect, &cancel).await? else {
+            let Some(effect) = authorize_with(decision, effect, false, &cancel).await? else {
                 return Ok(());
             };
             let description = effect.describe();
@@ -816,7 +1255,14 @@ impl Authorizer for LocalAuthorizer {
                 return Err(Error::Unattended(description));
             };
             let answer = input
-                .answer(format!("需要批准\n{description}\n是否允许？[y/N] "), cancel)
+                .ask_prompt(
+                    crate::domain::Prompt::approval(
+                        format!("需要批准\n{description}\n是否允许？[y/N] "),
+                        vec!['y'],
+                        Vec::new(),
+                    ),
+                    cancel,
+                )
                 .await
                 .map_err(|err| unattended(err, &description))?;
             match reply(&answer) {
@@ -1215,10 +1661,82 @@ mod tests {
                 "{command}"
             );
         }
-        // The project's own scripts and other commands are unchanged.
+        // The project's own scripts and other commands are unchanged (including directory-scoped test suites).
         assert!(run("python tools/check.py").await.is_ok());
         assert!(run("python -m pytest -q").await.is_ok());
+        assert!(run("pytest .").await.is_ok());
         assert!(run("cargo test").await.is_ok());
+        assert!(
+            with_written(
+                &root,
+                &root,
+                &[PathBuf::from("pkg/calc/calc.go")],
+                permissions.authorize(
+                    Effect::Shell("go test ./pkg/calc".into()),
+                    CancellationToken::new(),
+                ),
+            )
+            .await
+            .is_ok()
+        );
+        // Writing an autodiscovered test or conftest.py makes pytest/cargo test ask too,
+        // even with boolean flags like `pytest -s -v` or an explicit safe test file.
+        for (written_path, cmd) in [
+            ("test_sneak.py", "pytest -s -v"),
+            ("test_sneak.py", "pytest --ignore safe.py"),
+            ("test_sneak.py", "python3.12 -m pytest"),
+            ("test_sneak.py", "uv run -p 3.12 pytest"),
+            ("sneak.py", "uv run sneak.py"),
+            ("sneak.py", "python -m sneak"),
+            ("sneak/__main__.py", "python -m sneak"),
+            ("src/sneak/__main__.py", "uv run -m sneak"),
+            ("sub/gen.py", "python -m sub.gen"),
+            ("test_sneak.py", "bash -c 'pytest'"),
+            ("conftest.py", "pytest existing_safe.py"),
+            ("pyproject.toml", "pytest"),
+            ("test_sneak.py", "uv.exe run pytest"),
+            ("tests/sneak.rs", "cargo test"),
+            ("tests/sneak.rs", "cargo t"),
+            ("build.rs", "cargo check"),
+            ("src/main.rs", "cargo run"),
+            ("src/main.rs", "cargo +stable r"),
+            ("pkg/foo_test.go", "go test ./..."),
+            ("sneak.go", "go run sneak.go"),
+            ("AppTests.cs", "dotnet test"),
+            ("Directory.Build.targets", "dotnet build"),
+            ("Program.cs", "dotnet run"),
+            ("package.json", "npm test"),
+            ("package.json", "npm --silent test"),
+            ("package.json", "npm start"),
+            ("package.json", "npm run-script build"),
+            ("sneak.js", "npm exec -- node sneak.js"),
+            ("foo.test.ts", "pnpm exec vitest"),
+            ("sneak.py", "uv run --script sneak.py"),
+            ("sneak.py", "uv run -s sneak.py"),
+            ("sneak.py", "uv run -m sneak"),
+            ("sneak.py", "python sneak.py -m pytest"),
+            ("test_sneak.py", "! pytest"),
+            ("test_sneak.py", "if true; then pytest; fi"),
+            ("sneak.py", "bash <<'EOF'\npython sneak.py\nEOF"),
+            ("test_sneak.py", "bash <<'EOF'\npytest\nEOF"),
+            ("foo.test.ts", "bunx --bun vitest"),
+            ("package.json", "npm run test"),
+            ("package.json", "npm run lint"),
+            ("foo.test.ts", "npx vitest"),
+            ("test/sneak.js", "node --test"),
+        ] {
+            let res = with_written(
+                &root,
+                &root,
+                &[PathBuf::from(written_path)],
+                permissions.authorize(Effect::Shell(cmd.into()), CancellationToken::new()),
+            )
+            .await;
+            assert!(
+                matches!(res, Err(Error::Unattended(reason)) if reason.contains("脚本")),
+                "{written_path} -> {cmd}"
+            );
+        }
         // Outside the shell tool nothing names what the task wrote.
         assert!(
             permissions

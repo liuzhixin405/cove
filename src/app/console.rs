@@ -145,6 +145,12 @@ static SPINNER: LazyLock<&'static [&'static str]> = LazyLock::new(|| {
 /// `NO_COLOR` set: styles are left out, cursor control stays.
 static NO_COLOR: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()));
+static SKIP_CHECKS: LazyLock<Arc<crate::domain::SkipChecks>> =
+    LazyLock::new(|| Arc::new(crate::domain::SkipChecks::default()));
+
+pub fn skip_checks_signal() -> Arc<crate::domain::SkipChecks> {
+    SKIP_CHECKS.clone()
+}
 
 pub struct Console {
     state: Mutex<State>,
@@ -411,15 +417,20 @@ impl Console {
         Some(state.steer.drain(..).collect::<Vec<_>>().join("\n"))
     }
 
-    /// Asks `prompt` on the input line; the draft being typed is kept for later.
-    pub async fn ask(&self, prompt: &str, masked: bool) -> Result<String> {
-        let receiver = self.lock().ask(prompt, masked);
+    /// Asks a structured `Prompt` on the input line; the draft being typed is kept for later.
+    pub async fn ask_prompt(&self, prompt: crate::domain::Prompt) -> Result<String> {
+        let receiver = self.lock().ask_prompt(prompt);
         receiver.await.unwrap_or(Err(Error::Cancelled))
     }
 
-    /// [`ask`](Self::ask) for a blocking caller.
+    /// Blocking line prompt (startup setup / API key).
     pub fn ask_blocking(&self, prompt: &str, masked: bool) -> Result<String> {
-        let receiver = self.lock().ask(prompt, masked);
+        let structured = if masked {
+            crate::domain::Prompt::masked(prompt)
+        } else {
+            crate::domain::Prompt::line(prompt)
+        };
+        let receiver = self.lock().ask_prompt(structured);
         receiver.blocking_recv().unwrap_or(Err(Error::Cancelled))
     }
 
@@ -720,6 +731,9 @@ fn keyboard(console: &'static Arc<Console>) {
             match action {
                 Action::None => {}
                 Action::Interrupt => console.interrupt.notify_waiters(),
+                Action::SkipChecks => {
+                    let _ = SKIP_CHECKS.trigger();
+                }
                 Action::Panel => console.panel_wake.notify_waiters(),
                 #[cfg(windows)]
                 Action::Paste => state.paste_clipboard(),
@@ -742,6 +756,7 @@ fn keyboard(console: &'static Arc<Console>) {
 enum Action {
     None,
     Interrupt,
+    SkipChecks,
     Panel,
     #[cfg(windows)]
     Paste,
@@ -1072,33 +1087,21 @@ impl State {
         Action::None
     }
 
-    fn ask(&mut self, prompt: &str, masked: bool) -> oneshot::Receiver<Result<String>> {
+    fn ask_prompt(&mut self, prompt: crate::domain::Prompt) -> oneshot::Receiver<Result<String>> {
         let (reply, receiver) = oneshot::channel();
         self.close_history();
         self.end_ask(Err(Error::Cancelled));
         // A question's leading lines are output; its last line is the prompt.
-        let (head, tail) = prompt.rsplit_once('\n').unwrap_or(("", prompt));
+        let (head, tail) = prompt.text.rsplit_once('\n').unwrap_or(("", &prompt.text));
         if !head.trim().is_empty() {
             self.notice(&format!("{head}\n"));
-        }
-        let options = options(head);
-        let mut keys = answer_keys(tail);
-        // The question tool's footer, in English or Chinese.
-        if options.len() <= 9
-            && (head.contains("Answer with a number") || head.contains("输入编号"))
-        {
-            keys.extend(
-                options
-                    .iter()
-                    .filter_map(|(number, _)| number.chars().next()),
-            );
         }
         let draft = self.editor.take();
         self.ask = Some(Ask {
             prompt: crate::text::visible_styled(tail),
-            masked,
-            keys,
-            options,
+            masked: prompt.masked,
+            keys: prompt.single_keys,
+            options: prompt.options,
             reply,
             draft,
         });
@@ -1380,6 +1383,12 @@ impl State {
                     draft: self.editor.buffer.clone(),
                 });
                 self.candidates.clear();
+            }
+            KeyCode::Char('s' | 'S')
+                if control && self.busy && self.ask.is_none() && SKIP_CHECKS.is_active() =>
+            {
+                self.hint = Some("已请求跳过本轮收尾自动检查".into());
+                return Action::SkipChecks;
             }
             KeyCode::Char('z') if control => {
                 if self.editor.is_empty()
@@ -2372,44 +2381,6 @@ fn rows_above_cursor(widths: &[usize], columns: usize) -> usize {
         + cursor / columns
 }
 
-/// One-key answers from a prompt's trailing `[y/N/a=always ...]`. The default
-/// (upper case) is left out: Enter gives it, and typing it leaves room for more
-/// (`n <reason>`).
-fn answer_keys(prompt: &str) -> Vec<char> {
-    let trimmed = prompt.trim_end();
-    let Some(inner) = trimmed
-        .strip_suffix(']')
-        .and_then(|rest| rest.rfind('[').map(|at| &rest[at + 1..]))
-    else {
-        return Vec::new();
-    };
-    inner
-        .split('/')
-        .filter_map(|token| {
-            let token = token.trim();
-            let first = token.chars().next()?;
-            let single = token.len() == 1 || token[first.len_utf8()..].starts_with('=');
-            (first.is_ascii_alphanumeric() && !first.is_ascii_uppercase() && single)
-                .then_some(first)
-        })
-        .collect()
-}
-
-/// Numbered option lines (`  2. SQLite - embedded`) as (number, label).
-fn options(text: &str) -> Vec<(String, String)> {
-    text.lines()
-        .filter_map(|line| {
-            let line = line.trim_start();
-            let (number, rest) = line.split_once(". ")?;
-            if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            let label = rest.split(" - ").next().unwrap_or(rest).trim();
-            Some((number.to_owned(), label.to_owned()))
-        })
-        .collect()
-}
-
 /// Lays text out the way the terminal will: rows and columns from the block's
 /// start, wrapping at the margin.
 struct Screen {
@@ -2943,7 +2914,7 @@ mod tests {
     fn incoming_question_closes_the_history_view() {
         let (mut state, _) = state();
         state.history_view = Some(history_view());
-        let _answer = state.ask("approve?", false);
+        let _answer = state.ask_prompt(crate::domain::Prompt::line("approve?"));
         assert!(state.history_view.is_none());
         typed(&mut state, "yes");
         assert_eq!(line(&state), "yes");
@@ -3178,24 +3149,43 @@ mod tests {
     fn questions_take_one_key_answers_and_options() {
         let (mut state, _lines) = state();
         typed(&mut state, "draft");
-        let mut reply = state.ask("Approve shell `ls`? [y/N/a=always in this project] ", false);
+        let mut reply = state.ask_prompt(crate::domain::Prompt::approval(
+            "Approve shell `ls`? [y/N/a=always in this project] ",
+            vec!['y', 'a'],
+            Vec::new(),
+        ));
         assert_eq!(state.ask.as_ref().unwrap().keys, ['y', 'a']);
         typed(&mut state, "a");
         assert_eq!(reply.try_recv().unwrap().unwrap(), "a");
         assert_eq!(line(&state), "draft");
-        let prompt = "[Q1/1]\nWhich DB?\n  1. Postgres - server\n  2. SQLite\nAnswer with a number or your own text\n> ";
-        let mut reply = state.ask(prompt, false);
+        let text = "[Q1/1]\nWhich DB?\n  1. Postgres - server\n  2. SQLite\nAnswer with a number or your own text\n> ";
+        let options = vec![
+            ("1".to_owned(), "Postgres".to_owned()),
+            ("2".to_owned(), "SQLite".to_owned()),
+        ];
+        let mut reply = state.ask_prompt(crate::domain::Prompt::choice(
+            text,
+            vec!['1', '2'],
+            options.clone(),
+        ));
         state.editor.take();
         press(&mut state, KeyCode::Down, KeyModifiers::NONE);
         press(&mut state, KeyCode::Down, KeyModifiers::NONE);
         assert_eq!(line(&state), "SQLite");
         press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(reply.try_recv().unwrap().unwrap(), "2");
-        let mut reply = state.ask(prompt, false);
+        let mut reply =
+            state.ask_prompt(crate::domain::Prompt::choice(text, vec!['1', '2'], options));
         state.editor.take();
         typed(&mut state, "1");
         assert_eq!(reply.try_recv().unwrap().unwrap(), "1");
-        let mut reply = state.ask("Key: ", true);
+        // Line prompts never intercept single keys on an empty line (blind typing preserved).
+        let mut reply = state.ask_prompt(crate::domain::Prompt::line("Save rule? [y/n] "));
+        typed(&mut state, "yes, check exporter");
+        assert_eq!(line(&state), "yes, check exporter");
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(reply.try_recv().unwrap().unwrap(), "yes, check exporter");
+        let mut reply = state.ask_prompt(crate::domain::Prompt::masked("Key: "));
         press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
         press(&mut state, KeyCode::Esc, KeyModifiers::NONE);
         assert!(reply.try_recv().unwrap().is_err());
@@ -3378,7 +3368,5 @@ mod tests {
         assert_eq!(screen.position(), (2, 2));
         let (_, end) = screen.finish();
         assert_eq!(end, 2);
-        assert_eq!(answer_keys("Continue? [c/s]"), ['c', 's']);
-        assert!(answer_keys("Run it?").is_empty());
     }
 }

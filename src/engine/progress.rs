@@ -257,7 +257,7 @@ impl Progress {
                 );
                 continue;
             }
-            if name == "ask_user" {
+            if crate::tools::meta::user_interaction(name) {
                 // The user answered.
                 progressed = true;
                 continue;

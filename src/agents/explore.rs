@@ -201,7 +201,6 @@ pub fn annotate(root: &Path, text: &str, required: bool) -> (String, Option<Stri
 
 // ---------------------------------------------------------------- the hint
 
-const NEUTRAL: &[&str] = &["todo", "ask_user", "question", "memory", "skill"];
 const READING: &[&str] = &[
     "read",
     "glob",
@@ -262,7 +261,7 @@ impl TurnHook for ExploreHint {
             state.files.clear();
             return None;
         }
-        if NEUTRAL.contains(&name) {
+        if crate::tools::meta::explore_neutral(name) {
             return None;
         }
         if !READING.contains(&name) {

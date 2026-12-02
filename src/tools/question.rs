@@ -89,6 +89,35 @@ impl QuestionArgs {
         out
     }
 
+    pub(super) fn structured_prompt(
+        &self,
+        index: usize,
+        prefix: Option<&str>,
+    ) -> crate::domain::Prompt {
+        let mut text = self.prompt(index);
+        if let Some(prefix) = prefix {
+            text.insert_str(0, prefix);
+        }
+        let question = &self.questions[index];
+        if question.options.is_empty() {
+            return crate::domain::Prompt::line(text);
+        }
+        let options: Vec<(String, String)> = question
+            .options
+            .iter()
+            .enumerate()
+            .map(|(i, choice)| ((i + 1).to_string(), choice.label.trim().to_owned()))
+            .collect();
+        let single_keys = if !question.multiple && question.options.len() <= 9 {
+            (1..=question.options.len())
+                .filter_map(|i| char::from_digit(i as u32, 10))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        crate::domain::Prompt::choice(text, single_keys, options)
+    }
+
     /// Whether the user answered a question that offers options with words of their
     /// own instead of choosing: such a reply can change what the remaining questions
     /// should be, so they are still asked but may be skipped.

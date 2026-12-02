@@ -125,14 +125,27 @@ impl Background {
         }
     }
 
-    /// Lets running work finish, waiting at most `limit`.
+    /// Lets running work finish, waiting at most `limit`; remaining tasks are aborted.
     pub async fn wait(&self, limit: Duration) {
         let tasks: Vec<_> = self
             .tasks
             .lock()
             .map(|mut tasks| tasks.drain(..).collect())
             .unwrap_or_default();
-        let _ = tokio::time::timeout(limit, futures_util::future::join_all(tasks)).await;
+        if tasks.is_empty() {
+            return;
+        }
+        let abort_handles: Vec<_> = tasks
+            .iter()
+            .map(tokio::task::JoinHandle::abort_handle)
+            .collect();
+        let mut all = futures_util::future::join_all(tasks);
+        if tokio::time::timeout(limit, &mut all).await.is_err() {
+            for handle in abort_handles {
+                handle.abort();
+            }
+            let _ = all.await;
+        }
     }
 }
 
@@ -230,7 +243,11 @@ mod tests {
         });
         background.wait(Duration::from_secs(5)).await;
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
-        // A limit bounds the wait for work that does not finish.
+        // A limit bounds the wait even when one task finishes quickly and another hangs
+        // (regression test: must never double-poll a completed JoinHandle).
+        background.spawn(async {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        });
         background.spawn(std::future::pending());
         let started = std::time::Instant::now();
         background.wait(Duration::from_millis(50)).await;

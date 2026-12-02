@@ -337,6 +337,7 @@ async fn candidate(
     }
     let started = std::time::Instant::now();
     let generation = async {
+        let tree = tree.canonicalize()?;
         let workspace = Arc::new(Workspace::new(tree.clone(), hub.store.clone())?);
         workspace.begin()?;
         let agent_type = hub.types.get("general")?.clone();
@@ -350,6 +351,8 @@ async fn candidate(
             authorizer: Some(Arc::new(BackgroundAuthorizer {
                 mode: lane_mode(access.mode),
                 root: tree.clone(),
+                main_root: Some(hub.root.clone()),
+                policy: Some(hub.authorizer.clone()),
                 queue: hub.approvals.clone(),
                 agent: format!("race {}", lane.id),
                 refused: Default::default(),

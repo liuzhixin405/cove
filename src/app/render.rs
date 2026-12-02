@@ -104,6 +104,35 @@ pub fn tool_title(name: &str, input: &Value) -> String {
                 .unwrap_or_default()
                 .to_owned(),
         ),
+        "mcp" => {
+            let action = field(input, &["action"]).unwrap_or("call");
+            let server = field(input, &["server"]).unwrap_or_default();
+            let detail = match action {
+                "servers" => "服务器列表".to_owned(),
+                "tools" => format!("{server} 工具列表").trim().to_owned(),
+                "resources" => format!("{server} 资源列表").trim().to_owned(),
+                "read" => {
+                    let uri = field(input, &["uri"]).unwrap_or_default();
+                    format!("{server} {uri}").trim().to_owned()
+                }
+                _ => {
+                    let tool = field(input, &["tool"]).unwrap_or_default();
+                    let target = match (server.is_empty(), tool.is_empty()) {
+                        (false, false) => format!("{server}/{tool}"),
+                        (false, true) => server.to_owned(),
+                        (true, false) => tool.to_owned(),
+                        (true, true) => action.to_owned(),
+                    };
+                    let args = mcp_arg_preview(input.get("arguments"));
+                    if args.is_empty() {
+                        target
+                    } else {
+                        format!("{target} {args}")
+                    }
+                }
+            };
+            ("MCP", detail)
+        }
         _ => {
             // Other tools (MCP, extensions): the first short string argument.
             let detail = input
@@ -119,6 +148,25 @@ pub fn tool_title(name: &str, input: &Value) -> String {
     format!("{verb} {}", clip(&detail, DETAIL))
         .trim_end()
         .to_owned()
+}
+
+fn mcp_arg_preview(arguments: Option<&Value>) -> String {
+    let Some(map) = arguments.and_then(Value::as_object) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for (key, value) in map.iter().take(2) {
+        let shown = match value {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => continue,
+        };
+        if !shown.trim().is_empty() {
+            parts.push(format!("{key}={shown}"));
+        }
+    }
+    parts.join(" ")
 }
 
 /// Lines of an edit's change shown under its row: removed ones red, added ones green,
@@ -400,8 +448,9 @@ fn summary(name: &str, failed: bool, output: &str, streamed: bool) -> Vec<String
     if output.starts_with("This call needs approval, but nobody can be asked") {
         return vec!["未执行：需要批准，但没有终端可以询问（已告诉模型）".into()];
     }
+    let display_output = crate::tools::external::unwrap_display(output);
     if failed && name != "shell" {
-        return tail(output, 4);
+        return tail(display_output, 4);
     }
     match name {
         "read" => {
@@ -468,7 +517,7 @@ fn summary(name: &str, failed: bool, output: &str, streamed: bool) -> Vec<String
             }]
         }
         _ => {
-            let rows = lines_of(output);
+            let rows = lines_of(display_output);
             match rows.len() {
                 0 => Vec::new(),
                 1 => vec![clip(rows[0], 160)],

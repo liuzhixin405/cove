@@ -505,17 +505,20 @@ impl Web {
             Ok(content) => Ok(ToolOutput {
                 content: crate::tools::external::wrap(name, &content),
                 failed: false,
-                images: Vec::new(),
-                refused: false,
+                ..Default::default()
             }),
             // Network is optional: a denial lets the model continue without it
             // instead of interrupting the task like a refused write.
-            Err(Error::Approval(reason)) => Ok(ToolOutput {
-                content: format!("network access not authorized ({reason}); continue without it"),
-                failed: true,
-                images: Vec::new(),
-                refused: false,
-            }),
+            Err(Error::Approval(reason) | Error::Denied(reason) | Error::Unattended(reason)) => {
+                Ok(ToolOutput {
+                    content: format!(
+                        "network access not authorized ({reason}); continue without it"
+                    ),
+                    failed: true,
+                    refused: true,
+                    ..Default::default()
+                })
+            }
             Err(err) => Err(err),
         }
     }

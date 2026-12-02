@@ -61,6 +61,8 @@ struct Head<'a> {
     current_checkpoint: Option<&'a str>,
     compactions: u32,
     task_failures: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    task_sticky_failure: bool,
     title: Option<&'a str>,
     #[serde(skip_serializing_if = "TitleSource::is_prompt")]
     title_source: TitleSource,
@@ -106,6 +108,7 @@ impl<'a> Head<'a> {
             current_checkpoint,
             compactions,
             task_failures,
+            task_sticky_failure,
             title,
             title_source,
             task_model,
@@ -135,6 +138,7 @@ impl<'a> Head<'a> {
             current_checkpoint: current_checkpoint.as_deref(),
             compactions: *compactions,
             task_failures: *task_failures,
+            task_sticky_failure: *task_sticky_failure,
             title: title.as_deref(),
             title_source: *title_source,
             task_model: task_model.as_deref(),

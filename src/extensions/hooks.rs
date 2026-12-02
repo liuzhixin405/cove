@@ -153,21 +153,7 @@ pub fn matcher_regex(matcher: &str) -> std::result::Result<Option<Regex>, regex:
 
 /// Claude Code names of a cove tool, so `Bash` or `Edit|MultiEdit` matchers work.
 fn aliases(tool: &str) -> &'static [&'static str] {
-    match tool {
-        "shell" => &["Bash", "bash", "PowerShell"],
-        "edit" => &["Edit", "MultiEdit"],
-        "write" => &["Write"],
-        "read" => &["Read"],
-        "grep" => &["Grep"],
-        "glob" => &["Glob"],
-        "web_fetch" => &["WebFetch"],
-        "web_search" => &["WebSearch"],
-        "todo" => &["TodoWrite"],
-        "agent" => &["Task", "Agent"],
-        "ask_user" => &["AskUserQuestion"],
-        "skill" => &["Skill"],
-        _ => &[],
-    }
+    crate::tools::meta::hook_aliases(tool)
 }
 
 pub fn matches(matcher: Option<&str>, tool: &str) -> bool {
@@ -358,7 +344,7 @@ impl Hooks {
             .await
         {
             Ok(()) => {}
-            Err(Error::Approval(reason) | Error::Denied(reason)) => {
+            Err(Error::Approval(reason) | Error::Denied(reason) | Error::Unattended(reason)) => {
                 return failure(format!("hook {} not authorized: {reason}", config.id));
             }
             Err(err) => return Err(err),

@@ -9,3 +9,4 @@ pub mod prompt;
 pub mod subdir_hints;
 pub mod tool_output;
 pub mod turn;
+pub mod turn_machine;

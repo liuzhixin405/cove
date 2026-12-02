@@ -593,10 +593,14 @@ impl Mcp {
             }
             match args {
                 McpArgs::Call {
-                    tool, arguments, ..
+                    server: server_name,
+                    tool,
+                    arguments,
                 } => {
                     let result = client
-                        .call_tool_once(CallToolRequestParams::new(tool).with_arguments(arguments))
+                        .call_tool_once(
+                            CallToolRequestParams::new(tool.clone()).with_arguments(arguments),
+                        )
                         .await
                         .map_err(|err| {
                             Error::Uncertain(format!("MCP 调用失败（不会自动重试）：{err}"))
@@ -606,12 +610,19 @@ impl Mcp {
                             "MCP 返回了后台任务或需要输入的响应；暂不支持，也不会自动跟进".into(),
                         ));
                     };
+                    let is_error = result.is_error.unwrap_or(false);
+                    let formatted = format_call_result(serde_json::to_value(result)?, is_error)?;
                     Ok(ToolOutput {
-                        failed: result.is_error.unwrap_or(false),
+                        failed: is_error,
                         content: crate::tools::external::wrap(
-                            "mcp tool",
-                            &crate::tools::json_output(serde_json::to_value(result)?)?,
+                            &format!("mcp {server_name}/{tool}"),
+                            &formatted,
                         ),
+                        meta: Some(crate::tools::ToolResultMeta::Mcp {
+                            server: server_name,
+                            tool,
+                            is_error,
+                        }),
                         ..Default::default()
                     })
                 }
@@ -701,6 +712,49 @@ impl Mcp {
         }
         result
     }
+}
+
+/// Formats an MCP `CallToolResult` without duplicating `structuredContent` and `content[0].text`
+/// when both carry the same payload, and extracts plain error/text messages cleanly.
+fn format_call_result(mut value: Value, is_error: bool) -> Result<String> {
+    if let Some(map) = value.as_object_mut() {
+        if map.get("isError") == Some(&Value::Bool(false)) {
+            map.remove("isError");
+        }
+        let single_text = map
+            .get("content")
+            .and_then(Value::as_array)
+            .filter(|items| items.len() == 1)
+            .and_then(|items| items.first())
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+            .and_then(|item| item.get("text").and_then(Value::as_str))
+            .map(str::to_owned);
+        if let Some(structured) = map.get("structuredContent").filter(|v| !v.is_null()) {
+            let duplicated = match &single_text {
+                None => map
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty),
+                Some(text) => {
+                    serde_json::from_str::<Value>(text).is_ok_and(|parsed| &parsed == structured)
+                }
+            };
+            if duplicated {
+                return crate::tools::json_output(structured.clone());
+            }
+        } else if let Some(text) = single_text {
+            if is_error {
+                return Ok(crate::extensions::bounded(text));
+            }
+            if let Ok(parsed @ (Value::Object(_) | Value::Array(_))) =
+                serde_json::from_str::<Value>(&text)
+            {
+                return crate::tools::json_output(parsed);
+            }
+            return Ok(crate::extensions::bounded(text));
+        }
+    }
+    crate::tools::json_output(value)
 }
 
 #[cfg(test)]

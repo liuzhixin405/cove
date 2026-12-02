@@ -6,6 +6,7 @@ pub mod extension_tools;
 pub mod external;
 pub mod jobs;
 pub mod line_endings;
+pub mod meta;
 pub mod repomap;
 pub mod text_encoding;
 pub mod view;
@@ -149,6 +150,21 @@ fn retry_shell(shell: &Shell, command: &str, _why: &str) -> Option<&'static Shel
         .find_map(Shell::available)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolResultMeta {
+    Shell {
+        exit_code: Option<i32>,
+        timed_out: bool,
+        stalled: bool,
+        background_id: Option<u32>,
+    },
+    Mcp {
+        server: String,
+        tool: String,
+        is_error: bool,
+    },
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct ToolOutput {
     pub content: String,
@@ -159,6 +175,9 @@ pub struct ToolOutput {
     /// The user refused the call: the model sees an error, but the task did not fail.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refused: bool,
+    /// Structured execution metadata for in-process consumers (`Evidence`, `render`).
+    #[serde(skip)]
+    pub meta: Option<ToolResultMeta>,
 }
 
 pub trait ToolExecutor: Send + Sync {
@@ -614,7 +633,7 @@ impl LocalTools {
                 "path is outside the workspace (including link targets)".into(),
             ));
         }
-        if crate::safety::protected::is_protected(&resolved) {
+        if crate::safety::protected::is_protected_in(&self.root, &resolved) {
             return Err(Error::Tool(
                 "path is inside cove's own data directory (configuration, keys, sessions); tools cannot access it".into(),
             ));
@@ -629,6 +648,194 @@ impl LocalTools {
             return Err(Error::Tool(
                 "direct access to Git metadata is not allowed".into(),
             ));
+        }
+        Ok(resolved)
+    }
+
+    /// Translates Git Bash `/c/foo/bar` paths on Windows when the POSIX form does not exist.
+    fn normalize_msys_path(path: &Path) -> Option<PathBuf> {
+        #[cfg(windows)]
+        {
+            let text = path.to_str()?;
+            let bytes = text.as_bytes();
+            if bytes.len() >= 2
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && (bytes.len() == 2 || bytes[2] == b'/')
+                && !path.exists()
+            {
+                let drive = (bytes[1] as char).to_ascii_uppercase();
+                let rest = text.get(3..).unwrap_or_default().replace('/', "\\");
+                return Some(PathBuf::from(format!("{drive}:\\{rest}")));
+            }
+            None
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    fn canonicalize_allowing_missing(candidate: &Path) -> Result<PathBuf> {
+        let mut missing = Vec::new();
+        let mut existing = candidate;
+        while !existing.exists() {
+            let Some(name) = existing.file_name() else {
+                break;
+            };
+            missing.push(name.to_owned());
+            let Some(parent) = existing.parent() else {
+                break;
+            };
+            existing = parent;
+        }
+        let mut resolved = existing.canonicalize()?;
+        for name in missing.iter().rev() {
+            resolved.push(name);
+        }
+        Ok(resolved)
+    }
+
+    /// Resolves a read/search path (`allow_missing` lets pre-auth resolve a nonexistent
+    /// target via its deepest existing ancestor before asking permission).
+    /// Returns `(canonical_path, outside_workspace)`.
+    fn resolve_read(&self, path: &Path, allow_missing: bool) -> Result<(PathBuf, bool)> {
+        if self.overlay().is_some() {
+            return self
+                .resolve(path, allow_missing)
+                .map(|resolved| (resolved, false));
+        }
+        if path.as_os_str().is_empty() {
+            return Err(Error::Tool(
+                "empty paths and parent traversal are not allowed".into(),
+            ));
+        }
+        #[cfg(windows)]
+        if path
+            .components()
+            .any(|c| matches!(c, Component::Normal(name) if name.to_string_lossy().contains(':')))
+        {
+            return Err(Error::Tool(
+                "Windows alternate data streams are not allowed".into(),
+            ));
+        }
+        let input = Self::normalize_msys_path(path).unwrap_or_else(|| path.to_path_buf());
+        if !input.is_absolute() && matches!(input.components().next(), Some(Component::Prefix(_))) {
+            return Err(Error::Tool(
+                "drive-relative paths are not allowed; use an absolute or workspace-relative path"
+                    .into(),
+            ));
+        }
+        let mut candidate = if input.is_absolute() {
+            PathBuf::new()
+        } else {
+            self.root.clone()
+        };
+        for comp in input.components() {
+            match comp {
+                Component::Prefix(prefix) => candidate = PathBuf::from(prefix.as_os_str()),
+                Component::RootDir => candidate.push(Component::RootDir.as_os_str()),
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    candidate = match candidate.canonicalize() {
+                        Ok(real) => real,
+                        Err(_) if allow_missing => Self::canonicalize_allowing_missing(&candidate)?,
+                        Err(err) => return Err(err.into()),
+                    };
+                    candidate.pop();
+                }
+                Component::Normal(name) => candidate.push(name),
+            }
+        }
+        let resolved = match candidate.canonicalize() {
+            Ok(real) => real,
+            Err(_) if allow_missing => Self::canonicalize_allowing_missing(&candidate)?,
+            Err(err) => return Err(err.into()),
+        };
+        let job_scope = self.jobs.scope_name();
+        let readable_spill =
+            crate::safety::protected::is_readable_tool_output_for(&resolved, Some(&job_scope))
+                && !resolved.is_dir();
+        if crate::safety::protected::is_protected_in(&self.root, &resolved) && !readable_spill {
+            return Err(Error::Tool(
+                "path is inside cove's own data directory (configuration, keys, sessions); tools cannot access it".into(),
+            ));
+        }
+        let check_part = if let Ok(relative) = resolved.strip_prefix(&self.root) {
+            relative
+        } else {
+            resolved.as_path()
+        };
+        if check_part
+            .components()
+            .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+        {
+            return Err(Error::Tool(
+                "direct access to Git metadata is not allowed".into(),
+            ));
+        }
+        let outside = !resolved.starts_with(&self.root) && !readable_spill;
+        Ok((resolved, outside))
+    }
+
+    /// Resolves a candidate file yielded while walking an already-authorized search `base`.
+    fn resolve_within(&self, base: &Path, path: &Path) -> Result<PathBuf> {
+        let job_scope = self.jobs.scope_name();
+        let base_is_spill =
+            crate::safety::protected::is_readable_tool_output_for(base, Some(&job_scope))
+                && !base.is_dir();
+        let resolved = if (self.overlay().is_some() || base.starts_with(&self.root))
+            && !base_is_spill
+        {
+            self.resolve(path, false)?
+        } else {
+            let candidate = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                base.join(path)
+            };
+            let resolved = candidate.canonicalize()?;
+            if !resolved.starts_with(base) {
+                return Err(Error::Tool("entry escaped search directory".into()));
+            }
+            let readable_spill =
+                crate::safety::protected::is_readable_tool_output_for(&resolved, Some(&job_scope))
+                    && !resolved.is_dir();
+            if crate::safety::protected::is_protected_in(base, &resolved) && !readable_spill {
+                return Err(Error::Tool("protected path".into()));
+            }
+            if let Ok(relative) = resolved.strip_prefix(base)
+                && relative
+                    .components()
+                    .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
+            {
+                return Err(Error::Tool("git metadata".into()));
+            }
+            resolved
+        };
+        let readable_spill =
+            crate::safety::protected::is_readable_tool_output_for(&resolved, Some(&job_scope))
+                && !resolved.is_dir();
+        let check_effect = if resolved.starts_with(&self.root) || readable_spill {
+            Effect::ReadPath(resolved.clone())
+        } else {
+            Effect::ReadOutside(resolved.clone())
+        };
+        let base_effect = if base.starts_with(&self.root) {
+            Effect::ReadPath(base.to_path_buf())
+        } else {
+            Effect::ReadOutside(base.to_path_buf())
+        };
+        let base_already_authorized_exact_or_asked =
+            resolved == base || self.authorizer.blocks_walk_entry(&base_effect);
+        let blocked = if base_already_authorized_exact_or_asked {
+            self.authorizer.is_denied(&check_effect)
+        } else {
+            self.authorizer.blocks_walk_entry(&check_effect)
+        };
+        if blocked {
+            return Err(Error::Tool("denied by policy rule".into()));
         }
         Ok(resolved)
     }
@@ -678,8 +885,10 @@ impl LocalTools {
     fn files(&self) -> ignore::Walk {
         let mut walk = ignore::WalkBuilder::new(&self.root);
         walk.hidden(false).follow_links(false).require_git(false);
-        walk.filter_entry(|entry| {
-            entry.file_name() != ".git" && !crate::safety::protected::is_protected(entry.path())
+        let root = self.root.clone();
+        walk.filter_entry(move |entry| {
+            entry.file_name() != ".git"
+                && !crate::safety::protected::is_protected_in(&root, entry.path())
         });
         walk.build()
     }
@@ -712,7 +921,7 @@ impl LocalTools {
         if args.offset == Some(0) || args.limit == Some(0) {
             return Err(Error::Tool("offset and limit must be >= 1".into()));
         }
-        let path = self.resolve(&args.path, false)?;
+        let (path, _) = self.resolve_read(&args.path, false)?;
         let shown = self.shown(&path);
         let len = match self.view.stat(&path)? {
             Kind::Dir => return self.list_directory(&path),
@@ -810,10 +1019,16 @@ impl LocalTools {
             && self.overlay().is_none()
             && !parent.exists()
         {
-            std::fs::create_dir_all(parent)?;
-            // A link swapped in while creating directories must not redirect the write.
-            if !parent.canonicalize()?.starts_with(&self.root) {
-                return Err(Error::Tool("parent directory left the workspace".into()));
+            if let Some(workspace) = &self.workspace {
+                workspace.create_dirs(parent)?;
+            } else {
+                std::fs::create_dir_all(parent)?;
+                let canonical = parent.canonicalize()?;
+                if !canonical.starts_with(&self.root)
+                    || crate::safety::protected::is_protected_in(&self.root, &canonical)
+                {
+                    return Err(Error::Tool("parent directory left the workspace".into()));
+                }
             }
         }
         let lines = args.content.lines().count();
@@ -902,12 +1117,12 @@ impl LocalTools {
         Ok(out)
     }
 
-    fn search_base(&self, path: Option<&Path>) -> Result<PathBuf> {
+    fn search_base(&self, path: Option<&Path>, allow_missing: bool) -> Result<(PathBuf, bool)> {
         match path {
             Some(path) if !path.as_os_str().is_empty() && path != Path::new(".") => {
-                self.resolve(path, false)
+                self.resolve_read(path, allow_missing)
             }
-            _ => Ok(self.root.clone()),
+            _ => Ok((self.root.clone(), false)),
         }
     }
 
@@ -934,11 +1149,15 @@ impl LocalTools {
             Call::Write(args) => self.write(args),
             Call::Edit(args) => self.edit(args),
             Call::Glob(args) => {
-                let base = self.search_base(args.path.as_deref())?;
+                let (base, _) = self.search_base(args.path.as_deref(), false)?;
                 if !matches!(self.view.stat(&base), Ok(Kind::Dir)) {
                     return Err(Error::Tool("glob path must be a directory".into()));
                 }
-                let shadow = self.view.shadow();
+                let shadow = if base.starts_with(&self.root) {
+                    self.view.shadow()
+                } else {
+                    None
+                };
                 search::glob(
                     &self.root,
                     &base,
@@ -946,20 +1165,24 @@ impl LocalTools {
                     args.include_ignored,
                     shadow.as_ref(),
                     cancel,
-                    &|path| self.resolve(path, false).ok(),
+                    &|path| self.resolve_within(&base, path).ok(),
                 )
             }
             Call::Grep(args) => {
-                let base = self.search_base(args.path.as_deref())?;
+                let (base, _) = self.search_base(args.path.as_deref(), false)?;
                 let options = Self::grep_options(&args);
-                let shadow = self.view.shadow();
+                let shadow = if base.starts_with(&self.root) {
+                    self.view.shadow()
+                } else {
+                    None
+                };
                 let found = search::builtin_grep(
                     &self.root,
                     &base,
                     &options,
                     shadow.as_ref(),
                     cancel,
-                    &|path| self.resolve(path, false).ok(),
+                    &|path| self.resolve_within(&base, path).ok(),
                 )?;
                 Ok(search::grep_result(
                     found, false, &options, &self.root, &base,
@@ -987,7 +1210,7 @@ impl LocalTools {
                     if !search::under(&prefix_key, path) || search::ignored(&self.root, path) {
                         continue;
                     }
-                    let Ok(full) = self.resolve(path, false) else {
+                    let Ok(full) = self.resolve_within(&prefix, path) else {
                         continue;
                     };
                     if let Ok(relative) = full.strip_prefix(&self.root) {
@@ -1007,7 +1230,7 @@ impl LocalTools {
                     {
                         continue;
                     }
-                    let Ok(full) = self.resolve(entry.path(), false) else {
+                    let Ok(full) = self.resolve_within(&prefix, entry.path()) else {
                         continue;
                     };
                     if !full.starts_with(&prefix) {
@@ -1054,7 +1277,10 @@ impl LocalTools {
                     return Ok(failed("question must be nonempty and <= 4096 bytes".into()));
                 }
                 let content = input
-                    .answer(format!("{}\n> ", args.question), cancel)
+                    .ask_prompt(
+                        crate::domain::Prompt::line(format!("{}\n> ", args.question)),
+                        cancel,
+                    )
                     .await?;
                 Ok(ToolOutput {
                     content,
@@ -1074,14 +1300,11 @@ impl LocalTools {
                     if cancel.is_cancelled() {
                         return Err(Error::Cancelled);
                     }
-                    let mut prompt = args.prompt(index);
-                    if own_words.is_some() {
-                        prompt.insert_str(
-                            0,
-                            "（上一题是你自己写的回答；这题不再适用可直接回车跳过）\n",
-                        );
-                    }
-                    let raw = input.answer(prompt, cancel.clone()).await?;
+                    let prefix = own_words
+                        .is_some()
+                        .then_some("（上一题是你自己写的回答；这题不再适用可直接回车跳过）\n");
+                    let prompt = args.structured_prompt(index, prefix);
+                    let raw = input.ask_prompt(prompt, cancel.clone()).await?;
                     answers.push(args.answer(index, &raw));
                     if own_words.is_none() && args.own_words(index, &raw) && index + 1 < args.len()
                     {
@@ -1222,6 +1445,12 @@ impl LocalTools {
                 Self::quiet(&output.stdout),
                 Self::quiet(&output.stderr)
             ),
+            meta: Some(ToolResultMeta::Shell {
+                exit_code: output.code,
+                timed_out: output.timed_out,
+                stalled: output.stalled.is_some(),
+                background_id: None,
+            }),
             ..Default::default()
         })
     }
@@ -1301,6 +1530,12 @@ impl LocalTools {
                 Self::quiet(&stderr)
             ),
             failed: false,
+            meta: Some(ToolResultMeta::Shell {
+                exit_code: None,
+                timed_out: false,
+                stalled: false,
+                background_id: Some(id),
+            }),
             ..Default::default()
         }
     }
@@ -1328,9 +1563,18 @@ impl LocalTools {
 
     async fn grep(&self, args: GrepArgs, cancel: CancellationToken) -> Result<String> {
         let shadow = self.view.shadow();
-        // Past this many changed paths the exclusions would not fit a command line.
+        let base_inside_workspace =
+            self.search_base(args.path.as_deref(), true)
+                .is_ok_and(|(base, _)| {
+                    base.starts_with(&self.root)
+                        && !crate::safety::protected::is_protected_in(&self.root, &base)
+                });
+        // Past this many changed paths the exclusions would not fit a command line;
+        // external paths use the built-in walker so protected dirs and symlinks are checked per file.
         let rg = search::ripgrep().filter(|_| {
             self.ripgrep
+                && !self.authorizer.has_read_deny_rules()
+                && base_inside_workspace
                 && shadow
                     .as_ref()
                     .is_none_or(|shadow| shadow.hidden.len() <= RG_EXCLUDES)
@@ -1341,9 +1585,10 @@ impl LocalTools {
                 .await
                 .map_err(|err| Error::Tool(format!("grep task failed: {err}")))?;
         };
-        let base = self.search_base(args.path.as_deref())?;
+        let (base, _) = self.search_base(args.path.as_deref(), false)?;
         let options = Self::grep_options(&args);
         let target = self.shown(&base);
+        let shadow = shadow.filter(|_| base.starts_with(&self.root));
         let Some(shadow) = shadow else {
             let found =
                 search::ripgrep_search(rg, &self.root, &target, &options, &[], &cancel).await?;
@@ -1365,7 +1610,7 @@ impl LocalTools {
         let layered = tokio::task::spawn_blocking(move || {
             let options = Self::grep_options(&args);
             search::grep_layers(&root, &layered_base, &options, &shadow, printed, &|path| {
-                tools.resolve(path, false).ok()
+                tools.resolve_within(&layered_base, path).ok()
             })
         })
         .await
@@ -1395,9 +1640,9 @@ impl ToolExecutor for LocalTools {
         let mut definitions = vec![
             definition(
                 "read",
-                "Read a workspace file as numbered lines, or list a directory (subdirectories end with /). \
+                "Read a file (workspace or external path) as numbered lines, or list a directory (subdirectories end with /). \
                  Shows 2000 lines from offset (1-based) unless limit is given; lines over 2000 characters are clipped. \
-                 When more remains the result ends with [next: offset=N]. GBK/GB18030 files are decoded; binary and UTF-16 files are refused.",
+                 When more remains the result ends with [next: offset=N]. Also reads spilled tool-output files. GBK/GB18030 files are decoded; binary and UTF-16 files are refused.",
                 json!({
                     "path":{"type":"string"},
                     "offset":{"type":"integer","minimum":1,"description":"first line, 1-based"},
@@ -1585,6 +1830,39 @@ impl ToolExecutor for LocalTools {
                 }
             }
             let effect = match &call {
+                Call::Read(args) => self.resolve_read(&args.path, true).map(|(path, outside)| {
+                    if outside {
+                        Effect::ReadOutside(path)
+                    } else {
+                        Effect::ReadPath(path)
+                    }
+                }),
+                Call::Glob(args) => {
+                    self.search_base(args.path.as_deref(), true)
+                        .map(|(path, outside)| {
+                            if outside {
+                                Effect::ReadOutside(path)
+                            } else {
+                                Effect::ReadPath(path)
+                            }
+                        })
+                }
+                Call::Grep(args) => {
+                    self.search_base(args.path.as_deref(), true)
+                        .map(|(path, outside)| {
+                            if outside {
+                                Effect::ReadOutside(path)
+                            } else {
+                                Effect::ReadPath(path)
+                            }
+                        })
+                }
+                Call::RepoMap(args) => match &args.path {
+                    Some(path) if !path.as_os_str().is_empty() && path != Path::new(".") => {
+                        self.resolve(path, true).map(Effect::ReadPath)
+                    }
+                    _ => Ok(Effect::ReadPath(self.root.clone())),
+                },
                 Call::Write(args) => self.resolve(&args.path, true).map(Effect::Write),
                 Call::Edit(args) => self.resolve(&args.path, false).map(Effect::Write),
                 Call::Shell(args) => Ok(Effect::Shell(args.command.clone())),
@@ -1614,8 +1892,9 @@ impl ToolExecutor for LocalTools {
             if let Call::Read(args) = &call {
                 // A file an overlay changed is read from its layer, never as a disk image.
                 let path = self
-                    .resolve(&args.path, false)
+                    .resolve_read(&args.path, false)
                     .ok()
+                    .map(|(path, _)| path)
                     .filter(|path| !self.view.shadows(path));
                 let image = tokio::task::spawn_blocking(move || {
                     crate::model::images::read_output(path.as_deref())
@@ -1705,5 +1984,181 @@ mod tests {
             Some("command not found")
         );
         assert_eq!(dialect_mismatch(&bash, &output("error: test failed")), None);
+    }
+
+    #[test]
+    fn resolve_read_handles_parent_traversal_across_verbatim_roots() {
+        struct Allow;
+        impl Authorizer for Allow {
+            fn authorize(
+                &self,
+                _: Effect,
+                _: CancellationToken,
+            ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        let sibling = parent.path().join("sibling");
+        std::fs::create_dir_all(repo.join("sub")).unwrap();
+        std::fs::create_dir_all(&sibling).unwrap();
+        std::fs::write(repo.join("inside.txt"), "in").unwrap();
+        std::fs::write(sibling.join("outside.txt"), "out").unwrap();
+
+        let tools = LocalTools::new(repo.clone(), Arc::new(Allow)).unwrap();
+
+        let (inside, out_flag) = tools
+            .resolve_read(Path::new("sub/../inside.txt"), false)
+            .unwrap();
+        assert!(!out_flag);
+        assert_eq!(
+            crate::paths::key(&inside),
+            crate::paths::key(&repo.join("inside.txt"))
+        );
+
+        let (sib, out_flag) = tools
+            .resolve_read(Path::new("../sibling/outside.txt"), false)
+            .unwrap();
+        assert!(out_flag);
+        assert_eq!(
+            crate::paths::key(&sib),
+            crate::paths::key(&sibling.join("outside.txt"))
+        );
+
+        let (parent_dir, out_flag) = tools.resolve_read(Path::new(".."), true).unwrap();
+        assert!(out_flag);
+        assert_eq!(
+            crate::paths::key(&parent_dir),
+            crate::paths::key(parent.path())
+        );
+
+        let (missing_sib, out_flag) = tools
+            .resolve_read(Path::new("../sibling/missing.txt"), true)
+            .unwrap();
+        assert!(out_flag);
+        assert_eq!(
+            crate::paths::key(&missing_sib),
+            crate::paths::key(&sibling.join("missing.txt"))
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_deny_rules_block_in_workspace_and_external_read_glob_and_grep() {
+        let parent = tempfile::tempdir().unwrap();
+        let repo = parent.path().join("repo");
+        let ext = parent.path().join("ext");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(repo.join("prod.env"), "SECRET_IN=1\n").unwrap();
+        std::fs::write(repo.join("ok.txt"), "PUBLIC_IN=1\n").unwrap();
+        std::fs::write(ext.join("prod.env"), "SECRET_EXT=1\n").unwrap();
+        std::fs::write(ext.join("ok.txt"), "PUBLIC_EXT=1\n").unwrap();
+
+        let rules: Vec<crate::safety::permission::policy::PolicyRule> =
+            serde_json::from_value(serde_json::json!([
+                {"tool_pattern": "*", "action": "deny", "param_match": {"path": "*.env"}}
+            ]))
+            .unwrap();
+        let canonical_repo = repo.canonicalize().unwrap();
+        let perms = Arc::new(
+            crate::safety::permission::Permissions::new(
+                crate::safety::permission::Mode::Bypass,
+                canonical_repo.clone(),
+                vec![canonical_repo],
+                None,
+            )
+            .with_rules(rules),
+        );
+        let tools = LocalTools::new(repo.clone(), perms).unwrap();
+        let cancel = CancellationToken::new();
+
+        // Direct workspace read of prod.env is denied.
+        let r_in = tools
+            .execute(
+                "read".into(),
+                serde_json::json!({"path": "prod.env"}),
+                cancel.clone(),
+            )
+            .await;
+        assert!(matches!(r_in, Err(Error::Denied(_))), "{r_in:?}");
+
+        // Workspace grep skips prod.env even when ripgrep is installed.
+        let g_in = tools
+            .execute(
+                "grep".into(),
+                serde_json::json!({"pattern": "SECRET_IN|PUBLIC_IN"}),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(!g_in.content.contains("SECRET_IN"), "{}", g_in.content);
+        assert!(g_in.content.contains("PUBLIC_IN"), "{}", g_in.content);
+
+        // External grep & glob skip ext/prod.env too.
+        let ext_display = crate::paths::display(&ext);
+        let g_ext = tools
+            .execute(
+                "grep".into(),
+                serde_json::json!({"pattern": "SECRET_EXT|PUBLIC_EXT", "path": ext_display}),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(!g_ext.content.contains("SECRET_EXT"), "{}", g_ext.content);
+        assert!(g_ext.content.contains("PUBLIC_EXT"), "{}", g_ext.content);
+
+        // Active-session spilled tool-output files are searchable with `grep`, while
+        // directory listing of `tool-outputs/` and other sessions' logs stay blocked.
+        let data_dir = parent.path().join("cove-data");
+        let spill_dir = data_dir.join("tool-outputs");
+        let own_log_dir = spill_dir.join("shell").join("sess-active-1");
+        let other_log_dir = spill_dir.join("shell").join("sess-other-2");
+        std::fs::create_dir_all(&own_log_dir).unwrap();
+        std::fs::create_dir_all(&other_log_dir).unwrap();
+        crate::safety::protected::protect(&data_dir);
+        crate::safety::protected::set_active_session_scope("sess-active-1");
+        let spill_file = spill_dir.join("output_0123456789abcdef_shell.txt");
+        std::fs::write(&spill_file, "PANIC_IN_SPILL=42\n").unwrap();
+        std::fs::write(own_log_dir.join("1.log"), "OWN_BG_OK=1\n").unwrap();
+        std::fs::write(other_log_dir.join("1.log"), "OTHER_SESSION_SECRET=1\n").unwrap();
+
+        let g_spill = tools
+            .execute(
+                "grep".into(),
+                serde_json::json!({
+                    "pattern": "PANIC_IN_SPILL",
+                    "path": crate::paths::display(&spill_file)
+                }),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            g_spill.content.contains("PANIC_IN_SPILL=42"),
+            "{}",
+            g_spill.content
+        );
+
+        let r_dir = tools
+            .execute(
+                "read".into(),
+                serde_json::json!({"path": crate::paths::display(&spill_dir)}),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(r_dir.failed, "{}", r_dir.content);
+
+        let r_other = tools
+            .execute(
+                "read".into(),
+                serde_json::json!({"path": crate::paths::display(&other_log_dir.join("1.log"))}),
+                cancel.clone(),
+            )
+            .await
+            .unwrap();
+        assert!(r_other.failed, "{}", r_other.content);
     }
 }

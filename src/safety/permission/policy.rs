@@ -29,8 +29,9 @@ pub struct PolicyRule {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
     /// Glob over tool names: `shell` (also `bash`, `powershell`), `write`/`edit`, `web_fetch`/`web_search`.
-    #[serde(default)]
+    #[serde(default, alias = "tool")]
     pub tool_pattern: String,
+    #[serde(default, alias = "effect")]
     pub action: Option<Action>,
     /// Higher wins between allow and ask rules.
     #[serde(default)]
@@ -74,16 +75,18 @@ fn tools(effect: &Effect) -> &'static [&'static str] {
         Effect::Write(_) => &["write", "edit"],
         Effect::Network(_) => &["web_fetch", "web_search", "webfetch", "network"],
         Effect::Process(_) => &["mcp", "hook", "process"],
-        Effect::Read => &["read"],
+        Effect::Read | Effect::ReadPath(_) => &["read", "glob", "grep", "repo_map"],
+        Effect::ReadOutside(_) => &["read_outside", "read", "glob", "grep"],
     }
 }
 
 fn field(effect: &Effect, name: &str) -> Option<String> {
     match (effect, name) {
         (Effect::Shell(command), "command") => Some(command.clone()),
-        (Effect::Write(path), "path" | "file_path" | "filePath" | "file") => {
-            Some(path.to_string_lossy().into_owned())
-        }
+        (
+            Effect::Write(path) | Effect::ReadOutside(path) | Effect::ReadPath(path),
+            "path" | "file_path" | "filePath" | "file",
+        ) => Some(crate::paths::display(path)),
         (Effect::Network(request), "url" | "query" | "request") => Some(request.clone()),
         (Effect::Process(process), "command" | "process") => Some(process.clone()),
         _ => None,
@@ -255,7 +258,21 @@ impl PolicyRule {
             }
         }
         for (name, wanted) in &self.input_equals {
-            if field(effect, name).as_deref() != Some(wanted.as_str()) {
+            let matched = if let Effect::Write(path)
+            | Effect::ReadOutside(path)
+            | Effect::ReadPath(path) = effect
+                && matches!(name.as_str(), "path" | "file_path" | "filePath" | "file")
+            {
+                let key = crate::paths::key(path);
+                let proj_prefix = format!("{}/", crate::paths::key(project).trim_end_matches('/'));
+                let wanted_rel = crate::paths::key(&project.join(wanted.trim_start_matches("./")));
+                field(effect, name).as_deref() == Some(wanted.as_str())
+                    || key == crate::paths::key(Path::new(wanted))
+                    || (key.starts_with(&proj_prefix) && key == wanted_rel)
+            } else {
+                field(effect, name).as_deref() == Some(wanted.as_str())
+            };
+            if !matched {
                 return false;
             }
         }
@@ -276,6 +293,30 @@ impl PolicyRule {
                         || commands.iter().any(|words| glob(pattern, &words.join(" ")))
                 };
                 if !ok {
+                    return false;
+                }
+                continue;
+            }
+            if let Effect::Write(path) | Effect::ReadOutside(path) | Effect::ReadPath(path) = effect
+                && matches!(name.as_str(), "path" | "file_path" | "filePath" | "file")
+            {
+                let key = crate::paths::key(path);
+                let key_slash = format!("{}/", key.trim_end_matches('/'));
+                let normalized = pattern.replace('\\', "/");
+                let normalized_rel = normalized.trim_start_matches("./");
+                let proj_prefix = format!("{}/", crate::paths::key(project).trim_end_matches('/'));
+                let rel_key = key.strip_prefix(&proj_prefix);
+                let matches_key = if normalized.ends_with("/*") {
+                    glob(&normalized, &key)
+                        || glob(&normalized, &key_slash)
+                        || rel_key.is_some_and(|rk| {
+                            let rk_slash = format!("{}/", rk.trim_end_matches('/'));
+                            glob(normalized_rel, rk) || glob(normalized_rel, &rk_slash)
+                        })
+                } else {
+                    glob(&normalized, &key) || rel_key.is_some_and(|rk| glob(normalized_rel, rk))
+                };
+                if !matches_key && !glob(pattern, &value) {
                     return false;
                 }
                 continue;
@@ -301,6 +342,16 @@ pub fn deny(rules: &[PolicyRule], effect: &Effect, project: &Path, dialect: Dial
     rules
         .iter()
         .any(|rule| rule.action() == Action::Deny && rule.matches(effect, project, dialect))
+}
+
+pub fn has_read_deny_rules(rules: &[PolicyRule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.enabled
+            && matches!(rule.action(), Action::Deny | Action::Ask)
+            && ["read", "glob", "grep", "repo_map", "read_outside"]
+                .iter()
+                .any(|tool| glob(&rule.tool_pattern, tool))
+    })
 }
 
 /// Allow and ask rules by priority; ask wins ties.
@@ -463,7 +514,30 @@ pub fn remember_rule(effect: &Effect, project: &Path, dialect: Dialect) -> Optio
             rule.description = "network access from web tools".into();
             Some(rule)
         }
-        Effect::Process(_) | Effect::Read => None,
+        Effect::ReadOutside(path) => {
+            use sha2::{Digest, Sha256};
+            let dir = if path.is_dir() {
+                path.as_path()
+            } else {
+                path.parent().unwrap_or(path.as_path())
+            };
+            if crate::safety::protected::too_wide(dir).is_some() {
+                return None;
+            }
+            let dir_key = crate::paths::key(dir).trim_end_matches('/').to_owned();
+            if dir_key.is_empty() {
+                return None;
+            }
+            let digest = Sha256::digest(dir_key.as_bytes());
+            let suffix: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+            rule.tool_pattern = "read_outside".into();
+            rule.param_match
+                .insert("path".into(), format!("{dir_key}/*"));
+            rule.id = format!("allow-read-outside-{suffix}");
+            rule.description = format!("只读访问目录 {}", crate::paths::display(dir));
+            Some(rule)
+        }
+        Effect::Process(_) | Effect::Read | Effect::ReadPath(_) => None,
     }
 }
 
@@ -889,6 +963,33 @@ mod tests {
             project,
             Dialect::Posix
         ));
+        let temp = tempfile::tempdir().unwrap();
+        let env_file = temp.path().join("prod.env");
+        std::fs::write(&env_file, "SECRET=1").unwrap();
+        let canonical = env_file.canonicalize().unwrap();
+        let dir_display = crate::paths::display(temp.path());
+        let glob_deny = vec![rule(serde_json::json!({
+            "tool_pattern": "read",
+            "action": "deny",
+            "param_match": {"path": format!("{dir_display}/*.env")}
+        }))];
+        assert!(deny(
+            &glob_deny,
+            &Effect::ReadOutside(canonical.clone()),
+            project,
+            Dialect::Posix
+        ));
+        let exact_deny = vec![rule(serde_json::json!({
+            "tool_pattern": "write",
+            "action": "deny",
+            "input_equals": {"path": crate::paths::display(&canonical)}
+        }))];
+        assert!(deny(
+            &exact_deny,
+            &Effect::Write(canonical),
+            project,
+            Dialect::Posix
+        ));
     }
 
     #[test]
@@ -926,6 +1027,49 @@ mod tests {
         );
         assert_eq!(
             allow_or_ask(&rules, &effect, Path::new("/q"), Dialect::Posix),
+            RuleDecision::None
+        );
+
+        // Remembered `read_outside` rules enforce `/` directory boundaries (`/ext` never
+        // covers `/ext-secret`).
+        let tmp = tempfile::tempdir().unwrap();
+        let ext = tmp.path().join("ext");
+        let ext_secret = tmp.path().join("ext-secret");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::create_dir_all(&ext_secret).unwrap();
+        std::fs::write(ext.join("ok.txt"), "ok").unwrap();
+        std::fs::write(ext_secret.join("no.txt"), "no").unwrap();
+        let remembered = remember_rule(
+            &Effect::ReadOutside(ext.join("ok.txt")),
+            Path::new("/p"),
+            Dialect::Posix,
+        )
+        .unwrap();
+        assert_eq!(
+            allow_or_ask(
+                std::slice::from_ref(&remembered),
+                &Effect::ReadOutside(ext.join("sub/inner.txt")),
+                Path::new("/p"),
+                Dialect::Posix,
+            ),
+            RuleDecision::Allow
+        );
+        assert_eq!(
+            allow_or_ask(
+                std::slice::from_ref(&remembered),
+                &Effect::ReadOutside(ext.clone()),
+                Path::new("/p"),
+                Dialect::Posix,
+            ),
+            RuleDecision::Allow
+        );
+        assert_eq!(
+            allow_or_ask(
+                std::slice::from_ref(&remembered),
+                &Effect::ReadOutside(ext_secret.join("no.txt")),
+                Path::new("/p"),
+                Dialect::Posix,
+            ),
             RuleDecision::None
         );
     }
