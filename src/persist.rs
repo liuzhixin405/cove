@@ -185,6 +185,94 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     Ok(serde_json::from_slice(&data)?)
 }
 
+/// Makes `link` (which must not exist) a directory junction to the local directory
+/// `target`: a directory link that, unlike a symbolic link, needs no privilege on Windows.
+#[cfg(windows)]
+pub fn junction(target: &Path, link: &Path) -> std::io::Result<()> {
+    use std::os::windows::{ffi::OsStrExt, io::FromRawHandle};
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, OPEN_EXISTING,
+        },
+        System::IO::DeviceIoControl,
+    };
+    const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+    const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+    let target = crate::paths::plain(target);
+    let invalid = || std::io::Error::from(std::io::ErrorKind::InvalidInput);
+    if !target.is_absolute() || target.to_string_lossy().starts_with(r"\\") {
+        return Err(invalid());
+    }
+    let print: Vec<u16> = target.as_os_str().encode_wide().collect();
+    let substitute: Vec<u16> = r"\??\"
+        .encode_utf16()
+        .chain(print.iter().copied())
+        .collect();
+    // REPARSE_DATA_BUFFER (mount point): tag, data length, reserved, then the substitute
+    // and print names' offsets and lengths in bytes, then both names, each 0-terminated.
+    let (sub_bytes, print_bytes) = (substitute.len() * 2, print.len() * 2);
+    let data_len = 8 + sub_bytes + 2 + print_bytes + 2;
+    let field = |n: usize| u16::try_from(n).map_err(|_| invalid());
+    let mut buffer: Vec<u8> = Vec::with_capacity(8 + data_len);
+    buffer.extend(IO_REPARSE_TAG_MOUNT_POINT.to_le_bytes());
+    buffer.extend(field(data_len)?.to_le_bytes());
+    buffer.extend(0_u16.to_le_bytes());
+    buffer.extend(0_u16.to_le_bytes());
+    buffer.extend(field(sub_bytes)?.to_le_bytes());
+    buffer.extend(field(sub_bytes + 2)?.to_le_bytes());
+    buffer.extend(field(print_bytes)?.to_le_bytes());
+    for unit in substitute
+        .iter()
+        .chain([&0])
+        .chain(print.iter())
+        .chain([&0])
+    {
+        buffer.extend(unit.to_le_bytes());
+    }
+    std::fs::create_dir(link)?;
+    let wide: Vec<u16> = link.as_os_str().encode_wide().chain(Some(0)).collect();
+    // `wide` is a 0-terminated path; the handle is owned by `file` and closed with it.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        let err = std::io::Error::last_os_error();
+        let _ = std::fs::remove_dir(link);
+        return Err(err);
+    }
+    let file = unsafe { std::fs::File::from_raw_handle(handle) };
+    let mut returned = 0_u32;
+    // `buffer` lives for the call and its length is passed with it; no output buffer.
+    let ok = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_SET_REPARSE_POINT,
+            buffer.as_ptr().cast(),
+            buffer.len() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    let failed = (ok == 0).then(std::io::Error::last_os_error);
+    drop(file);
+    if let Some(err) = failed {
+        let _ = std::fs::remove_dir(link);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Processes that have `path` open, as the Windows Restart Manager reports them
 /// ("name (pid)", comma separated); empty when none or unknown.
 #[cfg(windows)]

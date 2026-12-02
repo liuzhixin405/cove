@@ -206,6 +206,84 @@ fn manifest_has_custom_tests(root: &Path) -> bool {
     })
 }
 
+/// Whether `cargo test --lib <name>::` would miss tests of the top-level module `name`
+/// (`src/<name>.rs`, `src/<name>/`): Rust code elsewhere refers to it (doc comments
+/// included, they hold doctests), or it has doctests or macros of its own (doctests do not
+/// run under `--lib`; a macro is used without naming the module). Unknown counts as used.
+fn module_used_elsewhere(root: &Path, name: &str) -> bool {
+    const LIMIT: usize = 2000;
+    // `name` is checked to be `[A-Za-z0-9_]+` by the caller.
+    let Ok(pattern) = regex::Regex::new(&format!(
+        r"\b(crate|super|self)::{name}\b|\b{name}::|\buse\s+{name}\b"
+    )) else {
+        return true;
+    };
+    let own_file = root.join("src").join(format!("{name}.rs"));
+    let own_dir = root.join("src").join(name);
+    let mut own: Vec<PathBuf> = Vec::new();
+    if own_file.is_file() {
+        own.push(own_file.clone());
+    }
+    let mut walk = ignore::WalkBuilder::new(&own_dir);
+    walk.standard_filters(false).follow_links(false);
+    if own_dir.is_dir() {
+        own.extend(
+            walk.build()
+                .flatten()
+                .filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()))
+                .map(|entry| entry.into_path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "rs")),
+        );
+    }
+    if own.len() > LIMIT {
+        return true;
+    }
+    for path in &own {
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return true;
+        };
+        let doctest = text.lines().any(|line| {
+            let line = line.trim_start();
+            (line.starts_with("///") || line.starts_with("//!")) && line.contains("```")
+        });
+        if doctest || text.contains("macro_rules!") || text.contains("#[macro_export]") {
+            return true;
+        }
+    }
+    let mut seen = 0;
+    for dir in ["src", "tests", "benches", "examples"] {
+        let mut walk = ignore::WalkBuilder::new(root.join(dir));
+        walk.standard_filters(false).follow_links(false);
+        for entry in walk.build().flatten() {
+            let path = entry.path();
+            if !entry.file_type().is_some_and(|kind| kind.is_file())
+                || path.extension().is_none_or(|ext| ext != "rs")
+                || path == own_file
+                || path.starts_with(&own_dir)
+            {
+                continue;
+            }
+            seen += 1;
+            if seen > LIMIT {
+                return true;
+            }
+            let Ok(text) = std::fs::read_to_string(path) else {
+                return true;
+            };
+            let is_lib = path == root.join("src").join("lib.rs");
+            if text.lines().any(|line| {
+                let line = line.trim();
+                // `lib.rs` declaring the module is not a use of it.
+                !(is_lib && (line.starts_with("mod ") || line.starts_with("pub mod ")))
+                    && pattern.is_match(line)
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Scopes a single-crate Rust project's `cargo test` when changes stay inside one top-level
 /// library module (`src/<mod>/...` or `src/<mod>.rs`) or integration test binary (`tests/<t>.rs`).
 fn single_crate_rust_test(root: &Path, changed: &[PathBuf]) -> String {
@@ -266,6 +344,9 @@ fn single_crate_rust_test(root: &Path, changed: &[PathBuf]) -> String {
         }
     }
     if modules.len() == 1 && integration.is_empty() {
+        if module_used_elsewhere(root, &modules[0]) {
+            return "cargo test".into();
+        }
         format!("cargo test --lib {}::", modules[0])
     } else if modules.is_empty() && !integration.is_empty() {
         format!(
@@ -1099,7 +1180,7 @@ impl CommandVerifier {
             None => None,
         };
         if let (Some(evidence), Some(tree)) = (&self.evidence, &before) {
-            evidence.snapshot_tree_passes(tree);
+            evidence.snapshot_tree_passes(tree, commands);
         }
         let judged = judged.or_else(|| before.clone());
         for command in commands {
@@ -1535,6 +1616,19 @@ impl CommandVerifier {
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(_) => return Ok(None),
         };
+        // Failures caused by inputs the slot could not hold would forgive real ones.
+        if !slot.environment_complete() {
+            if let Some(progress) = &self.progress {
+                progress
+                    .line(
+                        "[验证] 改动前基准：检查槽装不下全部被忽略的文件（数量或大小超限），不作比较"
+                            .to_owned(),
+                        false,
+                    )
+                    .await;
+            }
+            return Ok(None);
+        }
         if runner == Runner::Pytest && output.code == Some(4) {
             return Ok(None);
         }
@@ -1890,6 +1984,36 @@ mod tests {
             verifier.commit_commands(&[PathBuf::from("src/ledger/mod.rs")]),
             ["cargo test"]
         );
+        // Another module or an integration test using `ledger` would go untested.
+        std::fs::write(single.join("src/report.rs"), "use crate::ledger::Entry;\n").unwrap();
+        assert_eq!(
+            verifier.turn_commands(&[PathBuf::from("src/ledger/mod.rs")]),
+            ["cargo test"]
+        );
+        std::fs::remove_file(single.join("src/report.rs")).unwrap();
+        std::fs::write(
+            single.join("tests/all/cli.rs"),
+            "use mini::ledger::Entry;\n",
+        )
+        .unwrap();
+        assert_eq!(
+            verifier.turn_commands(&[PathBuf::from("src/ledger/mod.rs")]),
+            ["cargo test"]
+        );
+        std::fs::write(single.join("tests/all/cli.rs"), "").unwrap();
+        // Doctests and macros of the module are not run or seen by `--lib ledger::`.
+        for own in [
+            "/// ```\n/// mini::ledger::f();\n/// ```\npub fn f() {}\n",
+            "macro_rules! m { () => {} }\n",
+        ] {
+            std::fs::write(single.join("src/ledger/mod.rs"), own).unwrap();
+            assert_eq!(
+                verifier.turn_commands(&[PathBuf::from("src/ledger/mod.rs")]),
+                ["cargo test"],
+                "{own}"
+            );
+        }
+        std::fs::write(single.join("src/ledger/mod.rs"), "").unwrap();
         // Unmounted modules in pure lib crates and custom `[[test]]` targets fall back to `cargo test`.
         assert_eq!(
             verifier.turn_commands(&[PathBuf::from("src/unmounted/ops.rs")]),

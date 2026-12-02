@@ -69,13 +69,52 @@ pub struct PolicyRule {
 }
 
 /// Tool names an effect is checked as.
-fn tools(effect: &Effect) -> &'static [&'static str] {
+fn tools(effect: &Effect, allow: bool) -> &'static [&'static str] {
     match effect {
         Effect::Shell(_) => &["shell", "bash", "powershell"],
         Effect::Write(_) => &["write", "edit"],
+        // Allow rules only grant what they name; deny/ask rules written for the web tools
+        // keep covering every browser effect.
+        Effect::Network(request) if request.starts_with("browser_upload") => {
+            if allow {
+                &["browser_upload"]
+            } else {
+                &[
+                    "browser_upload",
+                    "browser",
+                    "web_fetch",
+                    "web_search",
+                    "webfetch",
+                    "network",
+                ]
+            }
+        }
+        Effect::Network(request) if request.starts_with("browser_local") => {
+            if allow {
+                &["browser_local"]
+            } else {
+                &[
+                    "browser_local",
+                    "browser",
+                    "web_fetch",
+                    "web_search",
+                    "webfetch",
+                    "network",
+                ]
+            }
+        }
+        Effect::Network(request) if request.starts_with("browser") => {
+            if allow {
+                &["browser"]
+            } else {
+                &["browser", "web_fetch", "web_search", "webfetch", "network"]
+            }
+        }
         Effect::Network(_) => &["web_fetch", "web_search", "webfetch", "network"],
         Effect::Process(_) => &["mcp", "hook", "process"],
         Effect::Read | Effect::ReadPath(_) => &["read", "glob", "grep", "repo_map"],
+        // Only an explicit `read_outside` rule may allow reading outside the workspace.
+        Effect::ReadOutside(_) if allow => &["read_outside"],
         Effect::ReadOutside(_) => &["read_outside", "read", "glob", "grep"],
     }
 }
@@ -182,10 +221,22 @@ impl PolicyRule {
     }
 
     fn applies(&self, effect: &Effect, project: &Path) -> bool {
+        let allow = self.action() == Action::Allow;
+        // Reaching loopback and sending local files need a rule that names them: a glob
+        // such as `browser*` or `*` does not grant them.
+        if allow
+            && let Effect::Network(request) = effect
+            && let Some(name) = ["browser_upload", "browser_local"]
+                .into_iter()
+                .find(|name| request.starts_with(name))
+            && !self.tool_pattern().eq_ignore_ascii_case(name)
+        {
+            return false;
+        }
         self.enabled
             && (self.scope.is_empty() || same_project(Path::new(&self.scope), project))
             && !self.tool_pattern().is_empty()
-            && tools(effect)
+            && tools(effect, allow)
                 .iter()
                 .any(|tool| glob(self.tool_pattern(), tool))
     }
@@ -301,8 +352,28 @@ impl PolicyRule {
                 && matches!(name.as_str(), "path" | "file_path" | "filePath" | "file")
             {
                 let key = crate::paths::key(path);
-                let key_slash = format!("{}/", key.trim_end_matches('/'));
                 let normalized = pattern.replace('\\', "/");
+                // Allowing reads outside the workspace: `<dir>/*` covers the files directly
+                // in it, `<dir>/**` the whole tree below it.
+                if action == Action::Allow
+                    && matches!(effect, Effect::ReadOutside(_))
+                    && let Some((dir, subtree)) = normalized
+                        .strip_suffix("/**")
+                        .map(|dir| (dir, true))
+                        .or_else(|| normalized.strip_suffix("/*").map(|dir| (dir, false)))
+                    && !dir.contains(['*', '?'])
+                {
+                    let dir_key = crate::paths::key(Path::new(dir));
+                    let inside = key == dir_key
+                        || key
+                            .strip_prefix(&format!("{dir_key}/"))
+                            .is_some_and(|rest| subtree || !rest.contains('/'));
+                    if !inside {
+                        return false;
+                    }
+                    continue;
+                }
+                let key_slash = format!("{}/", key.trim_end_matches('/'));
                 let normalized_rel = normalized.trim_start_matches("./");
                 let proj_prefix = format!("{}/", crate::paths::key(project).trim_end_matches('/'));
                 let rel_key = key.strip_prefix(&proj_prefix);
@@ -506,6 +577,20 @@ pub fn remember_rule(effect: &Effect, project: &Path, dialect: Dialect) -> Optio
             rule.tool_pattern = "write".into();
             rule.id = "allow-write".into();
             rule.description = "file writes in this project".into();
+            Some(rule)
+        }
+        // Sending local files to a web page is confirmed every time.
+        Effect::Network(request) if request.starts_with("browser_upload") => None,
+        Effect::Network(request) if request.starts_with("browser_local") => {
+            rule.tool_pattern = "browser_local".into();
+            rule.id = "allow-browser-local".into();
+            rule.description = "浏览器访问本机回环地址（localhost / 127.0.0.1）".into();
+            Some(rule)
+        }
+        Effect::Network(request) if request.starts_with("browser") => {
+            rule.tool_pattern = "browser".into();
+            rule.id = "allow-browser".into();
+            rule.description = "浏览器操作与公网页面访问".into();
             Some(rule)
         }
         Effect::Network(_) => {
@@ -1048,11 +1133,21 @@ mod tests {
         assert_eq!(
             allow_or_ask(
                 std::slice::from_ref(&remembered),
-                &Effect::ReadOutside(ext.join("sub/inner.txt")),
+                &Effect::ReadOutside(ext.join("other.txt")),
                 Path::new("/p"),
                 Dialect::Posix,
             ),
             RuleDecision::Allow
+        );
+        // Only the files directly in that directory: a subdirectory asks again.
+        assert_eq!(
+            allow_or_ask(
+                std::slice::from_ref(&remembered),
+                &Effect::ReadOutside(ext.join("sub/inner.txt")),
+                Path::new("/p"),
+                Dialect::Posix,
+            ),
+            RuleDecision::None
         );
         assert_eq!(
             allow_or_ask(
@@ -1147,6 +1242,191 @@ mod tests {
         let rules = append(&path, &make).unwrap();
         assert_eq!(rules.len(), 1);
         assert_eq!(load(&path).unwrap(), rules);
+    }
+
+    #[test]
+    fn browser_public_approval_does_not_allow_loopback_while_browser_deny_blocks_both() {
+        let project = Path::new("/p");
+        let pub_rule = remember_rule(
+            &Effect::Network("browser https://example.com".into()),
+            project,
+            Dialect::Posix,
+        )
+        .unwrap();
+        assert_eq!(pub_rule.tool_pattern, "browser");
+        assert_eq!(
+            allow_or_ask(
+                std::slice::from_ref(&pub_rule),
+                &Effect::Network("browser click".into()),
+                project,
+                Dialect::Posix,
+            ),
+            RuleDecision::Allow
+        );
+        assert_eq!(
+            allow_or_ask(
+                std::slice::from_ref(&pub_rule),
+                &Effect::Network("browser_local http://localhost:3000".into()),
+                project,
+                Dialect::Posix,
+            ),
+            RuleDecision::None,
+            "public browser allow must not silently allow localhost"
+        );
+
+        let deny_rule = PolicyRule {
+            id: "deny-browser".into(),
+            tool_pattern: "browser".into(),
+            action: Some(Action::Deny),
+            enabled: true,
+            ..PolicyRule::default()
+        };
+        assert!(deny(
+            std::slice::from_ref(&deny_rule),
+            &Effect::Network("browser https://example.com".into()),
+            project,
+            Dialect::Posix,
+        ));
+        assert!(deny(
+            std::slice::from_ref(&deny_rule),
+            &Effect::Network("browser_local http://127.0.0.1:5173".into()),
+            project,
+            Dialect::Posix,
+        ));
+    }
+
+    #[test]
+    fn web_rules_keep_covering_browser_effects_and_uploads_need_their_own_approval() {
+        let project = Path::new("/p");
+        let deny_web = PolicyRule {
+            id: "deny-web".into(),
+            tool_pattern: "web_*".into(),
+            action: Some(Action::Deny),
+            enabled: true,
+            ..PolicyRule::default()
+        };
+        for request in [
+            "browser https://example.com",
+            "browser_local http://127.0.0.1:3000",
+            "browser_upload 上传 a.txt 到 https://example.com",
+        ] {
+            assert!(
+                deny(
+                    std::slice::from_ref(&deny_web),
+                    &Effect::Network(request.into()),
+                    project,
+                    Dialect::Posix
+                ),
+                "{request}"
+            );
+        }
+        let allow_browser = remember_rule(
+            &Effect::Network("browser https://example.com".into()),
+            project,
+            Dialect::Posix,
+        )
+        .unwrap();
+        assert_eq!(
+            allow_or_ask(
+                std::slice::from_ref(&allow_browser),
+                &Effect::Network("browser_upload 上传 a.txt 到 https://example.com".into()),
+                project,
+                Dialect::Posix,
+            ),
+            RuleDecision::None
+        );
+        assert!(
+            remember_rule(
+                &Effect::Network("browser_upload 上传 a.txt 到 https://x".into()),
+                project,
+                Dialect::Posix
+            )
+            .is_none()
+        );
+        // Broad allow rules grant no browser effect they do not name.
+        let allow = |pattern: &str| PolicyRule {
+            id: format!("allow-{pattern}"),
+            tool_pattern: pattern.into(),
+            action: Some(Action::Allow),
+            enabled: true,
+            ..PolicyRule::default()
+        };
+        let decide = |rule: &PolicyRule, request: &str| {
+            allow_or_ask(
+                std::slice::from_ref(rule),
+                &Effect::Network(request.into()),
+                project,
+                Dialect::Posix,
+            )
+        };
+        for pattern in ["network", "*", "browser*"] {
+            assert_eq!(
+                decide(&allow(pattern), "browser_upload 上传 a 到 https://x"),
+                RuleDecision::None,
+                "{pattern}"
+            );
+            assert_eq!(
+                decide(&allow(pattern), "browser_local http://127.0.0.1"),
+                RuleDecision::None,
+                "{pattern}"
+            );
+        }
+        assert_eq!(
+            decide(&allow("network"), "browser https://x"),
+            RuleDecision::None
+        );
+        assert_eq!(
+            decide(&allow("browser_local"), "browser_local http://127.0.0.1"),
+            RuleDecision::Allow
+        );
+        assert_eq!(
+            decide(
+                &allow("browser_upload"),
+                "browser_upload 上传 a 到 https://x"
+            ),
+            RuleDecision::Allow
+        );
+    }
+
+    #[test]
+    fn only_read_outside_rules_allow_reading_outside_the_workspace() {
+        let project = Path::new("/p");
+        let outside = Effect::ReadOutside(std::path::PathBuf::from("/etc/notes.md"));
+        let rules: Vec<PolicyRule> = serde_json::from_value(serde_json::json!([
+            {"tool_pattern":"read","action":"allow"},
+            {"tool_pattern":"grep","action":"allow","param_match":{"path":"*.md"}}
+        ]))
+        .unwrap();
+        assert_eq!(
+            allow_or_ask(&rules, &outside, project, Dialect::Posix),
+            RuleDecision::None
+        );
+        let scoped: Vec<PolicyRule> = serde_json::from_value(serde_json::json!([
+            {"tool_pattern":"read_outside","action":"allow","param_match":{"path":"/etc/*"}}
+        ]))
+        .unwrap();
+        assert_eq!(
+            allow_or_ask(&scoped, &outside, project, Dialect::Posix),
+            RuleDecision::Allow
+        );
+        let deny_read: Vec<PolicyRule> =
+            serde_json::from_value(serde_json::json!([{"tool_pattern":"read","action":"deny"}]))
+                .unwrap();
+        assert!(deny(&deny_read, &outside, project, Dialect::Posix));
+        // `<dir>/*` covers the files directly in it; `<dir>/**` the tree below.
+        let nested = Effect::ReadOutside(std::path::PathBuf::from("/etc/ssh/keys"));
+        assert_eq!(
+            allow_or_ask(&scoped, &nested, project, Dialect::Posix),
+            RuleDecision::None
+        );
+        let tree: Vec<PolicyRule> = serde_json::from_value(serde_json::json!([
+            {"tool_pattern":"read_outside","action":"allow","param_match":{"path":"/etc/**"}}
+        ]))
+        .unwrap();
+        assert_eq!(
+            allow_or_ask(&tree, &nested, project, Dialect::Posix),
+            RuleDecision::Allow
+        );
     }
 
     #[test]

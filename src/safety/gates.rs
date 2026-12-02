@@ -270,10 +270,13 @@ impl Evidence {
         self.with(|state| {
             let next_task = state.task_seq.wrapping_add(1);
             let next_epoch = state.epoch.wrapping_add(1);
+            // A background command still running from an earlier task may yet change files.
+            let in_flight = std::mem::take(&mut state.in_flight);
             *state = EvidenceState {
                 task_seq: next_task,
                 epoch: next_epoch,
                 request: request.to_owned(),
+                in_flight,
                 ..Default::default()
             };
         });
@@ -311,10 +314,11 @@ impl Evidence {
         self.with(|state| state.passed.insert(normalize_command(command)));
     }
 
-    /// Copies all currently valid `state.passed` checks into `by_tree[tree]` so a
-    /// full `cargo test` run by the model remains available to a later commit task
-    /// even when turn-end verification only asked for a scoped `--lib` command.
-    pub fn snapshot_tree_passes(&self, tree: &str) {
+    /// Copies the currently valid passes that cover one of `commands` (the checks this
+    /// verification runs) into `by_tree[tree]`, so a full `cargo test` run by the model
+    /// stays available to a later commit task even when turn-end verification only asked
+    /// for a scoped `--lib` command. Unrelated passes are not tied to this content.
+    pub fn snapshot_tree_passes(&self, tree: &str, commands: &[String]) {
         let Some(current) = self.with(|state| {
             if state
                 .in_flight
@@ -323,7 +327,17 @@ impl Evidence {
             {
                 Vec::new()
             } else {
-                state.passed.iter().cloned().collect()
+                state
+                    .passed
+                    .iter()
+                    .filter(|pass| {
+                        let one = HashSet::from([(*pass).clone()]);
+                        commands
+                            .iter()
+                            .any(|command| command_covered(&one, command))
+                    })
+                    .cloned()
+                    .collect()
             }
         }) else {
             return;
@@ -948,6 +962,44 @@ mod tests {
         );
         hook.background_finished(6, "./verify.sh", &out(ok, false));
         assert!(evidence.passed("./verify.sh"));
+
+        // A command that may change files and still runs from an earlier task keeps the
+        // next task's passes from counting until it ends.
+        hook.tool_note(
+            "shell",
+            &serde_json::json!({"command":"./gen.sh"}),
+            &out("[background #7] Still running after 120s", false),
+        );
+        evidence.begin_task("next");
+        hook.tool_note(
+            "shell",
+            &serde_json::json!({"command":"cargo test"}),
+            &out(ok, false),
+        );
+        assert!(!evidence.passed("cargo test"));
+        hook.background_finished(7, "./gen.sh", &out(ok, false));
+        hook.tool_note(
+            "shell",
+            &serde_json::json!({"command":"cargo test"}),
+            &out(ok, false),
+        );
+        assert!(evidence.passed("cargo test"));
+    }
+
+    #[test]
+    fn only_passes_covering_the_run_are_tied_to_its_content() {
+        let evidence = Evidence::default();
+        let ok = "exit_code=Some(0) timed_out=false truncated=false";
+        for command in ["cargo test", "git status"] {
+            evidence.observe(
+                "shell",
+                &serde_json::json!({ "command": command }),
+                &out(ok, false),
+            );
+        }
+        evidence.snapshot_tree_passes("t1", &["cargo test --lib ledger::".into()]);
+        assert!(evidence.passed_at("t1", "cargo test"));
+        assert!(!evidence.passed_at("t1", "git status"));
     }
 
     #[test]

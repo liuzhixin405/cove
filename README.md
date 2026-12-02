@@ -137,6 +137,7 @@ cove -p "分析这段代码的问题" --permission plan          # 只读
 | 先出方案再改 | `/mode review` 让每个任务先提交计划，批准后才改 | [计划模式与审阅流程](docs/reference.md#计划模式与审阅流程) |
 | 长会话 | 旧工具输出外置，上下文到 40 万 token 前自动压缩；`/compact` 手动压缩 | [上下文与回退边界](docs/reference.md#上下文与回退边界) |
 | 记忆与偏好 | 项目约定自动记下；所有项目都遵守的做法放进全局偏好 | [记忆](docs/reference.md#记忆)、[全局偏好](docs/reference.md#全局偏好) |
+| 交互式浏览器 | 零依赖直接拉起可见 Chrome/Edge，你扫码或过验证后 AI 按无障碍树 `[ref]` 接力点按、填表、传图，也支持联调 localhost | [draw_image 与 browser 工具](docs/reference.md#draw_image-与-browser-工具) |
 | MCP | 在配置里加 `mcp_servers`，需要登录的用 `/mcp login <名字>` | [MCP](docs/reference.md#mcp) |
 | 技能 | `/skills` 列出，`/技能名` 直接用，`/config skills marketplace` 浏览市场 | [Skills](docs/reference.md#skills) |
 | Hooks 与插件 | 兼容 Claude Code 格式的 `hooks.json` 和插件 | [扩展](docs/extensions.md) |

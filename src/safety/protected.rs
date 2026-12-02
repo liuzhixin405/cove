@@ -144,11 +144,18 @@ pub fn too_wide(dir: &Path) -> Option<&'static str> {
         return Some("a filesystem root");
     }
     let home: Option<PathBuf> = crate::extensions::skills::home_dir();
-    home.filter(|home| {
+    let home = home.map(|home| {
         crate::paths::key(&home.canonicalize().unwrap_or_else(|_| home.clone()))
-            == crate::paths::key(&dir)
-    })
-    .map(|_| "your home directory")
+            .trim_end_matches('/')
+            .to_owned()
+    })?;
+    let dir = crate::paths::key(&dir).trim_end_matches('/').to_owned();
+    if home == dir {
+        return Some("your home directory");
+    }
+    // `C:\Users`, `/home`: every user's home directory lies below.
+    home.starts_with(&format!("{dir}/"))
+        .then_some("a directory holding your home directory")
 }
 
 #[cfg(test)]
@@ -170,5 +177,14 @@ mod tests {
         assert_eq!(below(root.path()), [".cove"]);
         assert!(too_wide(Path::new("/")).is_some());
         assert!(too_wide(root.path()).is_none());
+        if let Some(home) = crate::extensions::skills::home_dir()
+            && let Some(parent) = home.parent()
+        {
+            assert!(
+                too_wide(parent).is_some(),
+                "{}",
+                crate::paths::display(parent)
+            );
+        }
     }
 }

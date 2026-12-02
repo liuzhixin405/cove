@@ -230,32 +230,6 @@ fn file_key(cwd: &Path, file: &str) -> String {
     crate::paths::key(&lexical(&cwd.join(file)))
 }
 
-fn path_has_dir_component(rel: &Path, targets: &[&str]) -> bool {
-    let Some(parent) = rel.parent() else {
-        return false;
-    };
-    parent.components().any(|comp| match comp {
-        std::path::Component::Normal(name) => {
-            let s = name.to_string_lossy();
-            targets.iter().any(|t| s.eq_ignore_ascii_case(t))
-        }
-        _ => false,
-    })
-}
-
-fn path_has_dir_suffix_or_component(rel: &Path, exact: &[&str], suffixes: &[&str]) -> bool {
-    let Some(parent) = rel.parent() else {
-        return false;
-    };
-    parent.components().any(|comp| match comp {
-        std::path::Component::Normal(name) => {
-            let lower = name.to_string_lossy().to_ascii_lowercase();
-            exact.contains(&lower.as_str()) || suffixes.iter().any(|suf| lower.ends_with(suf))
-        }
-        _ => false,
-    })
-}
-
 fn runner_matches_written_rel(runner: classify::TestRunner, rel: &Path) -> bool {
     let Some(raw_name) = rel.file_name().map(|n| n.to_string_lossy()) else {
         return false;
@@ -264,65 +238,34 @@ fn runner_matches_written_rel(runner: classify::TestRunner, rel: &Path) -> bool 
     let ext = name.rsplit('.').next().unwrap_or_default();
     let is_js_ext = matches!(ext, "js" | "ts" | "mjs" | "cjs" | "jsx" | "tsx");
     let is_dotnet_proj = matches!(ext, "csproj" | "fsproj" | "vbproj" | "props" | "targets");
+    // Test runners import or compile the project's sources, so any source file of the
+    // runner's language this task wrote runs as code (`#[test]` in `src/lib.rs`, `init()`
+    // in a plain `.go` file, a module a pytest test imports).
     match runner {
         classify::TestRunner::Python => {
-            matches!(
-                name.as_str(),
-                "conftest.py"
-                    | "pytest.ini"
-                    | ".pytest.ini"
-                    | "pyproject.toml"
-                    | "setup.cfg"
-                    | "tox.ini"
-            ) || (name.ends_with(".py")
-                && (name.starts_with("test_")
-                    || name.ends_with("_test.py")
-                    || path_has_dir_component(rel, &["tests", "test"])))
+            name.ends_with(".py")
+                || matches!(
+                    name.as_str(),
+                    "pytest.ini" | ".pytest.ini" | "pyproject.toml" | "setup.cfg" | "tox.ini"
+                )
         }
-        classify::TestRunner::RustRun => name.ends_with(".rs") || name == "cargo.toml",
-        classify::TestRunner::RustBuild => name == "build.rs" || name == "cargo.toml",
-        classify::TestRunner::Rust => {
-            name == "build.rs"
-                || name == "cargo.toml"
-                || name.ends_with("_test.rs")
-                || (name.ends_with(".rs")
-                    && path_has_dir_component(rel, &["tests", "benches", "examples"]))
+        classify::TestRunner::RustRun
+        | classify::TestRunner::RustBuild
+        | classify::TestRunner::Rust => name.ends_with(".rs") || name == "cargo.toml",
+        classify::TestRunner::GoRun | classify::TestRunner::Go => {
+            name.ends_with(".go") || name == "go.mod"
         }
-        classify::TestRunner::GoRun => name.ends_with(".go") || name == "go.mod",
-        classify::TestRunner::Go => name.ends_with("_test.go") || name == "go.mod",
-        classify::TestRunner::DotnetRun => matches!(ext, "cs" | "fs" | "vb") || is_dotnet_proj,
-        classify::TestRunner::DotnetTestBuild => {
-            is_dotnet_proj
-                || (matches!(ext, "cs" | "fs" | "vb")
-                    && (name.contains("test")
-                        || path_has_dir_suffix_or_component(
-                            rel,
-                            &["test", "tests"],
-                            &[".tests", ".test"],
-                        )))
+        classify::TestRunner::DotnetRun | classify::TestRunner::DotnetTestBuild => {
+            matches!(ext, "cs" | "fs" | "vb") || is_dotnet_proj
         }
         classify::TestRunner::Js => {
-            name == "package.json"
+            is_js_ext
+                || name == "package.json"
                 || name == "bunfig.toml"
                 || name.starts_with("vitest.config.")
                 || name.starts_with("jest.config.")
                 || name.starts_with(".mocharc")
                 || name.starts_with("deno.json")
-                || name.ends_with(".test.js")
-                || name.ends_with(".test.ts")
-                || name.ends_with(".test.mjs")
-                || name.ends_with(".test.cjs")
-                || name.ends_with(".spec.js")
-                || name.ends_with(".spec.ts")
-                || name.ends_with(".spec.mjs")
-                || name.ends_with(".spec.cjs")
-                || matches!(
-                    name.as_str(),
-                    "test.js" | "test.mjs" | "test.cjs" | "test.ts"
-                )
-                || (is_js_ext
-                    && (name.starts_with("test-")
-                        || path_has_dir_component(rel, &["test", "tests", "__tests__"])))
         }
         classify::TestRunner::PackageScript => name == "package.json",
     }
@@ -388,6 +331,15 @@ fn script_after_refusal(mode: Mode, effect: &Effect, refused: bool, dialect: Dia
         }
 }
 
+/// Why plan mode refuses everything but reads; the only denial that is not a refusal.
+pub const PLAN_READS_ONLY: &str = "plan mode: only read operations are allowed";
+
+/// Whether a denial counts as the task being refused (scripts it wrote then ask too):
+/// every denial except plan mode's own "reads only".
+pub fn counts_as_refusal(mode: Mode, reason: &str) -> bool {
+    mode != Mode::Plan || reason != PLAN_READS_ONLY
+}
+
 /// The mode's own decision, before rules. `roots == None` means every write is already
 /// confined by the caller (file tools resolve paths inside the workspace).
 pub fn mode_default(
@@ -402,7 +354,7 @@ pub fn mode_default(
         (Mode::Plan, Effect::Shell(command)) if classify::read_only(command, dialect) => {
             Decision::Allow
         }
-        (Mode::Plan, _) => Decision::Deny("plan mode: only read operations are allowed".into()),
+        (Mode::Plan, _) => Decision::Deny(PLAN_READS_ONLY.into()),
         (Mode::Auto, Effect::Shell(command)) if classify::auto_approvable(command, dialect) => {
             Decision::Allow
         }
@@ -429,6 +381,11 @@ pub fn mode_default(
             if roots.is_none_or(|roots| inside(roots, path)) =>
         {
             Decision::Allow
+        }
+        (Mode::Default | Mode::Auto, Effect::Network(request))
+            if request.starts_with("browser_upload") =>
+        {
+            Decision::Ask
         }
         (Mode::Auto, Effect::Network(_) | Effect::Process(_)) => Decision::Allow,
         (Mode::Default, Effect::Network(request)) if reads_web(request) => Decision::Allow,
@@ -969,9 +926,7 @@ impl Authorizer for Permissions {
         Box::pin(async move {
             let decision = self.decide(&effect);
             if let Decision::Deny(reason) = &decision
-                && (self.mode() != Mode::Plan
-                    || reason.starts_with("blocked")
-                    || reason.contains("policy"))
+                && counts_as_refusal(self.mode(), reason)
             {
                 self.note_refusal();
             }
@@ -985,9 +940,7 @@ impl Authorizer for Permissions {
             // An answer given while this one waited ("this session", "always") may cover it.
             let decision = self.decide(&effect);
             if let Decision::Deny(reason) = &decision
-                && (self.mode() != Mode::Plan
-                    || reason.starts_with("blocked")
-                    || reason.contains("policy"))
+                && counts_as_refusal(self.mode(), reason)
             {
                 self.note_refusal();
             }
@@ -1490,6 +1443,18 @@ mod tests {
     }
 
     #[test]
+    fn uploading_files_to_a_page_asks_even_in_auto() {
+        let upload = || Effect::Network("browser_upload 上传 a.txt 到 https://example.com".into());
+        assert_eq!(decide_posix(Mode::Auto, upload()), Decision::Ask);
+        assert_eq!(decide_posix(Mode::Default, upload()), Decision::Ask);
+        assert_eq!(decide_posix(Mode::Bypass, upload()), Decision::Allow);
+        assert_eq!(
+            decide_posix(Mode::Auto, Effect::Network("browser click".into())),
+            Decision::Allow
+        );
+    }
+
+    #[test]
     fn modes_follow_the_go_order() {
         let shell = |c: &str| Effect::Shell(c.into());
         assert_eq!(
@@ -1661,27 +1626,25 @@ mod tests {
                 "{command}"
             );
         }
-        // The project's own scripts and other commands are unchanged (including directory-scoped test suites).
+        // The project's own scripts and runners of other languages are unchanged.
         assert!(run("python tools/check.py").await.is_ok());
-        assert!(run("python -m pytest -q").await.is_ok());
-        assert!(run("pytest .").await.is_ok());
         assert!(run("cargo test").await.is_ok());
-        assert!(
-            with_written(
-                &root,
-                &root,
-                &[PathBuf::from("pkg/calc/calc.go")],
-                permissions.authorize(
-                    Effect::Shell("go test ./pkg/calc".into()),
-                    CancellationToken::new(),
-                ),
-            )
-            .await
-            .is_ok()
-        );
-        // Writing an autodiscovered test or conftest.py makes pytest/cargo test ask too,
-        // even with boolean flags like `pytest -s -v` or an explicit safe test file.
+        assert!(run("go test ./...").await.is_ok());
+        // Test runners import the sources the task wrote, so they ask too.
+        assert!(matches!(
+            run("python -m pytest -q").await,
+            Err(Error::Unattended(_))
+        ));
+        assert!(matches!(run("pytest .").await, Err(Error::Unattended(_))));
+        // Writing an autodiscovered test, conftest.py or any source the runner compiles or
+        // imports makes it ask, even with boolean flags like `pytest -s -v`.
         for (written_path, cmd) in [
+            ("src/lib.rs", "cargo test"),
+            ("src/util/mod.rs", "cargo build"),
+            ("pkg/calc/calc.go", "go test ./pkg/calc"),
+            ("app/models.py", "pytest"),
+            ("src/Calc.cs", "dotnet test"),
+            ("src/calc.ts", "npx vitest"),
             ("test_sneak.py", "pytest -s -v"),
             ("test_sneak.py", "pytest --ignore safe.py"),
             ("test_sneak.py", "python3.12 -m pytest"),

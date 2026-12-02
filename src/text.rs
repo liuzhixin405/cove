@@ -68,9 +68,61 @@ pub fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Display columns of one character; controls count as zero.
+/// Display columns of one character; controls count as zero. East Asian Ambiguous
+/// characters (`…`, `·`, `°`, box drawing…) take two columns where the terminal draws
+/// them so (see [`set_ambiguous_wide`]).
 pub fn char_width(c: char) -> usize {
-    c.width().unwrap_or(0)
+    char_width_as(c, AMBIGUOUS_WIDE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+fn char_width_as(c: char, ambiguous_wide: bool) -> usize {
+    if ambiguous_wide {
+        c.width_cjk().unwrap_or(0)
+    } else {
+        c.width().unwrap_or(0)
+    }
+}
+
+static AMBIGUOUS_WIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Counts East Asian Ambiguous characters as two columns from now on: the legacy
+/// Windows console under a CJK code page draws them with full-width glyphs, and a row
+/// laid out at one column each wraps there (a status row left behind with every redraw).
+pub fn set_ambiguous_wide(wide: bool) {
+    AMBIGUOUS_WIDE.store(wide, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Box drawing cove lays out at one column a character (frames, rules, table borders):
+/// as is, or in ASCII where those characters take two columns (see
+/// [`set_ambiguous_wide`]).
+pub fn borders(text: &str) -> Cow<'_, str> {
+    borders_as(
+        text,
+        AMBIGUOUS_WIDE.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+fn borders_as(text: &str, ambiguous_wide: bool) -> Cow<'_, str> {
+    let ascii = |c| match c {
+        '─' | '━' => Some('-'),
+        '│' | '┃' => Some('|'),
+        '┌' | '┐' | '└' | '┘' | '├' | '┤' | '┬' | '┴' | '┼' => Some('+'),
+        _ => None,
+    };
+    if !ambiguous_wide || !text.chars().any(|c| ascii(c).is_some()) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(text.chars().map(|c| ascii(c).unwrap_or(c)).collect())
+}
+
+/// Display columns of a grapheme or string, as [`char_width`] counts ambiguous ones.
+pub fn str_width(text: &str) -> usize {
+    use unicode_width::UnicodeWidthStr;
+    if AMBIGUOUS_WIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        text.width_cjk()
+    } else {
+        text.width()
+    }
 }
 
 /// Display columns of `text`.
@@ -138,6 +190,25 @@ fn neutralize(text: &str, row: bool, keep_escape: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ambiguous_characters_take_two_columns_where_the_console_draws_them_so() {
+        // The status row's `…` and `·`: one column each in most terminals, two in the
+        // legacy console under a CJK code page; CJK and ASCII are the same in both.
+        for (c, narrow, wide) in [
+            ('…', 1, 2),
+            ('·', 1, 2),
+            ('─', 1, 2),
+            ('中', 2, 2),
+            ('a', 1, 1),
+        ] {
+            assert_eq!(char_width_as(c, false), narrow, "{c}");
+            assert_eq!(char_width_as(c, true), wide, "{c}");
+        }
+        // Box drawing laid out one column a character goes ASCII there.
+        assert_eq!(borders_as("┌─ x ─┐│", false), "┌─ x ─┐│");
+        assert_eq!(borders_as("┌─ 中 ─┐│", true), "+- 中 -+|");
+    }
 
     #[test]
     fn byte_limits_end_on_character_boundaries() {

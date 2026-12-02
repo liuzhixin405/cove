@@ -17,7 +17,6 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use futures_util::future::BoxFuture;
 use tokio::sync::{Notify, mpsc, oneshot};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthChar;
 
 use crate::{
     app::completion::{self, Candidate, Completer},
@@ -209,6 +208,7 @@ pub fn start(
         })
     });
     crossterm::terminal::enable_raw_mode()?;
+    crate::text::set_ambiguous_wide(ambiguous_wide());
     {
         let mut state = console.lock();
         state.pending.push_str("\x1b[?2004h");
@@ -221,11 +221,53 @@ pub fn start(
     Ok(console)
 }
 
+/// Whether the terminal draws East Asian Ambiguous characters (`…`, `·`) two columns
+/// wide: the legacy Windows console window under a CJK code page does. Windows Terminal
+/// and editors host the console as a pseudo console and draw them one column wide.
+/// `COVE_AMBIGUOUS_WIDE=1` or `0` overrides.
+fn ambiguous_wide() -> bool {
+    match std::env::var("COVE_AMBIGUOUS_WIDE").as_deref() {
+        Ok("1") => return true,
+        Ok("0") => return false,
+        _ => {}
+    }
+    legacy_cjk_console()
+}
+
+#[cfg(windows)]
+fn legacy_cjk_console() -> bool {
+    use windows_sys::Win32::{
+        System::Console::{GetConsoleOutputCP, GetConsoleWindow},
+        UI::WindowsAndMessaging::GetClassNameW,
+    };
+    // SAFETY: plain queries; the class name buffer outlives the call.
+    unsafe {
+        if !matches!(GetConsoleOutputCP(), 932 | 936 | 949 | 950) {
+            return false;
+        }
+        let window = GetConsoleWindow();
+        if window.is_null() {
+            return false;
+        }
+        let mut class = [0_u16; 64];
+        let len = GetClassNameW(window, class.as_mut_ptr(), class.len() as i32);
+        String::from_utf16_lossy(&class[..len.max(0) as usize]) == "ConsoleWindowClass"
+    }
+}
+
+#[cfg(not(windows))]
+fn legacy_cjk_console() -> bool {
+    false
+}
+
 /// Gives the terminal back: the input line is removed and raw mode ends.
 pub fn stop() {
     if let Some(console) = CONSOLE.get() {
         let mut state = console.lock();
         if state.running {
+            if state.resizing.is_some() {
+                state.settled();
+            }
             state.close_history();
             state.erase();
             state.pending.push_str("\x1b[?2004l\x1b[0m");
@@ -651,6 +693,7 @@ fn keyboard(console: &'static Arc<Console>) {
         if let Event::Mouse(mouse) = &event
             && mouse.kind == event::MouseEventKind::Moved
         {
+            console.lock().settle_resize();
             continue;
         }
         // A console without bracketed paste delivers a pasted newline as Enter
@@ -720,10 +763,11 @@ fn keyboard(console: &'static Arc<Console>) {
                     state.history_mouse(mouse);
                     Action::None
                 }
-                Event::Resize(_, _) => {
+                Event::Resize(columns, rows) => {
                     if let Some(view) = state.history_view.as_mut() {
                         view.resized();
                     }
+                    state.resized((columns, rows));
                     Action::None
                 }
                 _ => Action::None,
@@ -746,6 +790,7 @@ fn keyboard(console: &'static Arc<Console>) {
             if let Some((before, cursor)) = burst.take() {
                 state.burst_ended(before, cursor);
             }
+            state.settle_resize();
             state.redraw();
         }
     }
@@ -822,7 +867,7 @@ fn wrap_display_rows(text: &str, columns: usize) -> Vec<(String, bool)> {
             continue;
         }
         let character = if character == '\t' { ' ' } else { character };
-        let next = character.width().unwrap_or(0);
+        let next = crate::text::char_width(character);
         if column + next > columns && column > 0 {
             rows.push((std::mem::take(&mut row), true));
             row.push_str(&style);
@@ -917,6 +962,32 @@ struct State {
     /// The reader holds the alternate screen; output waits in `deferred` meanwhile.
     alternate: bool,
     deferred: String,
+    /// The latest resize and the size it reported while the window is being resized:
+    /// nothing is drawn until the size holds still (see [`State::settle`]); output waits
+    /// in `deferred` meanwhile.
+    resizing: Option<(Instant, (u16, u16))>,
+}
+
+/// How long the window size has to hold still after a resize before the input is
+/// drawn again.
+const RESIZE_SETTLE: Duration = Duration::from_millis(250);
+
+/// What a resize in progress since `at` with `size` comes to at `now`, the terminal now
+/// being `current`.
+#[derive(Debug, PartialEq)]
+enum Settle {
+    Wait,
+    /// The size changed again without an event yet: wait from now on.
+    Moved((u16, u16)),
+    Done,
+}
+
+fn settle(at: Instant, size: (u16, u16), now: Instant, current: Option<(u16, u16)>) -> Settle {
+    match current {
+        Some(current) if current != size => Settle::Moved(current),
+        _ if now.saturating_duration_since(at) < RESIZE_SETTLE => Settle::Wait,
+        _ => Settle::Done,
+    }
 }
 
 impl State {
@@ -964,6 +1035,7 @@ impl State {
             window_named: false,
             alternate: false,
             deferred: String::new(),
+            resizing: None,
         }
     }
 
@@ -1120,11 +1192,53 @@ impl State {
     }
 
     fn tick(&mut self) {
+        if self.resizing.is_some() {
+            self.settle_resize();
+            return;
+        }
         if self.esc_armed.is_some_and(|at| at.elapsed() > ESC_WINDOW) {
             self.esc_armed = None;
             self.redraw();
         } else if self.dirty || self.busy && self.ask.is_none() && self.spinner_moved() {
             self.redraw();
+        }
+    }
+
+    /// The window is being resized: the terminal rewraps the drawn block with every step,
+    /// and a block drawn at a width already gone would be erased by the wrong number of
+    /// rows (left behind, or rows above it taken). Drawing waits until the size holds.
+    fn resized(&mut self, size: (u16, u16)) {
+        self.resizing = Some((Instant::now(), size));
+        self.dirty = true;
+    }
+
+    /// Ends a resize in progress once the size held still. Called when input is idle
+    /// and after each batch of events, so steady typing or scrolling cannot hold it.
+    fn settle_resize(&mut self) {
+        let Some((at, size)) = self.resizing else {
+            return;
+        };
+        let current = crossterm::terminal::size().ok();
+        match settle(at, size, Instant::now(), current) {
+            Settle::Wait => {}
+            Settle::Moved(size) => self.resizing = Some((Instant::now(), size)),
+            Settle::Done => self.settled(),
+        }
+    }
+
+    /// The size held still: the block, drawn before the resize began, is erased once at
+    /// the final width and drawn again, after the output that waited.
+    fn settled(&mut self) {
+        self.resizing = None;
+        let deferred = if self.alternate {
+            String::new()
+        } else {
+            std::mem::take(&mut self.deferred)
+        };
+        if deferred.is_empty() {
+            self.redraw();
+        } else {
+            self.output(false, &deferred);
         }
     }
 
@@ -1794,7 +1908,7 @@ impl State {
         if !self.running {
             return;
         }
-        if self.alternate {
+        if self.alternate || self.resizing.is_some() {
             self.deferred.push_str(text);
             return;
         }
@@ -1830,7 +1944,7 @@ impl State {
                     column += spaces.max(1);
                 }
                 character => {
-                    let width = character.width().unwrap_or(0);
+                    let width = crate::text::char_width(character);
                     if column + width > columns {
                         column = 0;
                     }
@@ -1870,10 +1984,15 @@ impl State {
     }
 
     fn redraw(&mut self) {
-        self.dirty = false;
         if !self.running {
+            self.dirty = false;
             return;
         }
+        if self.resizing.is_some() {
+            self.dirty = true;
+            return;
+        }
+        self.dirty = false;
         self.erase();
         self.draw();
         self.flush();
@@ -2361,7 +2480,7 @@ fn display_width(line: &str) -> usize {
         } else if c == '\x1b' {
             escape = true;
         } else {
-            width += c.width().unwrap_or(0);
+            width += crate::text::char_width(c);
         }
     }
     width
@@ -2417,7 +2536,7 @@ impl Screen {
                 escape = true;
                 continue;
             }
-            let width = c.width().unwrap_or(0);
+            let width = crate::text::char_width(c);
             if self.column + width > self.columns {
                 self.row += 1;
                 self.column = 0;
@@ -2854,6 +2973,32 @@ mod tests {
         state.draw();
         assert!(!state.pending.contains("\x1b[2J"));
         assert!(!state.pending.contains("\x1b[?1049h"));
+    }
+
+    #[test]
+    fn nothing_is_drawn_while_the_window_is_being_resized() {
+        let (mut state, _) = state();
+        state.running = true;
+        state.draw();
+        state.pending.clear();
+        state.resized((100, 30));
+        state.redraw();
+        state.output(false, "model text\n");
+        assert!(state.pending.is_empty(), "{:?}", state.pending);
+        assert_eq!(state.deferred, "model text\n");
+        // Once the size holds, the output that waited goes out with the input after it.
+        state.settled();
+        assert!(state.resizing.is_none() && state.deferred.is_empty());
+
+        let at = Instant::now();
+        let later = at + RESIZE_SETTLE;
+        assert_eq!(settle(at, (100, 30), at, Some((100, 30))), Settle::Wait);
+        assert_eq!(
+            settle(at, (100, 30), later, Some((90, 30))),
+            Settle::Moved((90, 30))
+        );
+        assert_eq!(settle(at, (100, 30), later, Some((100, 30))), Settle::Done);
+        assert_eq!(settle(at, (100, 30), later, None), Settle::Done);
     }
 
     fn history_view() -> crate::app::history::HistoryView {

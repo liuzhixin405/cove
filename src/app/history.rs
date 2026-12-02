@@ -191,8 +191,13 @@ impl HistoryView {
     }
 
     fn paint(&self, code: &str, text: &str) -> String {
+        let text = if code == BORDER {
+            crate::text::borders(text)
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
         if !self.color || code.is_empty() || text.is_empty() {
-            text.to_owned()
+            text.into_owned()
         } else {
             format!("\x1b[{code}m{text}\x1b[0m")
         }

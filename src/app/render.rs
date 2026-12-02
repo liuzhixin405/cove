@@ -98,6 +98,66 @@ pub fn tool_title(name: &str, input: &Value) -> String {
             "搜索网页",
             field(input, &["query"]).unwrap_or_default().to_owned(),
         ),
+        "browser" => {
+            let action = field(input, &["action"]).unwrap_or("navigate");
+            let target = field(input, &["url", "ref", "selector", "key", "page"])
+                .unwrap_or_default()
+                .to_owned();
+            match action {
+                "open" | "navigate" => ("打开网页", target),
+                "snapshot" => ("读取页面", target),
+                "click" => ("点击页面", target),
+                "type" => {
+                    let text = field(input, &["text", "value"]).unwrap_or_default();
+                    let detail = if text.is_empty() {
+                        target
+                    } else {
+                        format!("{target} · {text}")
+                            .trim_start_matches(" · ")
+                            .to_owned()
+                    };
+                    ("输入页面", detail)
+                }
+                "press" => ("按键页面", target),
+                "select" => {
+                    let choice = field(input, &["value", "text"]).unwrap_or_default();
+                    ("选择页面项", format!("{target} {choice}").trim().to_owned())
+                }
+                "hover" => ("悬停页面", target),
+                "scroll" => (
+                    "滚动页面",
+                    if target.is_empty() {
+                        field(input, &["direction"]).unwrap_or("down").to_owned()
+                    } else {
+                        target
+                    },
+                ),
+                "upload" => {
+                    let files = input
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    ("上传文件", files)
+                }
+                "screenshot" => (
+                    "网页截图",
+                    field(input, &["output", "url", "page"])
+                        .unwrap_or("browser-screenshot.png")
+                        .to_owned(),
+                ),
+                "tabs" => ("浏览器标签页", target),
+                "back" => ("网页后退", target),
+                "reload" => ("刷新网页", target),
+                "close" => ("关闭浏览器", target),
+                _ => ("浏览器", format!("{action} {target}").trim().to_owned()),
+            }
+        }
         "task" | "agent" | "subagent" => (
             "子代理",
             field(input, &["description", "prompt", "task"])
@@ -516,6 +576,24 @@ fn summary(name: &str, failed: bool, output: &str, streamed: bool) -> Vec<String
                 ),
             }]
         }
+        "browser" if !failed && display_output.starts_with("page=") => {
+            let first = display_output.lines().next().unwrap_or_default();
+            let page = first
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix("page="))
+                .unwrap_or("p1");
+            let refs = first
+                .split_whitespace()
+                .find_map(|w| w.strip_prefix("refs="))
+                .unwrap_or("0");
+            let title = display_output
+                .lines()
+                .find_map(|l| l.strip_prefix("title: "))
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| display_output.lines().find_map(|l| l.strip_prefix("url: ")))
+                .unwrap_or_default();
+            vec![clip(&format!("{page} · {title} · {refs} 个元素"), 160)]
+        }
         _ => {
             let rows = lines_of(display_output);
             match rows.len() {
@@ -848,7 +926,10 @@ impl Markdown {
         if rule && complete {
             self.pending.drain(..line.len());
             self.mid_line = true;
-            return Some(format!("{DIM}{}{RESET}", "─".repeat(40)));
+            return Some(format!(
+                "{DIM}{}{RESET}",
+                crate::text::borders(&"─".repeat(40))
+            ));
         }
         if !complete
             && ["---", "***", "___"]
@@ -968,7 +1049,9 @@ fn table_with_width(rows: &[String], terminal_width: usize) -> String {
         }
     }
     let rule: Vec<String> = widths.iter().map(|width| "─".repeat(*width)).collect();
-    let rule = format!("  {DIM}{}{RESET}\n", rule.join("─┼─"));
+    let rule = crate::text::borders(&rule.join("─┼─")).into_owned();
+    let rule = format!("  {DIM}{rule}{RESET}\n");
+    let bar = crate::text::borders("│");
     let mut out = String::new();
     let mut previous_height = 1;
     for (index, row) in body.iter().enumerate() {
@@ -995,7 +1078,10 @@ fn table_with_width(rows: &[String], terminal_width: usize) -> String {
                     }
                 })
                 .collect();
-            out.push_str(&format!("  {}\n", pieces.join(&format!(" {DIM}│{RESET} "))));
+            out.push_str(&format!(
+                "  {}\n",
+                pieces.join(&format!(" {DIM}{bar}{RESET} "))
+            ));
         }
         if bold {
             out.push_str(&rule);
@@ -1010,7 +1096,6 @@ fn table_with_width(rows: &[String], terminal_width: usize) -> String {
 /// break are closed on that line and reopened on the next.
 pub(crate) fn wrap_cell(text: &str, max_width: usize) -> Vec<(String, usize)> {
     use unicode_segmentation::UnicodeSegmentation;
-    use unicode_width::UnicodeWidthStr;
     let mut lines = Vec::new();
     let mut line = String::new();
     let mut active = String::new();
@@ -1034,7 +1119,7 @@ pub(crate) fn wrap_cell(text: &str, max_width: usize) -> Vec<(String, usize)> {
         let grapheme = remaining.graphemes(true).next().unwrap_or(remaining);
         remaining = &remaining[grapheme.len()..];
         let grapheme = if grapheme == "\t" { " " } else { grapheme };
-        let cell_width = grapheme.width();
+        let cell_width = crate::text::str_width(grapheme);
         if width > 0 && width + cell_width > max_width {
             if let Some((at, before, open)) = last_break.take().filter(|(_, w, _)| *w > 0) {
                 let tail = line.split_off(at);
@@ -1069,7 +1154,6 @@ pub(crate) fn wrap_cell(text: &str, max_width: usize) -> Vec<(String, usize)> {
 
 /// A table cell with `code` and **bold** styled, and its width on screen.
 fn inline(cell: &str) -> (String, usize) {
-    use unicode_width::UnicodeWidthStr;
     let mut out = String::new();
     let mut visible = String::new();
     let (mut code, mut bold) = (false, false);
@@ -1097,7 +1181,7 @@ fn inline(cell: &str) -> (String, usize) {
     if code || bold {
         out.push_str(RESET);
     }
-    (out, visible.width())
+    (out, crate::text::str_width(&visible))
 }
 
 #[cfg(test)]

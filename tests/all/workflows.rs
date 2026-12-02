@@ -256,6 +256,387 @@ async fn browser_tool_refuses_loopback_targets() {
     assert!(results[0].contains("refusing"), "{results:?}");
 }
 
+/// Set when the interactive site served `/selfnav`: a sandboxed frame of the loopback page
+/// sending itself back to loopback, which the browser must refuse.
+static SELF_NAVIGATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+async fn interactive_site() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut buffer = vec![0_u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap_or(0);
+                if String::from_utf8_lossy(&buffer[..read]).starts_with("GET /selfnav") {
+                    SELF_NAVIGATED.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                let page = r#"<!doctype html><html><head><meta charset="utf-8"><title>Publish Post</title></head><body>
+<h1>Editor</h1>
+<input id="title" aria-label="Post Title">
+<input id="pw" type="password" aria-label="Secret Password" value="topsecret">
+<select id="cat" aria-label="Category"><option value="general">General</option><option value="tools">Dev Tools</option></select>
+<button id="pick" type="button" onclick="document.getElementById('cover').click()">Upload Cover</button>
+<input id="cover" type="file" style="display:none" onchange="document.getElementById('fname').textContent = this.files[0] ? this.files[0].name : ''">
+<span id="fname"></span>
+<button id="pub" type="button" onclick="document.getElementById('result').textContent = document.getElementById('title').value + '|' + document.getElementById('cat').value + '|' + document.getElementById('fname').textContent + '|pwlen=' + document.getElementById('pw').value.length">Publish</button>
+<div id="result">idle</div>
+<div id="keys"></div>
+<div id="wk">worker-pending</div>
+<x-login id="xl"></x-login>
+<iframe id="sbx" sandbox srcdoc="<input type='password' aria-label='Frame Password' style='width:100%;height:100%'>" style="width:300px;height:60px"></iframe>
+<div id="fr">frame-pending</div>
+<iframe id="opaque" sandbox="allow-scripts" srcdoc="<script>fetch('__ORIGIN__/ping?frame=' + Math.random(), {mode: 'no-cors', cache: 'no-store'}).then(function () { parent.postMessage('frame-open', '*'); }, function () { parent.postMessage('frame-blocked', '*'); });</script>" style="width:10px;height:10px"></iframe>
+<iframe id="selfnav" sandbox="allow-scripts" srcdoc="<script>location.href = '__ORIGIN__/selfnav';</script>" style="width:10px;height:10px"></iframe>
+<div style="position:relative;display:inline-block"><button id="under" type="button">Under Overlay</button><div id="shield" style="position:absolute;left:0;top:0;right:0;bottom:0;background:rgba(0,0,0,0.1)"></div></div>
+<a id="nt" href="/popup" target="_blank">Open Popup</a>
+<script>
+window.addEventListener('message', e => { if (typeof e.data === 'string' && e.data.startsWith('frame-')) document.getElementById('fr').textContent = e.data; });
+const worker = new Worker(URL.createObjectURL(new Blob(["fetch(location.origin + '/ping').then(() => fetch('http://10.255.255.1/x').then(() => postMessage('worker-lan-open'), () => postMessage('worker-ok')), () => postMessage('worker-blocked'))"], {type: 'text/javascript'})));
+worker.onmessage = e => { document.getElementById('wk').textContent = e.data; };
+document.getElementById('title').addEventListener('keydown', e => { document.getElementById('keys').textContent += 'k' + e.keyCode + ';'; });
+customElements.define('x-login', class extends HTMLElement { constructor() { super(); const root = this.attachShadow({mode: 'closed'}); root.innerHTML = '<input type="password" aria-label="Shadow Password" style="width:200px;height:30px">'; } });
+</script>
+</body></html>"#
+                    .replace("__ORIGIN__", &format!("http://{address}"));
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{page}",
+                    page.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+    format!("http://{address}/")
+}
+
+#[tokio::test]
+async fn interactive_browser_session_supports_ax_refs_forms_file_upload_and_guards() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let tiny_png: &[u8] = &[
+        0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0,
+        0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 0x90, 0x77, 0x53, 0xde, 0, 0, 0, 12, b'I', b'D', b'A',
+        b'T', 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0, 0, 3, 1, 1, 0, 0x18, 0xdd, 0x8d, 0xb0, 0, 0,
+        0, 0, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(root.path().join("cover.png"), tiny_png).unwrap();
+    std::fs::write(data.path().join("secret.txt"), "api_key=sk-123").unwrap();
+    let secret_path = data
+        .path()
+        .join("secret.txt")
+        .to_string_lossy()
+        .into_owned();
+
+    let site = interactive_site().await;
+    let site_for_mock = site.clone();
+    let step = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let step_clone = step.clone();
+
+    let (url, requests) = mock_server(Arc::new(move |body: &Value| {
+        let current = step_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let find_ref = |snap: &str, needle: &str| -> Option<String> {
+            snap.lines().find(|l| l.contains(needle)).and_then(|l| {
+                let after = l.split("[ref=").nth(1)?;
+                Some(after.split(']').next()?.to_owned())
+            })
+        };
+        let last_result = || tool_results(body).pop().unwrap_or_default();
+
+        match current {
+            0 => tool(
+                "s0",
+                "browser",
+                json!({"action": "open", "url": site_for_mock}),
+            ),
+            1 => tool(
+                "s1",
+                "browser",
+                json!({"action": "open", "url": site_for_mock, "allow_local": true, "headless": true}),
+            ),
+            2 => {
+                let snap = last_result();
+                if snap.contains("needs Chrome or Edge") {
+                    return openai(json!({"content": "no_browser"}), "stop");
+                }
+                let pw_ref = find_ref(&snap, "Secret Password").expect("password ref in snapshot");
+                tool(
+                    "s2",
+                    "browser",
+                    json!({"action": "type", "ref": pw_ref, "text": "hacked"}),
+                )
+            }
+            3 => tool(
+                "s3",
+                "browser",
+                json!({"action": "upload", "selector": "#cover", "files": [secret_path]}),
+            ),
+            4 => tool("s4", "browser", json!({"action": "snapshot"})),
+            // Regression (1): after allow_local=true on p1, calling `open` WITHOUT allow_local
+            // (both reusing p1 and opening a new tab) must STILL refuse loopback!
+            5 => tool(
+                "s5",
+                "browser",
+                json!({"action": "open", "url": site_for_mock}),
+            ),
+            6 => tool(
+                "s6",
+                "browser",
+                json!({"action": "open", "url": site_for_mock, "new_tab": true}),
+            ),
+            7 => tool("s7", "browser", json!({"action": "snapshot"})),
+            // Regression (2a): pressing a single-character key directly on password ref must be refused.
+            8 => {
+                let snap = last_result();
+                let pw_ref = find_ref(&snap, "Secret Password").expect("password ref in snapshot");
+                tool(
+                    "s8",
+                    "browser",
+                    json!({"action": "press", "ref": pw_ref, "key": "x"}),
+                )
+            }
+            // Focus `#pw` via click, then test Regression (2b): `press` without `ref` and `type` on non-editable `h1`
+            // while `document.activeElement` is the password field must both be refused and leave `#pw` untouched!
+            9 => {
+                let results = tool_results(body);
+                let snap = &results[7];
+                let pw_ref = find_ref(snap, "Secret Password").expect("password ref in snapshot");
+                tool("s9", "browser", json!({"action": "click", "ref": pw_ref}))
+            }
+            10 => tool("s10", "browser", json!({"action": "press", "key": "z"})),
+            11 => tool(
+                "s11",
+                "browser",
+                json!({"action": "type", "selector": "h1", "text": "sneaky"}),
+            ),
+            12 => tool("s12", "browser", json!({"action": "snapshot"})),
+            13 => {
+                let snap = last_result();
+                let title_ref = find_ref(&snap, "Post Title").expect("title ref in snapshot");
+                tool(
+                    "s13",
+                    "browser",
+                    json!({"action": "type", "ref": title_ref, "text": "Hello Cove姬"}),
+                )
+            }
+            14 => tool(
+                "s14",
+                "browser",
+                json!({"action": "select", "selector": "#cat", "text": "Dev Tools"}),
+            ),
+            15 => {
+                let snap = last_result();
+                let pick_ref = find_ref(&snap, "Upload Cover").expect("upload button ref");
+                tool("s15", "browser", json!({"action": "click", "ref": pick_ref}))
+            }
+            16 => tool(
+                "s16",
+                "browser",
+                json!({"action": "upload", "files": ["cover.png"]}),
+            ),
+            17 => {
+                let snap = last_result();
+                let pub_ref = find_ref(&snap, "\"Publish\"").expect("publish button ref");
+                tool("s17", "browser", json!({"action": "click", "ref": pub_ref}))
+            }
+            // A `.` must type a dot, not act as VK 46 (Delete).
+            18 => {
+                let snap = last_result();
+                let title_ref = find_ref(&snap, "Post Title").expect("title ref in snapshot");
+                tool(
+                    "s18",
+                    "browser",
+                    json!({"action": "press", "ref": title_ref, "key": "."}),
+                )
+            }
+            // Focus inside a closed shadow root, then inside a sandboxed (opaque-origin)
+            // frame: keys pressed there are refused, as JavaScript cannot see either.
+            19 => tool("s19", "browser", json!({"action": "click", "selector": "x-login"})),
+            20 => tool("s20", "browser", json!({"action": "press", "key": "q"})),
+            21 => tool("s21", "browser", json!({"action": "click", "selector": "#sbx"})),
+            22 => tool("s22", "browser", json!({"action": "press", "key": "q"})),
+            // A ref from before a navigation names nothing afterwards.
+            23 => tool(
+                "s23",
+                "browser",
+                json!({"action": "open", "url": site_for_mock, "allow_local": true}),
+            ),
+            24 => {
+                let results = tool_results(body);
+                let old_ref = find_ref(&results[17], "Post Title").expect("old title ref");
+                tool(
+                    "s24",
+                    "browser",
+                    json!({"action": "click", "ref": old_ref}),
+                )
+            }
+            25 => tool("s25", "browser", json!({"action": "snapshot"})),
+            // An element under an overlay is not reported as clicked.
+            26 => {
+                let snap = last_result();
+                let under = find_ref(&snap, "Under Overlay").expect("covered button ref");
+                tool("s26", "browser", json!({"action": "click", "ref": under}))
+            }
+            27 => tool(
+                "s27",
+                "browser",
+                json!({"action": "screenshot", "output": "interactive-shot.png"}),
+            ),
+            // A `target=_blank` link opens a tab the click then follows.
+            28 => {
+                let snap = &tool_results(body)[25];
+                let link = find_ref(snap, "Open Popup").expect("popup link ref");
+                tool("s28", "browser", json!({"action": "click", "ref": link}))
+            }
+            29 => tool("s29", "browser", json!({"action": "tabs"})),
+            30 => tool("s30", "browser", json!({"action": "close"})),
+            _ => openai(json!({"content": "published"}), "stop"),
+        }
+    }))
+    .await;
+
+    // Uploads ask every time (`auto` included); a rule the user wrote may allow them.
+    std::fs::write(
+        data.path().join("policies.json"),
+        json!([{"id": "allow-upload", "tool_pattern": "browser_upload", "action": "allow", "enabled": true}])
+            .to_string(),
+    )
+    .unwrap();
+
+    let mut command = cli(root.path(), data.path(), &url);
+    command.args(["-p", "publish post"]);
+    let (ok, stdout, stderr) = run(command).await;
+    assert!(ok, "stdout={stdout}\nstderr={stderr}");
+
+    let all_results = tool_results(requests.lock().unwrap().last().unwrap());
+    assert!(all_results[0].contains("refusing"), "{:?}", all_results[0]);
+    if stdout.contains("no_browser") {
+        return;
+    }
+    assert!(!all_results[1].contains("topsecret"), "{}", all_results[1]);
+    assert!(all_results[1].contains("[password]"), "{}", all_results[1]);
+    assert!(
+        all_results[2].contains("password fields are never filled"),
+        "{}",
+        all_results[2]
+    );
+    assert!(
+        all_results[3].contains("protected path"),
+        "{}",
+        all_results[3]
+    );
+    // Regression (1): sticky allow_local escalation refused on both existing tab and new tab.
+    assert!(all_results[5].contains("refusing"), "{}", all_results[5]);
+    assert!(all_results[6].contains("refusing"), "{}", all_results[6]);
+    // Regression (2): `press` on password ref, `press` on focused password element, and `type` on non-editable `h1` refused.
+    assert!(
+        all_results[8].contains("password fields are never filled"),
+        "{}",
+        all_results[8]
+    );
+    assert!(
+        all_results[10].contains("password fields are never filled"),
+        "{}",
+        all_results[10]
+    );
+    assert!(
+        all_results[11].contains("not an editable text field"),
+        "{}",
+        all_results[11]
+    );
+    // Password field remained untouched (`topsecret` length == 9) and form submitted cleanly.
+    assert!(
+        all_results[17].contains("Hello Cove姬|tools|cover.png|pwlen=9"),
+        "expected published summary with intact password length in snapshot, got:\n{}",
+        all_results[17]
+    );
+    // A dedicated worker of a loopback page runs, reaches loopback, and its private-LAN
+    // request is stopped by the page's interception (Chrome has no Fetch on workers).
+    assert!(
+        all_results[17].contains("worker-ok") && all_results[17].contains("blocked_requests="),
+        "{}",
+        all_results[17]
+    );
+    assert!(
+        all_results[18].contains("k0;") && !all_results[18].contains("k46;"),
+        "{}",
+        all_results[18]
+    );
+    assert!(
+        all_results[18].contains("Hello Cove姬."),
+        "{}",
+        all_results[18]
+    );
+    for index in [20, 22] {
+        assert!(
+            all_results[index].contains("password fields are never filled"),
+            "step {index}: {}",
+            all_results[index]
+        );
+    }
+    assert!(
+        all_results[24].contains("unknown element ref"),
+        "{}",
+        all_results[24]
+    );
+    // An opaque-origin (sandboxed) frame inside the loopback page cannot reach loopback,
+    // while the page itself still can (its worker reached `/ping` above).
+    assert!(
+        all_results[25].contains("frame-blocked"),
+        "{}",
+        all_results[25]
+    );
+    // Nor can such a frame navigate itself to loopback.
+    assert!(!SELF_NAVIGATED.load(std::sync::atomic::Ordering::SeqCst));
+    assert!(
+        all_results[26].contains("covers the element") && all_results[26].contains("div#shield"),
+        "{}",
+        all_results[26]
+    );
+    assert!(root.path().join("interactive-shot.png").is_file());
+    // The tab the link opened is followed (made current); it was not opened with
+    // `allow_local`, so its load of the loopback page is refused.
+    let popup_page = all_results[28]
+        .split_whitespace()
+        .find_map(|word| word.strip_prefix("page="))
+        .unwrap_or("")
+        .to_owned();
+    assert!(
+        !popup_page.is_empty() && popup_page != "p1" && all_results[28].contains("reach=public "),
+        "{}",
+        all_results[28]
+    );
+    assert!(
+        all_results[29].contains(&format!("* {popup_page} ")),
+        "{}",
+        all_results[29]
+    );
+    assert!(
+        all_results[30].contains("closed interactive browser"),
+        "{}",
+        all_results[30]
+    );
+
+    let mut status_cmd = cli(root.path(), data.path(), &url);
+    status_cmd.args(["-p", "/browser status"]);
+    let (ok, status_out, status_err) = run(status_cmd).await;
+    assert!(ok, "{status_err}");
+    assert!(status_out.contains("交互浏览器：未启动"), "{status_out}");
+
+    let mut clear_cmd = cli(root.path(), data.path(), &url);
+    clear_cmd.args(["-p", "/browser clear-profile"]);
+    let (ok, clear_out, clear_err) = run(clear_cmd).await;
+    assert!(ok, "{clear_err}");
+    assert!(
+        clear_out.contains("已清空交互浏览器登录态目录"),
+        "{clear_out}"
+    );
+    assert!(!data.path().join("browser-profile").exists());
+}
+
 /// Lanes answering with a write: `beta.txt` for the lane asked for another
 /// approach, `alpha.txt` for the other one.
 fn racer() -> Responder {

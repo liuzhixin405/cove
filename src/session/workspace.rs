@@ -796,6 +796,77 @@ impl Workspace {
         &self.root
     }
 
+    /// Puts back files a crashed regression check of cove before 0.9.0 left at their
+    /// baseline (`<data>/checkpoints/swap-<project>.json`). A file whose content is no
+    /// longer that baseline is left alone and the journal kept. `None` when no journal.
+    pub fn recover_legacy_swap(&self) -> Option<String> {
+        #[derive(Deserialize)]
+        struct Journal {
+            version: u32,
+            root: PathBuf,
+            files: Vec<SwapFile>,
+        }
+        #[derive(Deserialize)]
+        struct SwapFile {
+            path: PathBuf,
+            current: String,
+            baseline: String,
+        }
+        let journal_path = self.store.root().join("checkpoints").join(format!(
+            "swap-{}.json",
+            crate::agents::lifecycle::project_key(&self.root)
+        ));
+        if !journal_path.is_file() {
+            return None;
+        }
+        let kept = |why: String| {
+            Some(format!(
+                "旧版本的回归检查中断时留下了基线交换记录，{why}；请手动核对后删除 {}",
+                crate::paths::display(&journal_path)
+            ))
+        };
+        let journal: Journal = match read_json(&journal_path) {
+            Ok(journal) => journal,
+            Err(err) => return kept(format!("无法读取（{err}）")),
+        };
+        if journal.version != 1 || crate::paths::key(&journal.root) != crate::paths::key(&self.root)
+        {
+            return kept("记录不属于当前工作区".into());
+        }
+        let mut drifted = Vec::new();
+        let mut restored = 0;
+        for file in &journal.files {
+            let Ok(resolved) = self.resolve(&file.path) else {
+                drifted.push(crate::paths::display(&file.path));
+                continue;
+            };
+            let actual = image(&resolved).ok().flatten().map(|image| image.text);
+            if actual.as_deref() == Some(file.current.as_str()) {
+                continue;
+            }
+            if actual.as_deref() == Some(file.baseline.as_str())
+                && replace_file(&resolved, Some(&file.baseline), Some(&file.current)).is_ok()
+            {
+                restored += 1;
+            } else {
+                drifted.push(crate::paths::display(&file.path));
+            }
+        }
+        if !drifted.is_empty() {
+            return kept(format!(
+                "{} 已被改动，未自动恢复（另恢复了 {restored} 个文件）",
+                drifted.join("、")
+            ));
+        }
+        if let Err(err) = std::fs::remove_file(&journal_path) {
+            return kept(format!("已恢复 {restored} 个文件，但记录删除失败（{err}）"));
+        }
+        Some(format!(
+            "已恢复旧版本回归检查中断时留在基线内容的 {restored} 个文件（共记录 {} 个）",
+            journal.files.len()
+        ))
+    }
+
     /// Content of `relative` before the current task first changed it: `Ok(None)` when the
     /// task created it; an error when the checkpoint does not track it.
     pub fn baseline(&self, relative: &Path) -> Result<Option<String>> {

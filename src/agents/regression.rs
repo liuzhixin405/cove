@@ -384,6 +384,7 @@ impl Regression {
 
     async fn run(
         &self,
+        slot: &crate::session::check_slot::CheckSlot,
         runner: Runner,
         command: &str,
         label: &str,
@@ -395,15 +396,21 @@ impl Regression {
                 .line(format!("[regression:{label}] $ {command}"), false)
                 .await;
         }
-        // Tests run while they keep working; `timeout` only bounds the total.
-        let output = process::shell_live(
-            &crate::paths::plain(&self.root),
-            command,
-            process::Limit::watched(timeout, process::IDLE_LIMIT),
-            cancel.clone(),
-            self.progress.clone(),
-        )
-        .await?;
+        // Same check slot as the baseline run, so both see the same environment; with no
+        // overrides it holds the current files. Tests run while they keep working;
+        // `timeout` only bounds the total.
+        let output = slot
+            .run_with_overrides(
+                &[],
+                &[],
+                command,
+                process::Limit::watched(timeout, process::IDLE_LIMIT),
+                &[],
+                false,
+                self.progress.clone(),
+                cancel.clone(),
+            )
+            .await?;
         let outcomes = match runner {
             Runner::Cargo => Ok(cargo_outcomes(&output.stdout)),
             Runner::Go => go_outcomes(&output.stdout),
@@ -450,7 +457,7 @@ impl Regression {
         self.authorizer
             .authorize(
                 Effect::Shell(format!(
-                    "regression verification: {command} (twice; temporarily restores {})",
+                    "regression verification: {command} (twice in an isolated check slot; first with {} at their baseline)",
                     args.files.join(", ")
                 )),
                 cancel.clone(),
@@ -497,10 +504,24 @@ impl Regression {
             outcomes: baseline_outcomes,
         };
         let _ = workspace.note_shell();
-        let after = self
-            .run(args.runner, &command, "current", timeout, &cancel)
-            .await?;
-        let (status, reason, tests) = compare(args.runner, &before, &after);
+        let complete = slot.environment_complete();
+        let after = match self
+            .run(&slot, args.runner, &command, "current", timeout, &cancel)
+            .await
+        {
+            Ok(after) => after,
+            Err(err @ (Error::Cancelled | Error::Uncertain(_))) => return Err(err),
+            Err(err) => return failed(err.to_string()),
+        };
+        let (status, reason, tests) = if complete && slot.environment_complete() {
+            compare(args.runner, &before, &after)
+        } else {
+            (
+                EvidenceStatus::Unverified,
+                "the check slot could not hold every ignored input of the workspace (too many or too large files); runs there may fail for that alone".into(),
+                Vec::new(),
+            )
+        };
         let evidence = RegressionEvidence {
             status,
             reason,
@@ -532,6 +553,52 @@ impl Regression {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_swap_journal_left_by_an_older_cove_is_restored_at_startup() {
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().canonicalize().unwrap();
+        let store = crate::session::Store::open(data.path()).unwrap();
+        std::fs::write(root.join("lib.rs"), "old\n").unwrap();
+        std::fs::write(root.join("other.rs"), "edited later\n").unwrap();
+        let workspace = Workspace::new(root.clone(), store).unwrap();
+        assert_eq!(workspace.recover_legacy_swap(), None);
+        let journal = workspace.store_root().join("checkpoints").join(format!(
+            "swap-{}.json",
+            crate::agents::lifecycle::project_key(&root)
+        ));
+        std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
+        let write_journal = |files: serde_json::Value| {
+            std::fs::write(
+                &journal,
+                serde_json::json!({"version": 1, "root": root, "files": files}).to_string(),
+            )
+            .unwrap();
+        };
+        write_journal(serde_json::json!([
+            {"path": "lib.rs", "current": "new\n", "baseline": "old\n"}
+        ]));
+        let note = workspace.recover_legacy_swap().unwrap();
+        assert!(note.contains("已恢复"), "{note}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("lib.rs")).unwrap(),
+            "new\n"
+        );
+        assert!(!journal.exists());
+
+        // Changed since: left alone, journal kept for the user.
+        write_journal(serde_json::json!([
+            {"path": "other.rs", "current": "new\n", "baseline": "old\n"}
+        ]));
+        let note = workspace.recover_legacy_swap().unwrap();
+        assert!(note.contains("other.rs"), "{note}");
+        assert_eq!(
+            std::fs::read_to_string(root.join("other.rs")).unwrap(),
+            "edited later\n"
+        );
+        assert!(journal.exists());
+    }
 
     fn output(code: i32, stdout: &str, stderr: &str) -> process::CommandOutput {
         process::CommandOutput {

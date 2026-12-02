@@ -59,6 +59,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         let what = match what {
             "a filesystem root" => "文件系统根目录",
             "your home directory" => "用户主目录",
+            "a directory holding your home directory" => "用户主目录的上级目录",
             other => other,
         };
         print_text(
@@ -79,6 +80,9 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         crate::process::Shell::install(crate::process::Shell::from_setting(value)?);
     }
     let workspace = Arc::new(Workspace::new(settings.cwd.clone(), store.clone())?);
+    if let Some(note) = workspace.recover_legacy_swap() {
+        print_text(&format!("[warning] {note}\n"), true)?;
+    }
     let remote = Arc::new(crate::workflows::remote::Hub::default());
     let permissions = Arc::new(
         Permissions::new(
@@ -256,13 +260,20 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             rules: rules.clone(),
         },
     );
+    let browser_path = crate::commands::workflows::browser_path(&settings);
+    let interactive_browser = Arc::new(crate::tools::browser::interactive::BrowserManager::new(
+        settings.data_dir.clone(),
+        browser_path.clone(),
+        input.is_some() && !settings.one_shot,
+    ));
     let workflow_tools = Arc::new(crate::tools::workflow_tools::WorkflowTools {
         inner: gates.tools.clone(),
         root: settings.cwd.clone(),
         workspace: workspace.clone(),
         authorizer: authorizer.clone(),
         web: tools.web.clone(),
-        browser_path: crate::commands::workflows::browser_path(&settings),
+        browser_path,
+        interactive_browser: interactive_browser.clone(),
     });
     let models = crate::commands::agents::catalog(&settings, router.clone());
     let agents = crate::commands::agents::hub(
@@ -413,6 +424,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         diagnostics,
         remote,
         remote_server: None,
+        browser: interactive_browser,
         sessions,
         models: crate::commands::model::ModelState {
             router,
@@ -717,6 +729,8 @@ pub(crate) struct Application {
     /// Remote supervision state, shared with the authorizer and the steer hook.
     pub(crate) remote: Arc<crate::workflows::remote::Hub>,
     pub(crate) remote_server: Option<crate::workflows::remote::Server>,
+    /// Session-scoped interactive browser shared between the `browser` tool and `/browser`.
+    pub(crate) browser: Arc<crate::tools::browser::interactive::BrowserManager>,
     pub(crate) sessions: Arc<crate::commands::sessions::Services>,
     pub(crate) agents: Arc<crate::agents::subagent::AgentHub>,
     pub(crate) models: crate::commands::model::ModelState,
@@ -925,6 +939,7 @@ impl Application {
         })
         .and_then(|r| r);
         let mcp = self.tools.mcp.close(None, None).await;
+        self.browser.shutdown().await;
         // Background shell commands belong to the session.
         self.stop_background("stopped: the session ended", "会话结束")
             .await;

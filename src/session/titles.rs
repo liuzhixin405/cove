@@ -105,15 +105,20 @@ impl Titler {
         if sessions.is_empty() {
             return;
         }
-        let (provider, listener, last) = (
+        let (provider, listener, last, cancel) = (
             self.provider.clone(),
             self.listener.clone(),
             self.last.clone(),
+            self.work.token(),
         );
         self.work.spawn(async move {
             for session in sessions {
+                if cancel.is_cancelled() {
+                    break;
+                }
                 let id = session.id.clone();
-                let outcome = generate(provider.clone(), prompt(&session)).await;
+                let outcome =
+                    generate(provider.clone(), prompt(&session), cancel.child_token()).await;
                 let title = match outcome {
                     Ok(title) => title,
                     Err(err) => {
@@ -248,13 +253,17 @@ pub fn clean(reply: &str) -> Option<String> {
     Some(title)
 }
 
-async fn generate(provider: Arc<dyn Provider>, prompt: String) -> Result<String, String> {
+async fn generate(
+    provider: Arc<dyn Provider>,
+    prompt: String,
+    cancel: CancellationToken,
+) -> Result<String, String> {
     use crate::model::oneshot::{call, require_text, text_request};
     let response = call(
         &*provider,
         text_request(SYSTEM, prompt, 200),
         TIMEOUT,
-        CancellationToken::new(),
+        cancel,
     )
     .await
     .map_err(|err| err.to_string())?;
@@ -283,8 +292,9 @@ impl TurnHook for Titler {
             );
             let id = session.id.clone();
             let prompt = prompt(session);
+            let cancel = self.work.token().child_token();
             self.work.spawn(async move {
-                let outcome = generate(provider, prompt).await;
+                let outcome = generate(provider, prompt, cancel).await;
                 let note = match &outcome {
                     Ok(title) => format!("{} 第 {turns} 轮后：{title}", &id[..id.len().min(8)]),
                     Err(err) => format!("{} 第 {turns} 轮后失败：{err}", &id[..id.len().min(8)]),

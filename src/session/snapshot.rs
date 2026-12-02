@@ -1520,6 +1520,10 @@ mod tests {
         assert!(mutating("agent", &serde_json::json!({"prompt":"look"})));
         assert!(mutating("agent", &serde_json::json!({"type":"general"})));
         assert!(mutating("agent", &serde_json::json!({"mode":"write"})));
+        // A file-changing MCP call can be undone; an unknown tool is assumed to change files.
+        assert!(mutating("mcp", &serde_json::json!({"action":"call"})));
+        assert!(!mutating("mcp", &serde_json::json!({"action":"list"})));
+        assert!(mutating("some_future_tool", &serde_json::json!({})));
     }
 
     #[tokio::test]

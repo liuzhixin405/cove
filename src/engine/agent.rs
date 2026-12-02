@@ -306,6 +306,11 @@ fn is_sticky_failure_tool(name: &str, input: &serde_json::Value) -> bool {
             && !crate::safety::permission::classify::may_rewrite_sources(command, dialect);
         return !healable;
     }
+    // A failed MCP call is a probe that later rounds can heal, even though a call that
+    // succeeds gets a snapshot first.
+    if name == "mcp" {
+        return false;
+    }
     crate::tools::meta::needs_snapshot(name, input)
 }
 
@@ -3209,6 +3214,7 @@ impl Agent {
              Reply in the language the user writes in, including short notes between tool calls. \
              When you answer a question about this repository's code without changing files, back each key conclusion inline with a `path:line` \
              (or `path:start-end`) reference to code you read in this session; no separate sources section. \
+             Write each path in full as the workspace-relative path it has, never shortened with `...` or `…`. \
              Behaviour and configured values come from the code or config that runs, not from docs or comments; say so when they disagree, and say when something is inferred. \
              When finished, summarize actual changes and evidence briefly.",
         );

@@ -8,8 +8,9 @@
 //! downloads denied. The browser runs in a throwaway profile inside the process
 //! tree guard and is killed when the session ends.
 //!
-//! Residual risk: the address check resolves the host itself, so a DNS answer
-//! that changes between the check and Chrome's own lookup is not covered.
+//! Connections to host names go through a local proxy ([`proxy`]) that resolves the
+//! name once, checks every address and connects to one that passed, so a DNS answer
+//! that changes after the Fetch check gets nowhere.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -34,6 +35,10 @@ use crate::{
     domain::{Error, Result},
     process::ManagedChild,
 };
+
+pub mod ax;
+pub mod interactive;
+mod proxy;
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -88,9 +93,18 @@ fn address_allowed(ip: IpAddr, reach: Reach) -> bool {
 
 /// `Ok(())` when a page request may proceed; `Err(reason)` otherwise.
 pub async fn request_allowed(raw: &str, reach: Reach) -> std::result::Result<(), String> {
+    request_addresses(raw, reach).await.map(|_| ())
+}
+
+/// [`request_allowed`] with the addresses the host was resolved to (empty for schemes
+/// that reach no host, such as `data:`).
+pub async fn request_addresses(
+    raw: &str,
+    reach: Reach,
+) -> std::result::Result<Vec<IpAddr>, String> {
     let url = Url::parse(raw.trim()).map_err(|_| "unparsable URL".to_owned())?;
     match url.scheme() {
-        "data" | "blob" | "about" => return Ok(()),
+        "data" | "blob" | "about" => return Ok(Vec::new()),
         "http" | "https" | "ws" | "wss" => {}
         other => return Err(format!("scheme {other}: is not allowed")),
     }
@@ -125,22 +139,98 @@ pub async fn request_allowed(raw: &str, reach: Reach) -> std::result::Result<(),
             url.host_str().unwrap_or("host")
         ));
     }
-    Ok(())
+    Ok(addresses)
+}
+
+/// Whether every address `raw`'s host stands for is loopback (`localhost`, `127.0.0.0/8`,
+/// `::1`, or a name resolving only to those); `false` when unknown.
+pub async fn loopback_only(raw: &str) -> bool {
+    let Ok(url) = Url::parse(raw.trim()) else {
+        return false;
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(url::Host::Domain(domain)) => {
+            let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+            if domain == "localhost" || domain.ends_with(".localhost") {
+                return true;
+            }
+            let Ok(Ok(addresses)) = tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::lookup_host((domain.as_str(), port)),
+            )
+            .await
+            else {
+                return false;
+            };
+            let addresses: Vec<IpAddr> = addresses.map(|address| address.ip()).collect();
+            !addresses.is_empty() && addresses.iter().all(IpAddr::is_loopback)
+        }
+        None => false,
+    }
+}
+
+/// WebSocket URL patterns blocked in interactive browser sessions so public pages
+/// cannot probe private LAN or (unless `PublicAndLoopback`) loopback WebSocket services.
+pub fn blocked_ws_urls(reach: Reach) -> Vec<String> {
+    let mut patterns: Vec<String> = [
+        "ws://10.*",
+        "wss://10.*",
+        "ws://192.168.*",
+        "wss://192.168.*",
+        "ws://169.254.*",
+        "wss://169.254.*",
+        "ws://[fe80:*",
+        "wss://[fe80:*",
+        "ws://[fc*",
+        "wss://[fc*",
+        "ws://[fd*",
+        "wss://[fd*",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    for second in 16..=31 {
+        patterns.push(format!("ws://172.{second}.*"));
+        patterns.push(format!("wss://172.{second}.*"));
+    }
+    if reach == Reach::PublicOnly {
+        for local in [
+            "ws://localhost*",
+            "wss://localhost*",
+            "ws://*.localhost*",
+            "wss://*.localhost*",
+            "ws://127.*",
+            "wss://127.*",
+            "ws://0.0.0.0*",
+            "wss://0.0.0.0*",
+            "ws://[::1]*",
+            "wss://[::1]*",
+            "ws://[::]*",
+            "wss://[::]*",
+        ] {
+            patterns.push(local.to_owned());
+        }
+    }
+    patterns
 }
 
 type Sink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 type Pending = Mutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>;
 
 /// Minimal CDP connection: numbered calls with replies, events to a channel.
-struct Cdp {
+pub(super) struct Cdp {
     sink: tokio::sync::Mutex<Sink>,
     pending: Arc<Pending>,
     next: AtomicU64,
+    closed: Arc<AtomicBool>,
     reader: tokio::task::JoinHandle<()>,
 }
 
 impl Cdp {
-    async fn connect(
+    pub(super) async fn connect(
         url: &str,
     ) -> Result<(Arc<Self>, tokio::sync::mpsc::UnboundedReceiver<Value>)> {
         let (socket, _) = tokio::time::timeout(
@@ -152,8 +242,10 @@ impl Cdp {
         .map_err(|err| Error::Tool(format!("browser DevTools connection failed: {err}")))?;
         let (sink, mut stream) = socket.split();
         let pending: Arc<Pending> = Arc::default();
+        let closed = Arc::new(AtomicBool::new(false));
         let (events, receiver) = tokio::sync::mpsc::unbounded_channel();
         let replies = pending.clone();
+        let reader_closed = closed.clone();
         let reader = tokio::spawn(async move {
             while let Some(Ok(message)) = stream.next().await {
                 let Message::Text(text) = message else {
@@ -182,6 +274,7 @@ impl Cdp {
                     }
                 }
             }
+            reader_closed.store(true, Ordering::Relaxed);
             if let Ok(mut map) = replies.lock() {
                 map.clear();
             }
@@ -191,13 +284,23 @@ impl Cdp {
                 sink: tokio::sync::Mutex::new(sink),
                 pending,
                 next: AtomicU64::new(1),
+                closed,
                 reader,
             }),
             receiver,
         ))
     }
 
-    async fn call(&self, method: &str, params: Value, session: Option<&str>) -> Result<Value> {
+    pub(super) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+
+    pub(super) async fn call(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> Result<Value> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut message = json!({"id": id, "method": method, "params": params});
         if let Some(session) = session {
@@ -208,6 +311,23 @@ impl Cdp {
             .lock()
             .map_err(|_| Error::Tool("CDP state poisoned".into()))?
             .insert(id, sender);
+        // Removes the entry however this call ends: an error, a timeout, or being dropped
+        // (cancelled) before the reply.
+        struct Waiting<'a> {
+            map: &'a Pending,
+            id: u64,
+        }
+        impl Drop for Waiting<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut map) = self.map.lock() {
+                    map.remove(&self.id);
+                }
+            }
+        }
+        let _waiting = Waiting {
+            map: &self.pending,
+            id,
+        };
         self.sink
             .lock()
             .await
@@ -218,12 +338,7 @@ impl Cdp {
             Ok(Ok(Ok(value))) => Ok(value),
             Ok(Ok(Err(message))) => Err(Error::Tool(format!("{method}: {message}"))),
             Ok(Err(_)) => Err(Error::Tool("browser connection closed".into())),
-            Err(_) => {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&id);
-                }
-                Err(Error::Tool(format!("{method} timed out")))
-            }
+            Err(_) => Err(Error::Tool(format!("{method} timed out"))),
         }
     }
 }
@@ -244,6 +359,8 @@ pub struct Guard {
     /// Browser context whose refusals are counted (the page under test);
     /// refusals of other targets (built-in components) are blocked silently.
     focus: Mutex<Option<String>>,
+    /// Browser context of each attached target, by target id (a page's or out-of-process
+    /// frame's id is also its frame id).
     contexts: Mutex<HashMap<String, String>>,
 }
 
@@ -269,18 +386,27 @@ impl Guard {
         self.reasons.lock().map(|r| r.clone()).unwrap_or_default()
     }
 
-    fn counts(&self, session: Option<&str>) -> bool {
-        let focus = self.focus.lock().ok().and_then(|focus| focus.clone());
-        let context = session.and_then(|session| {
+    pub(super) fn document_blocked(&self) -> bool {
+        self.document_blocked.load(Ordering::Relaxed)
+    }
+
+    /// Whether a refusal for a request made in `frame` counts. Requests pause browser-wide,
+    /// so only the frame is known: a frame that is another context's target is silent;
+    /// one that is no target (a same-process subframe of the page) counts.
+    pub(super) fn counts(&self, frame: Option<&str>) -> bool {
+        let Some(focus) = self.focus.lock().ok().and_then(|focus| focus.clone()) else {
+            return true;
+        };
+        let context = frame.and_then(|frame| {
             self.contexts
                 .lock()
                 .ok()
-                .and_then(|map| map.get(session).cloned())
+                .and_then(|map| map.get(frame).cloned())
         });
-        focus.is_none() || focus == context
+        context.is_none_or(|context| context == focus)
     }
 
-    fn note(&self, reason: String, document: bool) {
+    pub(super) fn note(&self, reason: String, document: bool) {
         self.blocked.fetch_add(1, Ordering::Relaxed);
         if document {
             self.document_blocked.store(true, Ordering::Relaxed);
@@ -296,6 +422,16 @@ impl Guard {
     }
 }
 
+pub(super) fn push_task(
+    tasks: &Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    handle: tokio::task::JoinHandle<()>,
+) {
+    if let Ok(mut list) = tasks.lock() {
+        list.retain(|existing| !existing.is_finished());
+        list.push(handle);
+    }
+}
+
 /// A running headless browser with the request guard attached to every target.
 pub struct Browser {
     cdp: Arc<Cdp>,
@@ -306,6 +442,7 @@ pub struct Browser {
     interceptor: tokio::task::JoinHandle<()>,
     /// Per-request / per-target tasks spawned by the interceptor, aborted on close.
     tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    _proxy: proxy::Proxy,
 }
 
 pub struct Page<'a> {
@@ -321,6 +458,8 @@ impl Browser {
         cancel: &CancellationToken,
     ) -> Result<Self> {
         let profile = tempfile::Builder::new().prefix("cove-browser-").tempdir()?;
+        let proxy =
+            proxy::Proxy::start(Arc::new(move |_: &str, ip| address_allowed(ip, reach))).await?;
         let args: Vec<String> = [
             "--headless=new",
             "--remote-debugging-port=0",
@@ -340,6 +479,7 @@ impl Browser {
         .into_iter()
         .map(String::from)
         .chain([
+            proxy.arg(),
             format!(
                 "--user-data-dir={}",
                 crate::paths::plain(profile.path()).to_string_lossy()
@@ -422,19 +562,17 @@ impl Browser {
                                     .and_then(Value::as_str),
                                 guard.contexts.lock(),
                             ) {
-                                map.insert(child.clone(), context.to_owned());
+                                map.insert(target.clone(), context.to_owned());
                             }
                             let cdp = cdp.clone();
                             let sessions = sessions.clone();
                             let handle = tokio::spawn(async move {
-                                attach(&cdp, &child, &kind, &target).await;
+                                attach(&cdp, &child, &kind).await;
                                 if let Ok(mut map) = sessions.lock() {
                                     map.insert(target, child);
                                 }
                             });
-                            if let Ok(mut list) = tasks.lock() {
-                                list.push(handle);
-                            }
+                            push_task(&tasks, handle);
                         }
                         "Fetch.requestPaused" => {
                             let cdp = cdp.clone();
@@ -451,6 +589,7 @@ impl Browser {
                                     .unwrap_or("");
                                 let document = params.get("resourceType").and_then(Value::as_str)
                                     == Some("Document");
+                                let frame = params.get("frameId").and_then(Value::as_str);
                                 let session = session.as_deref();
                                 match request_allowed(url, reach).await {
                                     Ok(()) => {
@@ -463,7 +602,7 @@ impl Browser {
                                             .await;
                                     }
                                     Err(reason) => {
-                                        if guard.counts(session) {
+                                        if guard.counts(frame) {
                                             guard.note(reason, document);
                                         }
                                         let _ = cdp
@@ -476,9 +615,7 @@ impl Browser {
                                     }
                                 }
                             });
-                            if let Ok(mut list) = tasks.lock() {
-                                list.push(handle);
-                            }
+                            push_task(&tasks, handle);
                         }
                         _ => {}
                     }
@@ -493,7 +630,19 @@ impl Browser {
             guard,
             interceptor,
             tasks,
+            _proxy: proxy,
         };
+        // Browser-wide interception, before any target is attached: a per-target
+        // `Fetch.enable` lands after an out-of-process frame's first requests, which then
+        // go out unchecked.
+        browser
+            .cdp
+            .call(
+                "Fetch.enable",
+                json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
+                None,
+            )
+            .await?;
         browser
             .cdp
             .call(
@@ -591,23 +740,21 @@ impl Browser {
     }
 }
 
-/// Fetch interception, WebSocket blocking and nested auto-attach for a new target,
-/// then lets it run. A page or frame whose interception fails is closed.
-async fn attach(cdp: &Cdp, session: &str, kind: &str, target: &str) {
-    let fetch = cdp
-        .call(
-            "Fetch.enable",
-            json!({"patterns": [{"urlPattern": "*", "requestStage": "Request"}]}),
-            Some(session),
-        )
-        .await;
-    if matches!(kind, "page" | "iframe") {
-        if fetch.is_err() {
-            let _ = cdp
-                .call("Target.closeTarget", json!({"targetId": target}), None)
-                .await;
-            return;
+impl Drop for Browser {
+    fn drop(&mut self) {
+        self.interceptor.abort();
+        if let Ok(mut list) = self.tasks.lock() {
+            for task in list.drain(..) {
+                task.abort();
+            }
         }
+    }
+}
+
+/// WebSocket blocking and nested auto-attach for a new target, then lets it run. Requests
+/// are intercepted browser-wide (see [`Browser::launch`]).
+async fn attach(cdp: &Cdp, session: &str, kind: &str) {
+    if matches!(kind, "page" | "iframe") {
         let _ = cdp.call("Network.enable", json!({}), Some(session)).await;
         let _ = cdp
             .call(

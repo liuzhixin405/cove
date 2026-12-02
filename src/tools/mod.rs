@@ -68,6 +68,26 @@ pub const OVERLAY_SHELL_REFUSED: &str =
 /// Appended to an overlay sub-task's shell results.
 const OVERLAY_SHELL_NOTE: &str = "[note: this ran in the main workspace, which does not have this sub-task's overlay changes; use read, grep or glob to see your own changes]";
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
+pub(crate) const REMOTE_PATH_REFUSED: &str = "network (UNC) and device paths outside the workspace are not opened by file tools; use the shell (it asks for approval) if you need them";
+
+/// A network share (`\\server\share`, `\\?\UNC\…`) or device/object-namespace path
+/// (`\\.\…`, `\\?\GLOBALROOT\…`) outside `root`: resolving it contacts another machine or
+/// a device before any approval. `\\?\C:\…` is an ordinary drive path.
+pub(crate) fn remote_outside(root: &Path, input: &Path) -> bool {
+    matches!(
+        input.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(
+            prefix.kind(),
+            std::path::Prefix::UNC(..)
+                | std::path::Prefix::VerbatimUNC(..)
+                | std::path::Prefix::DeviceNS(..)
+                | std::path::Prefix::Verbatim(..)
+        )
+    ) && !crate::paths::key(input).starts_with(&format!(
+        "{}/",
+        crate::paths::key(root).trim_end_matches('/')
+    ))
+}
 
 /// A JSON value as tool-result text, pretty-printed and bounded.
 pub fn json_output(value: Value) -> Result<String> {
@@ -582,6 +602,12 @@ impl LocalTools {
         }
     }
 
+    /// A network (UNC) or device path that does not lie in the workspace: touching it
+    /// contacts another machine before any approval.
+    fn remote_outside(&self, input: &Path) -> bool {
+        remote_outside(&self.root, input)
+    }
+
     fn resolve_on_disk(&self, path: &Path, new: bool) -> Result<PathBuf> {
         if path.as_os_str().is_empty()
             || path.components().any(|c| matches!(c, Component::ParentDir))
@@ -589,6 +615,9 @@ impl LocalTools {
             return Err(Error::Tool(
                 "empty paths and parent traversal are not allowed".into(),
             ));
+        }
+        if self.remote_outside(path) {
+            return Err(Error::Tool(REMOTE_PATH_REFUSED.into()));
         }
         #[cfg(windows)]
         if path
@@ -726,6 +755,11 @@ impl LocalTools {
                 "drive-relative paths are not allowed; use an absolute or workspace-relative path"
                     .into(),
             ));
+        }
+        // Resolving `\\server\share\…` contacts the server (and may hand it Windows
+        // credentials) before anyone approved reading there.
+        if self.remote_outside(&input) {
+            return Err(Error::Tool(REMOTE_PATH_REFUSED.into()));
         }
         let mut candidate = if input.is_absolute() {
             PathBuf::new()
@@ -2042,6 +2076,22 @@ mod tests {
             crate::paths::key(&missing_sib),
             crate::paths::key(&sibling.join("missing.txt"))
         );
+
+        // A network share is refused before anything contacts it (TEST-NET address).
+        if cfg!(windows) {
+            for remote in [
+                r"\\192.0.2.1\share\x.txt",
+                r"\\?\UNC\192.0.2.1\share\x.txt",
+                r"\\?\GLOBALROOT\Device\Mup\192.0.2.1\share\x.txt",
+                r"\\.\pipe\x",
+            ] {
+                let refused = tools.resolve_read(Path::new(remote), true);
+                assert!(
+                    matches!(&refused, Err(Error::Tool(msg)) if msg.contains("UNC")),
+                    "{remote}: {refused:?}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

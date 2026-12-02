@@ -11,7 +11,6 @@ use crossterm::{
 };
 use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
-use unicode_width::UnicodeWidthChar;
 
 use crate::{
     app::{completion::Completer, console},
@@ -168,7 +167,7 @@ fn read_answer(prompt: &str, cancel: &CancellationToken, masked: bool) -> Result
                         let width = if masked {
                             1
                         } else {
-                            last.width().unwrap_or(0) as u16
+                            crate::text::char_width(last) as u16
                         };
                         if width > 0 {
                             output

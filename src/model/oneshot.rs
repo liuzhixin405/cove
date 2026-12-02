@@ -106,6 +106,7 @@ pub async fn call(
 pub struct Background {
     claimed: Mutex<HashSet<String>>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    cancel: CancellationToken,
 }
 
 impl Background {
@@ -114,6 +115,12 @@ impl Background {
         self.claimed
             .lock()
             .is_ok_and(|mut claimed| claimed.insert(key.into()))
+    }
+
+    /// The token work spawned here should stop on: [`Background::wait`] cancels it when
+    /// the work outlives its limit.
+    pub fn token(&self) -> CancellationToken {
+        self.cancel.clone()
     }
 
     /// Runs `work` in the background.
@@ -125,7 +132,10 @@ impl Background {
         }
     }
 
-    /// Lets running work finish, waiting at most `limit`; remaining tasks are aborted.
+    /// Lets running work finish, waiting at most `limit`; then cancels what remains (the
+    /// request stops at the provider and the work ends in order) and aborts whatever has
+    /// not ended 2 seconds later. A request cancelled before its reply finished reports no
+    /// usage, so its spend is not in the ledger.
     pub async fn wait(&self, limit: Duration) {
         let tasks: Vec<_> = self
             .tasks
@@ -141,10 +151,16 @@ impl Background {
             .collect();
         let mut all = futures_util::future::join_all(tasks);
         if tokio::time::timeout(limit, &mut all).await.is_err() {
-            for handle in abort_handles {
-                handle.abort();
+            self.cancel.cancel();
+            if tokio::time::timeout(Duration::from_secs(2), &mut all)
+                .await
+                .is_err()
+            {
+                for handle in abort_handles {
+                    handle.abort();
+                }
+                let _ = all.await;
             }
-            let _ = all.await;
         }
     }
 }
@@ -244,13 +260,22 @@ mod tests {
         background.wait(Duration::from_secs(5)).await;
         assert!(done.load(std::sync::atomic::Ordering::SeqCst));
         // A limit bounds the wait even when one task finishes quickly and another hangs
-        // (regression test: must never double-poll a completed JoinHandle).
+        // (regression test: must never double-poll a completed JoinHandle). Work that
+        // listens to the token is cancelled first; work that ignores it is aborted.
         background.spawn(async {
             tokio::time::sleep(Duration::from_millis(5)).await;
+        });
+        let token = background.token();
+        let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = stopped.clone();
+        background.spawn(async move {
+            token.cancelled().await;
+            seen.store(true, std::sync::atomic::Ordering::SeqCst);
         });
         background.spawn(std::future::pending());
         let started = std::time::Instant::now();
         background.wait(Duration::from_millis(50)).await;
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(stopped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 }

@@ -125,6 +125,12 @@ fn marker(verdict: &cite::Verdict) -> Option<String> {
         cite::Verdict::Missing => "[未核实：文件不存在]".into(),
         cite::Verdict::OutOfRange { lines } => format!("[未核实：超出文件行数 {lines}]"),
         cite::Verdict::Ambiguous => "[未核实：有多个同名文件，无法确定是哪一个]".into(),
+        cite::Verdict::Elided { .. } => "[未核实：路径被省略，无法定位]".into(),
+        // The parent can find it by the full path.
+        cite::Verdict::Expanded { file, inner } => match marker(inner) {
+            Some(mark) => format!("{mark}（即 {file}）"),
+            None => format!("[路径被省略：即 {file}]"),
+        },
         cite::Verdict::Mismatch { .. } | cite::Verdict::Unverified => {
             "[未核实：不在工作区内或无法读取]".into()
         }
@@ -173,7 +179,10 @@ pub fn annotate(root: &Path, text: &str, required: bool) -> (String, Option<Stri
         let Some(mark) = marker(&verdict) else {
             continue;
         };
-        invalid += 1;
+        // An elided path that checks out is annotated with its full path, not invalid.
+        if marker(verdict.settled()).is_some() {
+            invalid += 1;
+        }
         let end = text[citation.span.end..]
             .find('\n')
             .map_or(text.len(), |at| citation.span.end + at);

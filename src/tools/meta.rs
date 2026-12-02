@@ -250,7 +250,7 @@ pub const REGISTRY: &[ToolMeta] = &[
     ToolMeta {
         name: "mcp",
         effect: EffectClass::Conditional {
-            snapshot: never,
+            snapshot: mcp_mutates,
             invalidates_checks: mcp_mutates,
         },
         loop_exempt: false,
@@ -565,7 +565,8 @@ pub fn needs_snapshot(name: &str, input: &Value) -> bool {
         Some(EffectClass::ReadOnly | EffectClass::SessionOnly) => false,
         Some(EffectClass::Mutating) => true,
         Some(EffectClass::Conditional { snapshot, .. }) => snapshot(input),
-        None => false,
+        // Like `invalidates_checks`: an unknown tool may change files.
+        None => true,
     }
 }
 

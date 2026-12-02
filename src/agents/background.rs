@@ -202,10 +202,7 @@ impl Authorizer for BackgroundAuthorizer {
             match decision {
                 Decision::Allow => Ok(()),
                 Decision::Deny(reason) => {
-                    if self.mode != Mode::Plan
-                        || reason.starts_with("blocked")
-                        || reason.contains("policy")
-                    {
+                    if crate::safety::permission::counts_as_refusal(self.mode, &reason) {
                         refuse();
                     }
                     Err(Error::Denied(format!("{description}: {reason}")))

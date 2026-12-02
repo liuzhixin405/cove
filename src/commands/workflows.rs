@@ -29,7 +29,8 @@ use crate::{
 
 pub(crate) const HELP: &str = "/race [<需求>]  一个需求两个方案：主模型和快速模型各在独立的 worktree 里实现，用同一组命令验证，选一个应用；不带参数查看最近一次\n\
 /changes [list|show <id>|diff <id>|export <id> <out>|apply <id> [confirm]|review <id> accepted|rejected|impact [turn|<git 区间>]|verify-browser <workflow.json> [--allow-local]|verify-browser results]  可审查的补丁：竞速方案和当前任务；impact 列出改动符号在其他文件的使用和有没有测试引用\n\
-/remote start [--bind 127.0.0.1:0] [--token-file <path>] [--allow-lan --tls-cert <pem> --tls-key <pem>] | status | stop  远程监督服务";
+/remote start [--bind 127.0.0.1:0] [--token-file <path>] [--allow-lan --tls-cert <pem> --tls-key <pem>] | status | stop  远程监督服务\n\
+/browser [status|open <url> [--allow-local]|close|clear-profile]  交互式浏览器：可见窗口人机接力、查看标签页、关闭或清空登录态";
 
 /// `/changes impact` prints at most this many lines of the list (30 with its title
 /// and timing).
@@ -310,7 +311,7 @@ async fn changes_command(app: &mut Application, args: &[&str]) -> Result<()> {
             if allow_local {
                 app.authorizer
                     .authorize(
-                        Effect::Network("browser verification with loopback access".into()),
+                        Effect::Network("browser_local verification with loopback access".into()),
                         cancel.clone(),
                     )
                     .await?;
@@ -490,6 +491,130 @@ async fn remote_command(app: &mut Application, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+async fn browser_command(app: &mut Application, args: &[&str]) -> Result<()> {
+    use crate::tools::browser::interactive::OpenOptions;
+    match args {
+        [] | ["status"] => {
+            let status = app.browser.status().await;
+            let state = if status.running {
+                "运行中"
+            } else {
+                "未启动"
+            };
+            let window = if status.headed {
+                "可见窗口"
+            } else {
+                "无头模式"
+            };
+            let reach = if status.allow_local {
+                "公网 + 本机回环（localhost）"
+            } else {
+                "仅公网"
+            };
+            let mut out = format!(
+                "交互浏览器：{state}（{window} · {reach}）\n登录态目录：{}（{}）\n",
+                crate::paths::display(&status.profile_dir),
+                status.profile_mode
+            );
+            if status.tabs.is_empty() {
+                out.push_str(
+                    "标签页：无（可用 /browser open <网址> 打开并登录，或直接在对话中让模型操作）\n",
+                );
+            } else {
+                out.push_str(&format!("标签页（{}）：\n", status.tabs.len()));
+                for tab in &status.tabs {
+                    let mark = if tab.active { "*" } else { " " };
+                    let title = crate::text::visible_row(&tab.title);
+                    let url = crate::text::visible_row(&tab.url);
+                    out.push_str(&format!("  {mark} {}  {title}  ({url})\n", tab.id));
+                }
+            }
+            print_text(&out, false)?;
+        }
+        ["open", rest @ ..] if !rest.is_empty() => {
+            let mut allow_local = false;
+            let mut url: Option<&str> = None;
+            for &part in rest {
+                if part == "--allow-local" {
+                    allow_local = true;
+                } else if url.is_none() && !part.starts_with('-') {
+                    url = Some(part);
+                } else {
+                    return Err(Error::Tool(
+                        "用法：/browser open <url> [--allow-local]".into(),
+                    ));
+                }
+            }
+            let Some(url) = url else {
+                return Err(Error::Tool(
+                    "用法：/browser open <url> [--allow-local]".into(),
+                ));
+            };
+            let url = crate::tools::browser::interactive::check_open_url(url, allow_local).await?;
+            let url = url.as_str();
+            let cancel = CancellationToken::new();
+            let effect_label = if allow_local {
+                format!("browser_local {url}")
+            } else {
+                format!("browser {url}")
+            };
+            app.authorizer
+                .authorize(Effect::Network(effect_label), cancel.clone())
+                .await?;
+            let new_tab = app.browser.has_live_session().await;
+            let _ = foreground(
+                app,
+                cancel.clone(),
+                app.browser.open(
+                    OpenOptions {
+                        url: url.to_owned(),
+                        allow_local,
+                        new_tab,
+                        ..Default::default()
+                    },
+                    &cancel,
+                ),
+            )
+            .await?;
+            let status = app.browser.status().await;
+            print_text(
+                &format!(
+                    "已在交互浏览器中打开 {}（共 {} 个标签页）。完成登录或验证后可直接吩咐模型继续操作。\n",
+                    crate::text::visible_row(url),
+                    status.tabs.len()
+                ),
+                false,
+            )?;
+        }
+        ["close"] => {
+            let note = app.browser.shutdown().await;
+            print_text(
+                "已关闭交互浏览器（保存的登录态未删除；如需清空用 /browser clear-profile）。\n",
+                false,
+            )?;
+            if let Some(err) = note {
+                print_text(
+                    &format!(
+                        "[warning] 浏览器进程没能确认退出：{}\n",
+                        crate::text::visible_row(&err)
+                    ),
+                    true,
+                )?;
+            }
+        }
+        ["clear-profile"] => {
+            let msg = app.browser.clear_profile().await?;
+            print_text(&format!("{msg}\n"), false)?;
+        }
+        _ => {
+            return Err(Error::Tool(
+                "用法：/browser [status|open <url> [--allow-local]|close|clear-profile]".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) async fn handle(
     app: &mut Application,
     line: &str,
@@ -499,6 +624,7 @@ pub(crate) async fn handle(
         Some("/changes") => changes_command(app, &args[1..]).await?,
         Some("/race") => race_command(app, line).await?,
         Some("/remote") => remote_command(app, &args[1..]).await?,
+        Some("/browser") => browser_command(app, &args[1..]).await?,
         _ => return Ok(None),
     }
     Ok(Some(false))

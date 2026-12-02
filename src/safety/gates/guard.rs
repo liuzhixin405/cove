@@ -57,6 +57,17 @@ fn failure_group<'a>(name: &'a str, input: &Value) -> &'a str {
 
 /// Tool plus the start of its main argument: `shell:cargo test --`, `edit:src/main.rs`.
 fn pattern(name: &str, input: &Value) -> String {
+    if name == "browser" {
+        let action = input
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let target = ["url", "ref", "selector", "key", "page"]
+            .iter()
+            .find_map(|key| input.get(key).and_then(Value::as_str))
+            .unwrap_or_default();
+        return format!("browser:{action}:{}", crate::text::head(target, 32));
+    }
     let main = ["command", "path", "pattern", "query", "url", "prompt"]
         .iter()
         .find_map(|key| input.get(key).and_then(Value::as_str))
@@ -106,6 +117,20 @@ struct State {
     output_counts: HashMap<u64, u32>,
     /// File-tool hints already given this task.
     hinted: HashSet<&'static str>,
+    /// `snapshot=` digest of the last browser result: a changing page is progress.
+    browser_digest: Option<String>,
+    /// How often each browser call was let off for changing the page.
+    browser_exempt: HashMap<u64, usize>,
+}
+
+/// Times one browser call may repeat because the page changed before it counts again.
+const BROWSER_EXEMPT: usize = 30;
+
+/// The `snapshot=<digest>` of a browser result, if it shows one.
+fn browser_snapshot_digest(content: &str) -> Option<String> {
+    let (_, rest) = content.split_once("snapshot=")?;
+    let digest: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
+    (!digest.is_empty()).then_some(digest)
 }
 
 #[derive(Default)]
@@ -345,6 +370,27 @@ impl TurnHook for ToolGuard {
                 }
             }
         }
+        if name == "browser"
+            && !output.failed
+            && let Some(digest) = browser_snapshot_digest(&output.content)
+        {
+            if state
+                .browser_digest
+                .as_ref()
+                .is_some_and(|last| *last != digest)
+            {
+                // The same action (scrolling, pressing Tab) keeps changing the page: progress,
+                // not a loop, up to a point (a clock or carousel changes the page by itself).
+                let exempted = state.browser_exempt.entry(sig.1).or_default();
+                *exempted += 1;
+                if *exempted <= BROWSER_EXEMPT {
+                    let repeated = pattern(name, input);
+                    state.calls.retain(|call| *call != sig.1);
+                    state.patterns.retain(|p| *p != repeated);
+                }
+            }
+            state.browser_digest = Some(digest);
+        }
         if name == "shell"
             && let Some(command) = input.get("command").and_then(Value::as_str)
         {
@@ -416,9 +462,10 @@ impl TurnHook for PolicyGuard {
         };
         match self.permissions.decide(&effect) {
             Decision::Deny(reason)
-                if self.permissions.mode() != crate::safety::permission::Mode::Plan
-                    || reason.starts_with("blocked")
-                    || reason.contains("policy") =>
+                if crate::safety::permission::counts_as_refusal(
+                    self.permissions.mode(),
+                    &reason,
+                ) =>
             {
                 self.permissions.note_refusal();
                 Some(format!(
@@ -615,6 +662,78 @@ mod tests {
             guard
                 .before_tool("shell", &json!({"command":"ls"}))
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn distinct_interactive_browser_steps_are_not_mistaken_for_a_loop() {
+        let guard = ToolGuard::default();
+        for step in 1..=14 {
+            let input = json!({"action": "click", "ref": format!("e{step}")});
+            assert_eq!(
+                guard.before_tool("browser", &input),
+                None,
+                "step {step} should not be blocked"
+            );
+            guard.tool_note(
+                "browser",
+                &input,
+                &output(
+                    &format!(
+                        "page=p1 snapshot=000000{step:02} mode=headed reach=public refs=12\nurl: https://example.com\n"
+                    ),
+                    false,
+                ),
+            );
+        }
+    }
+
+    #[test]
+    fn repeating_a_browser_action_that_changes_the_page_is_progress() {
+        let guard = ToolGuard::default();
+        let input = json!({"action": "scroll"});
+        for step in 0..20 {
+            assert_eq!(guard.before_tool("browser", &input), None, "step {step}");
+            guard.tool_note(
+                "browser",
+                &input,
+                &output(
+                    &format!("page=p1 snapshot={step:08x} mode=headed reach=public refs=3\n"),
+                    false,
+                ),
+            );
+        }
+        let stuck = ToolGuard::default();
+        let blocked = (0..20).any(|_| {
+            let blocked = stuck.before_tool("browser", &input).is_some();
+            stuck.tool_note(
+                "browser",
+                &input,
+                &output(
+                    "page=p1 snapshot=0000abcd mode=headed reach=public refs=3\n",
+                    false,
+                ),
+            );
+            blocked
+        });
+        assert!(blocked, "an unchanged page must still count as a loop");
+        // A page that changes on its own (a clock) lets the call off only so often.
+        let clock = ToolGuard::default();
+        let blocked = (0..60).any(|step| {
+            let blocked = clock.before_tool("browser", &input).is_some();
+            clock.tool_note(
+                "browser",
+                &input,
+                &output(
+                    &format!("page=p1 snapshot={step:08x} mode=headed reach=public refs=3\n"),
+                    false,
+                ),
+            );
+            blocked
+        });
+        assert!(
+            blocked,
+            "a self-changing page must not exempt a call forever"
         );
     }
 

@@ -165,6 +165,42 @@ fn extension(path: &str) -> Option<String> {
     (!ext.is_empty()).then(|| ext.to_ascii_lowercase())
 }
 
+/// A path with part of it left out: `000008-...EN.md`, `src/…/mod.rs`. `..` is a
+/// directory, not an ellipsis.
+pub fn elided(path: &str) -> bool {
+    path.contains('…') || path.contains("...")
+}
+
+/// Whether the workspace key `key` fits the cited `fragments` (the cited key split at its
+/// ellipses): the first starts at a directory boundary (anywhere when empty), the rest
+/// follow in order and the last ends the path (anything when empty).
+fn fits(key: &str, fragments: &[&str]) -> bool {
+    let Some((first, rest)) = fragments.split_first() else {
+        return false;
+    };
+    let starts: Vec<usize> = if first.is_empty() {
+        vec![0]
+    } else {
+        std::iter::once(0)
+            .chain(key.match_indices('/').map(|(at, _)| at + 1))
+            .filter(|at| key[*at..].starts_with(first))
+            .collect()
+    };
+    starts.into_iter().any(|start| {
+        let mut at = start + first.len();
+        for (index, fragment) in rest.iter().enumerate() {
+            if index + 1 == rest.len() {
+                return key.len() >= at + fragment.len() && key[at..].ends_with(fragment);
+            }
+            match key[at..].find(fragment) {
+                Some(found) => at += found + fragment.len(),
+                None => return false,
+            }
+        }
+        true
+    })
+}
+
 fn line_number(text: &str) -> Option<usize> {
     if text.len() > 6 {
         return None;
@@ -252,10 +288,22 @@ pub fn parse(prose: &str, exts: &HashSet<String>) -> Vec<Citation> {
         .collect();
     let mut mentions: Vec<(Range<usize>, String)> = Vec::new();
     for found in PATH.find_iter(prose) {
-        let path = normalize(found.as_str());
+        // `000008-…EN.md`: the pattern stops at `…`; take the elided part with it. A `…`
+        // with no path before it is prose (`这些…README.md`), not part of the path.
+        let begin = prose[..found.start()]
+            .strip_suffix('…')
+            .map(|head| {
+                head.trim_end_matches(|c: char| {
+                    c.is_ascii_alphanumeric() || "_.@+$-/\\".contains(c)
+                })
+                .len()
+            })
+            .filter(|start| found.start() - start > '…'.len_utf8())
+            .unwrap_or(found.start());
+        let path = normalize(&prose[begin..found.end()]);
         let rest = &prose[found.end()..];
         if let Some((start, end, len)) = suffix(rest) {
-            let span = found.start()..found.end() + len;
+            let span = begin..found.end() + len;
             taken.push(span.clone());
             out.push(Citation {
                 path: path.clone(),
@@ -266,7 +314,7 @@ pub fn parse(prose: &str, exts: &HashSet<String>) -> Vec<Citation> {
             });
         }
         if extension(&path).is_some_and(|ext| exts.contains(&ext)) {
-            mentions.push((found.range(), path));
+            mentions.push((begin..found.end(), path));
         }
     }
     let scopes = Scopes::new(prose);
@@ -523,6 +571,24 @@ impl Files {
         found
     }
 
+    /// Workspace files an elided cited path (see [`elided`]) can mean, at most 6.
+    pub fn expand(&self, cited: &str) -> Vec<String> {
+        let Some(key) = self.relative_key(cited) else {
+            return Vec::new();
+        };
+        let key = key.replace('…', "...");
+        let fragments: Vec<&str> = key.split("...").collect();
+        if fragments.len() < 2 {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|entry| fits(&entry.key, &fragments))
+            .take(6)
+            .map(|entry| entry.rel.clone())
+            .collect()
+    }
+
     /// Whether a cited directory is in the workspace.
     pub fn resolve_dir(&self, cited: &str) -> bool {
         let Some(key) = self.relative_key(cited) else {
@@ -611,16 +677,45 @@ pub enum Verdict {
     },
     /// Several files match the path and none confirms the reference.
     Ambiguous,
+    /// An elided path (`000008-...EN.md`) that stands for exactly `file`, checked there.
+    Expanded {
+        file: String,
+        inner: Box<Verdict>,
+    },
+    /// An elided path that matches no single file (`matches`: the candidates, if any).
+    Elided {
+        matches: Vec<String>,
+    },
     /// Not checkable (outside the workspace, unreadable, an unknown kind of file).
     Unverified,
 }
 
 impl Verdict {
     pub fn failed(&self) -> bool {
+        match self {
+            Self::Missing
+            | Self::OutOfRange { .. }
+            | Self::Mismatch { .. }
+            | Self::Elided { .. } => true,
+            Self::Expanded { inner, .. } => inner.failed(),
+            _ => false,
+        }
+    }
+
+    /// The verdict on the file itself, past an elided path's expansion.
+    pub fn settled(&self) -> &Verdict {
+        match self {
+            Self::Expanded { inner, .. } => inner,
+            other => other,
+        }
+    }
+
+    /// Wrong beyond doubt: the answer is asked for again (see [`Analysis::needs_fix`]).
+    fn deterministic(&self) -> bool {
         matches!(
             self,
-            Self::Missing | Self::OutOfRange { .. } | Self::Mismatch { .. }
-        )
+            Self::Missing | Self::OutOfRange { .. } | Self::Elided { .. }
+        ) || matches!(self, Self::Expanded { inner, .. } if matches!(**inner, Self::OutOfRange { .. }))
     }
 }
 
@@ -682,6 +777,22 @@ fn locate(text: &FileText, anchors: &[Anchor], start: usize, end: usize) -> Verd
 /// checkout) is not reported missing.
 pub fn verify(files: &Files, citation: &Citation, anchors: &[Anchor], seen: &str) -> Verdict {
     let candidates = files.resolve(&citation.path);
+    if candidates.is_empty()
+        && elided(&citation.path)
+        && files.relative_key(&citation.path).is_some()
+    {
+        let matches = files.expand(&citation.path);
+        return match matches.as_slice() {
+            [file] => Verdict::Expanded {
+                file: file.clone(),
+                inner: Box::new(match files.text(file) {
+                    Some(text) => locate(&text, anchors, citation.start, citation.end),
+                    None => Verdict::Unverified,
+                }),
+            },
+            _ => Verdict::Elided { matches },
+        };
+    }
     if candidates.is_empty() {
         let name = citation
             .path
@@ -821,22 +932,23 @@ pub struct Analysis {
 
 impl Analysis {
     /// Deterministic citation errors that warrant asking the model to correct its answer:
-    /// only explicit file references (`!citation.bound`) whose file does not exist or whose
-    /// line number exceeds the file's total lines. Heuristic signals (`Mismatch`,
-    /// `missing_symbols`, `unread`, and bare line numbers bound across sentences) are kept in
-    /// `CitationStats` for diagnostics without triggering duplicate full-text re-answers.
+    /// only explicit file references (`!citation.bound`) whose file does not exist, whose
+    /// line number exceeds the file's total lines, or whose elided path (`a-...b.md`) names
+    /// no single file. Heuristic signals (`Mismatch`, `missing_symbols`, `unread`, and bare
+    /// line numbers bound across sentences) are kept in `CitationStats` for diagnostics
+    /// without triggering duplicate full-text re-answers.
     pub fn needs_fix(&self) -> bool {
-        self.results.iter().any(|(citation, verdict)| {
-            !citation.bound && matches!(verdict, Verdict::Missing | Verdict::OutOfRange { .. })
-        })
+        self.results
+            .iter()
+            .any(|(citation, verdict)| !citation.bound && verdict.deterministic())
     }
 
     pub fn stats(&self, nudged: bool) -> CitationStats {
         let count = |f: fn(&Verdict) -> bool| self.results.iter().filter(|(_, v)| f(v)).count();
         CitationStats {
             checked: self.results.len(),
-            passed: count(|v| *v == Verdict::Passed),
-            offset: count(|v| matches!(v, Verdict::Offset { .. })),
+            passed: count(|v| *v.settled() == Verdict::Passed),
+            offset: count(|v| matches!(v.settled(), Verdict::Offset { .. })),
             failed: count(Verdict::failed),
             missing_symbols: self.missing_symbols.len(),
             unread: self.unread,
@@ -914,7 +1026,10 @@ pub fn analyze(files: &Files, input: &Input) -> Analysis {
         + any_hit.iter().filter(|hit| **hit).count();
     let resolved: Vec<&Citation> = citations
         .iter()
-        .filter(|citation| !files.resolve(&citation.path).is_empty())
+        .filter(|citation| {
+            !files.resolve(&citation.path).is_empty()
+                || (elided(&citation.path) && !files.expand(&citation.path).is_empty())
+        })
         .collect();
     if resolved.is_empty() && found_anchors < 2 {
         return Analysis::default();
@@ -1027,6 +1142,21 @@ pub fn analyze(files: &Files, input: &Input) -> Analysis {
     }
 }
 
+/// `file:12` or `file:12-30` with a citation's lines.
+fn at_lines(file: &str, citation: &Citation) -> String {
+    if citation.start == citation.end {
+        format!("{file}:{}", citation.start)
+    } else {
+        format!("{file}:{}-{}", citation.start, citation.end)
+    }
+}
+
+/// Candidates of an elided path, for a message.
+fn candidates(matches: &[String]) -> String {
+    let shown: Vec<&str> = matches.iter().take(5).map(String::as_str).collect();
+    shown.join(", ")
+}
+
 /// The model-facing request to correct deterministic citation errors.
 pub fn nudge(analysis: &Analysis) -> String {
     let mut items = Vec::new();
@@ -1039,6 +1169,20 @@ pub fn nudge(analysis: &Analysis) -> String {
             Verdict::Missing => items.push(format!("- {label} — no such file in the workspace")),
             Verdict::OutOfRange { lines } => {
                 items.push(format!("- {label} — the file has {lines} lines"))
+            }
+            Verdict::Elided { matches } if matches.is_empty() => items.push(format!(
+                "- {label} — the path is shortened with an ellipsis and matches no file; write the full workspace-relative path and check that line"
+            )),
+            Verdict::Elided { matches } => items.push(format!(
+                "- {label} — the path is shortened with an ellipsis and matches several files ({}); write the full workspace-relative path and check that line",
+                candidates(matches)
+            )),
+            Verdict::Expanded { file, inner } => {
+                if let Verdict::OutOfRange { lines } = **inner {
+                    items.push(format!(
+                        "- {label} — the path is shortened; it is {file}, which has {lines} lines; write the full path and check that line"
+                    ));
+                }
             }
             _ => {}
         }
@@ -1066,6 +1210,14 @@ fn recheck_notice(analysis: &Analysis) -> String {
             Verdict::OutOfRange { lines } => {
                 Some(format!("{}（文件共 {lines} 行）", citation.label()))
             }
+            Verdict::Elided { .. } => Some(format!("{}（路径被省略，无法定位）", citation.label())),
+            Verdict::Expanded { file, inner } => match **inner {
+                Verdict::OutOfRange { lines } => Some(format!(
+                    "{}（即 {file}，文件共 {lines} 行）",
+                    citation.label()
+                )),
+                _ => None,
+            },
             _ => None,
         })
         .take(3)
@@ -1076,7 +1228,8 @@ fn recheck_notice(analysis: &Analysis) -> String {
     )
 }
 
-/// The user-facing notice for line offsets (no model call is spent on them).
+/// The user-facing notice for line offsets and elided paths that check out (no model call
+/// is spent on them).
 pub fn offset_notice(analysis: &Analysis) -> Option<String> {
     let lines: Vec<String> = analysis
         .results
@@ -1086,6 +1239,18 @@ pub fn offset_notice(analysis: &Analysis) -> Option<String> {
                 "[引用核实] {} → 实际在第 {line} 行",
                 citation.label()
             )),
+            Verdict::Expanded { file, inner } => match **inner {
+                Verdict::Offset { line, .. } => Some(format!(
+                    "[引用核实] {} 指 {file}，实际在第 {line} 行",
+                    citation.label()
+                )),
+                Verdict::OutOfRange { .. } => None,
+                _ => Some(format!(
+                    "[引用核实] {} 指 {}",
+                    citation.label(),
+                    at_lines(file, citation)
+                )),
+            },
             _ => None,
         })
         .take(MAX_OFFSET_NOTES)
@@ -1100,6 +1265,7 @@ pub fn failure_notice(analysis: &Analysis) -> String {
         .iter()
         .filter_map(|(citation, verdict)| {
             let label = citation.label();
+            let elided_note = |file: &str, what: String| format!("{label}（即 {file}，{what}）");
             match verdict {
                 Verdict::Missing => Some(format!("{label}（文件不存在）")),
                 Verdict::OutOfRange { lines } => Some(format!("{label}（文件只有 {lines} 行）")),
@@ -1108,6 +1274,20 @@ pub fn failure_notice(analysis: &Analysis) -> String {
                     crate::text::clip_chars(anchor, 60)
                 )),
                 Verdict::Offset { line, .. } => Some(format!("{label}（实际在第 {line} 行）")),
+                Verdict::Elided { .. } => Some(format!("{label}（路径被省略，无法定位）")),
+                Verdict::Expanded { file, inner } => match &**inner {
+                    Verdict::OutOfRange { lines } => {
+                        Some(elided_note(file, format!("文件只有 {lines} 行")))
+                    }
+                    Verdict::Mismatch { anchor } => Some(elided_note(
+                        file,
+                        format!("文件里没有 `{}`", crate::text::clip_chars(anchor, 60)),
+                    )),
+                    Verdict::Offset { line, .. } => {
+                        Some(elided_note(file, format!("实际在第 {line} 行")))
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         })
@@ -1674,6 +1854,98 @@ mod tests {
                 read,
             },
         )
+    }
+
+    /// The reply that cited `000008-...EN.md:81` right after the full Chinese path.
+    const ELIDED: &str = "\u{201c}鼓励 squash\u{201d}指的是 GitLab 项目设置里的一个选项。出处是 docs/adr/000008-branching-and-releases.ZH.md:71，英文版写作 \"squash encouraged\"（000008-...EN.md:81）。";
+
+    fn adrs(root: &Path, en_lines: usize) {
+        let body = |n: usize| (1..=n).map(|i| format!("line {i}\n")).collect::<String>();
+        write(
+            root,
+            "docs/adr/000008-branching-and-releases.ZH.md",
+            &body(90),
+        );
+        write(
+            root,
+            "docs/adr/000008-branching-and-releases.EN.md",
+            &body(en_lines),
+        );
+    }
+
+    #[test]
+    fn elided_paths_are_parsed_whole() {
+        assert_eq!(
+            cites("见 000008-...EN.md:81。"),
+            one("000008-...EN.md", 81, 81)
+        );
+        assert_eq!(cites("见 000008-…EN.md:81。"), one("000008-…EN.md", 81, 81));
+        assert_eq!(cites("见 src/…/mod.rs:3。"), one("src/…/mod.rs", 3, 3));
+        assert_eq!(cites("还有这些…README.md:3"), one("README.md", 3, 3));
+        assert!(elided("a-...b.md") && elided("…b.md") && !elided("../b.md"));
+        assert!(fits(
+            "docs/adr/000008-branching-and-releases.en.md",
+            &["000008-", "en.md"]
+        ));
+        assert!(!fits("docs/adr/x000008-a.en.md", &["000008-", "en.md"]));
+        assert!(!fits("docs/adr/000008-a.en.md.bak", &["000008-", "en.md"]));
+    }
+
+    #[test]
+    fn an_elided_path_naming_one_file_is_checked_there_without_a_reanswer() {
+        let (_dir, root) = fixture();
+        adrs(&root, 90);
+        let found = analysis(&root, ELIDED, true);
+        assert!(found.applies && !found.needs_fix(), "{:?}", found.results);
+        let notice = offset_notice(&found).unwrap();
+        assert!(
+            notice
+                .contains("000008-...EN.md:81 指 docs/adr/000008-branching-and-releases.EN.md:81"),
+            "{notice}"
+        );
+        assert_eq!(found.stats(false).passed, 2);
+
+        // The line is past the end of the file it stands for: answer again, naming it.
+        let (_dir, root) = fixture();
+        adrs(&root, 50);
+        let found = analysis(&root, ELIDED, true);
+        assert!(found.needs_fix());
+        let text = nudge(&found);
+        assert!(
+            text.contains("it is docs/adr/000008-branching-and-releases.EN.md, which has 50 lines"),
+            "{text}"
+        );
+        assert!(!text.contains("no such file"), "{text}");
+        assert!(recheck_notice(&found).contains("即 docs/adr/000008-branching-and-releases.EN.md"));
+    }
+
+    #[test]
+    fn an_elided_path_matching_none_or_several_files_is_reanswered() {
+        let (_dir, root) = fixture();
+        adrs(&root, 90);
+        write(&root, "docs/old/000008-legacy.EN.md", "x\n");
+        for (reply, expect) in [
+            (ELIDED, "matches several files"),
+            (
+                &ELIDED.replace("000008-...EN.md", "000009-...EN.md") as &str,
+                "matches no file",
+            ),
+        ] {
+            let found = analysis(&root, reply, true);
+            assert!(found.needs_fix(), "{reply}");
+            let text = nudge(&found);
+            assert!(text.contains(expect), "{text}");
+            assert!(!text.contains("no such file"), "{text}");
+            assert!(recheck_notice(&found).contains("路径被省略，无法定位"));
+        }
+        // A literally wrong path is still a missing file.
+        let found = analysis(
+            &root,
+            &ELIDED.replace("000008-...EN.md", "000008-branching.EN.md"),
+            true,
+        );
+        assert!(found.needs_fix());
+        assert!(nudge(&found).contains("no such file"));
     }
 
     /// The suspicious references that people confirmed correct,
