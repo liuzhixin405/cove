@@ -625,6 +625,16 @@ impl Jobs {
         Some(text)
     }
 
+    /// Background commands that ended and whose result the model has not had yet
+    /// (`take_finished` hands it over); nothing is marked.
+    pub fn undelivered(&self) -> usize {
+        self.shared
+            .lock()
+            .iter()
+            .filter(|entry| entry.background && !entry.running() && !entry.delivered)
+            .count()
+    }
+
     /// Background commands still running.
     pub fn running(&self) -> usize {
         self.shared
@@ -632,6 +642,24 @@ impl Jobs {
             .iter()
             .filter(|entry| entry.background && entry.running())
             .count()
+    }
+
+    /// The Alt+M panel's rows: one per background command still running, in the order
+    /// they started.
+    pub fn panel_rows(&self) -> Vec<String> {
+        self.shared
+            .lock()
+            .iter()
+            .filter(|entry| entry.background && entry.running())
+            .map(|entry| {
+                format!(
+                    "#{} 运行 {} · {}",
+                    entry.id,
+                    process::clock(entry.started.elapsed()),
+                    crate::text::clip_width(&crate::text::visible_row(&entry.command), 60)
+                )
+            })
+            .collect()
     }
 
     /// Background commands that ended since the last call: their results as one
@@ -866,7 +894,10 @@ mod tests {
         // Not stopped: it finishes on its own and says so once.
         until("the command", || dir.path().join("done.txt").exists()).await;
         until("its result", || jobs.waiting_status().is_none()).await;
+        // Ended, not handed over: an idle REPL wakes the model for it.
+        assert_eq!(jobs.undelivered(), 1);
         let finished = jobs.take_finished().unwrap();
+        assert_eq!(jobs.undelivered(), 0);
         let (notice, lines) = (finished.notice.unwrap(), finished.lines);
         assert_eq!(finished.results.len(), 1);
         assert_eq!(finished.results[0].0, 1);
@@ -1095,6 +1126,12 @@ mod tests {
             .unwrap();
         // A task ending does not stop a background start.
         assert!(jobs.stop_moved("ended").await.is_empty());
+        let rows = jobs.panel_rows();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert!(
+            rows[0].starts_with("#1 运行 ") && rows[0].contains("30"),
+            "{rows:?}"
+        );
         let counted = Arc::new(Mutex::new(Vec::new()));
         let seen = counted.clone();
         jobs.on_count(Arc::new(move |running| seen.lock().unwrap().push(running)));
@@ -1103,6 +1140,7 @@ mod tests {
         assert!(stopped[0].starts_with("#1 "), "{stopped:?}");
         assert_eq!(jobs.running(), 0);
         assert_eq!(counted.lock().unwrap().last(), Some(&0));
+        assert!(jobs.panel_rows().is_empty());
         assert!(jobs.take_finished().is_none());
     }
 

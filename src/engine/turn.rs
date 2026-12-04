@@ -44,6 +44,13 @@ pub trait TurnHook: Send + Sync {
     /// `output` reads like the result of a `shell` call that ran it to the end.
     fn background_finished(&self, _id: u32, _command: &str, _output: &ToolOutput) {}
 
+    /// Lines for the user about what `task_note` or `tool_note` just gave the model
+    /// (a background agent's report was handed over). Shown before the next model
+    /// call, in order with the tool results, not after the task.
+    fn delivered_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Called when the model ends without tool calls. `Some(message)` sends `message`
     /// back as a user notice and continues the task (empty reply, unfinished todo,
     /// done check). First `Some` wins. Hooks bound their own repeats.

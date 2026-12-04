@@ -443,6 +443,13 @@ impl Console {
         state.redraw();
     }
 
+    /// Nobody is in the middle of something on the input line: nothing typed or
+    /// attached, no question, picker, search or history reader open. Only then may
+    /// cove start a task by itself.
+    pub fn input_is_idle(&self) -> bool {
+        self.lock().input_is_idle()
+    }
+
     /// The running task's goal in its own words, shown first in the status row.
     pub fn set_goal(&self, goal: Option<String>) {
         let mut state = self.lock();
@@ -540,6 +547,21 @@ impl Console {
         state.flush();
     }
 
+    /// Which project this window works in: `place` is the directory name with the
+    /// branch (`cove (main)`), `path` the full directory. Shown on the row above the
+    /// input and in the window title; nothing is redrawn when neither changed.
+    pub fn set_place(&self, place: &str, path: &str) {
+        let mut state = self.lock();
+        if state.place == place && state.place_path == path {
+            return;
+        }
+        state.place = place.to_owned();
+        state.place_path = path.to_owned();
+        let title = state.window_text.clone();
+        state.window_title(&title);
+        state.redraw();
+    }
+
     /// Whether colors are used (`NO_COLOR` unset).
     pub fn color(&self) -> bool {
         !*NO_COLOR
@@ -555,11 +577,13 @@ impl Console {
         self.panel_wake.notified().await;
     }
 
-    /// New content for the open agent panel.
-    pub fn set_panel(&self, lines: Vec<String>) {
+    /// New content for the open agent panel: the sub-agent rows and the background
+    /// command rows.
+    pub fn set_panel(&self, lines: Vec<String>, jobs: Vec<String>) {
         let mut state = self.lock();
         if state.panel.is_some() {
             state.panel = Some(lines);
+            state.panel_jobs = jobs;
             state.redraw();
         }
     }
@@ -953,12 +977,21 @@ struct State {
     choices: Option<Choices>,
     /// The agent panel's lines while it is open.
     panel: Option<Vec<String>>,
+    /// The panel's rows for background shell commands still running.
+    panel_jobs: Vec<String>,
     /// The history panel or reader (`/continue`, `/resume`, `/turns`).
     history_view: Option<crate::app::history::HistoryView>,
     /// The session the window title shows, and whether the user named it (an AI
     /// title then never replaces the name there).
     window_session: String,
     window_named: bool,
+    /// The session title the window title shows last; kept so that a new `place`
+    /// can rewrite the window title without being told the title again.
+    window_text: String,
+    /// Which project this window works in, shown above the input and in the window
+    /// title: the directory name with the branch (`cove (main)`), and the full path.
+    place: String,
+    place_path: String,
     /// The reader holds the alternate screen; output waits in `deferred` meanwhile.
     alternate: bool,
     deferred: String,
@@ -1030,9 +1063,13 @@ impl State {
             attachments: Vec::new(),
             choices: None,
             panel: None,
+            panel_jobs: Vec::new(),
             history_view: None,
             window_session: String::new(),
             window_named: false,
+            window_text: String::new(),
+            place: String::new(),
+            place_path: String::new(),
             alternate: false,
             deferred: String::new(),
             resizing: None,
@@ -1350,12 +1387,8 @@ impl State {
         if !self.running {
             return;
         }
-        let title: String = title.chars().filter(|c| !c.is_control()).take(80).collect();
-        let shown = if title.trim().is_empty() {
-            "cove".to_owned()
-        } else {
-            format!("cove · {title}")
-        };
+        self.window_text = title.to_owned();
+        let shown = window_title_text(&self.place, title);
         self.pending.push_str(&format!("\x1b]0;{shown}\x07"));
     }
 
@@ -1487,6 +1520,7 @@ impl State {
             KeyCode::Char('m' | 'M') if alt => {
                 if self.panel.take().is_none() {
                     self.panel = Some(vec!["加载中...".into()]);
+                    self.panel_jobs.clear();
                     return Action::Panel;
                 }
             }
@@ -2007,8 +2041,8 @@ impl State {
         let _ = out.flush();
     }
 
-    /// Draws the status row, the input and the candidates; the cursor must be at
-    /// the start of a row.
+    /// Draws the project row, the status row, the input and the candidates; the
+    /// cursor must be at the start of a row.
     fn draw(&mut self) {
         if !self.running {
             return;
@@ -2019,6 +2053,10 @@ impl State {
         }
         let columns = self.columns();
         let mut screen = Screen::new(columns);
+        if let Some(place) = self.place_row() {
+            screen.text(&self.style("2", crate::text::fit_width(&place, columns - 1)));
+            screen.newline();
+        }
         if let Some(status) = self.status() {
             screen.text(&self.style("2", crate::text::fit_width(&status, columns - 1)));
             screen.newline();
@@ -2141,6 +2179,31 @@ impl State {
             offset += line.len() + 1;
         }
         at
+    }
+
+    /// See [`Console::input_is_idle`].
+    fn input_is_idle(&self) -> bool {
+        self.editor.buffer.is_empty()
+            && self.attachments.is_empty()
+            && self.ask.is_none()
+            && self.choices.is_none()
+            && self.search.is_none()
+            && self.history_view.is_none()
+            && self.steer.is_empty()
+    }
+
+    /// The row naming the project, above the status row: `  cove (main) · D:\github\cove`.
+    /// The name comes first so that a narrow terminal cuts the path, not the name.
+    fn place_row(&self) -> Option<String> {
+        if self.place.is_empty() {
+            return None;
+        }
+        let place = crate::text::visible_row(&self.place);
+        Some(if self.place_path.is_empty() {
+            format!("  {place}")
+        } else {
+            format!("  {place} · {}", crate::text::visible_row(&self.place_path))
+        })
     }
 
     fn status(&self) -> Option<String> {
@@ -2312,6 +2375,32 @@ impl State {
             .iter()
             .filter(|line| !line.trim().is_empty())
             .collect();
+        if !self.panel_jobs.is_empty() {
+            // The sub-agent part keeps all its rows (its header plus every line;
+            // approvals waiting on the user are among them); the command part,
+            // header included, gets what is left, and always at least one row.
+            let sub_agent_rows = 1 + lines.len();
+            let room = ROWS.saturating_sub(rows.len() + sub_agent_rows);
+            let total = self.panel_jobs.len();
+            // The header and every command fit: `1 + total <= room`.
+            if total < room {
+                rows.push("后台命令：".into());
+                rows.extend(self.panel_jobs.iter().map(|job| fit(job)));
+            } else if room >= 2 {
+                // Header, as many commands as fit, then one row counting the rest.
+                let shown = room - 2;
+                rows.push("后台命令：".into());
+                rows.extend(self.panel_jobs.iter().take(shown).map(|job| fit(job)));
+                if shown == 0 {
+                    rows.push(format!("{total} 个后台命令在运行"));
+                } else {
+                    rows.push(format!("另有 {} 个后台命令", total - shown));
+                }
+            } else {
+                // One row at most: no header, only the count.
+                rows.push(format!("{total} 个后台命令在运行"));
+            }
+        }
         if lines.is_empty() {
             rows.push("子代理：无".into());
         } else {
@@ -2883,6 +2972,23 @@ fn keeps(line: &str) -> bool {
         && crate::safety::permission::safety::secrets(line).is_empty()
 }
 
+/// The window title: `cove · <place> · <session title>`, either part left out
+/// while empty. Control characters are dropped (they would end the escape
+/// sequence early) and each part is cut to a length a tab still shows usefully.
+fn window_title_text(place: &str, title: &str) -> String {
+    let clean = |text: &str, max: usize| {
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        crate::text::clip_chars(text.trim(), max)
+    };
+    let mut parts = vec!["cove".to_owned()];
+    for part in [clean(place, 60), clean(title, 80)] {
+        if !part.is_empty() {
+            parts.push(part);
+        }
+    }
+    parts.join(" · ")
+}
+
 /// Whether a new AI title for session `id` goes into the window title: only when the
 /// window shows that session and the user has not named it.
 fn retitles_window(window_session: &str, named: bool, id: &str) -> bool {
@@ -2973,6 +3079,54 @@ mod tests {
         state.draw();
         assert!(!state.pending.contains("\x1b[2J"));
         assert!(!state.pending.contains("\x1b[?1049h"));
+    }
+
+    #[test]
+    fn the_window_title_names_the_project_and_the_session() {
+        assert_eq!(window_title_text("", ""), "cove");
+        assert_eq!(window_title_text("cove (main)", ""), "cove · cove (main)");
+        assert_eq!(window_title_text("", "修 bug"), "cove · 修 bug");
+        assert_eq!(
+            window_title_text("cove (main)", "修\u{7} bug"),
+            "cove · cove (main) · 修 bug",
+            "a control character would end the escape sequence"
+        );
+        let long = window_title_text("", &"题".repeat(100));
+        assert_eq!(long.chars().count(), "cove · ".chars().count() + 80);
+    }
+
+    #[test]
+    fn the_input_is_idle_only_with_nothing_typed_or_open() {
+        let (mut state, _) = state();
+        assert!(state.input_is_idle());
+        typed(&mut state, "x");
+        assert!(!state.input_is_idle(), "a line is being typed");
+        press(&mut state, KeyCode::Backspace, KeyModifiers::NONE);
+        assert!(state.input_is_idle());
+    }
+
+    #[test]
+    fn the_project_row_comes_first_and_never_wraps() {
+        let (mut state, _) = state();
+        state.running = true;
+        state.place = "cove (main)".into();
+        state.place_path = "D:\\github\\cove".into();
+        state.draw();
+        let drawn = state.pending.clone();
+        let row = drawn.split("\r\n").next().unwrap();
+        assert!(row.contains("cove (main) · D:\\github\\cove"), "{drawn:?}");
+        // A path too long for the terminal is cut; the row never wraps.
+        state.pending.clear();
+        state.place_path = "x".repeat(500);
+        state.draw();
+        let row = state.pending.split("\r\n").next().unwrap();
+        let shown = row.replace("\x1b[2m", "").replace("\x1b[0m", "");
+        assert!(crate::text::width(&shown) < state.columns(), "{shown:?}");
+        // Without a project the row is left out.
+        state.pending.clear();
+        state.place.clear();
+        state.draw();
+        assert!(!state.pending.contains(" · x"));
     }
 
     #[test]
@@ -3451,6 +3605,72 @@ mod tests {
         assert!(
             rows.len() <= 8 && rows.join("\n").contains("a1b2"),
             "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn the_task_panel_lists_running_background_commands_before_subagents() {
+        let (mut state, _) = state();
+        state.panel = Some(Vec::new());
+        assert!(!state.agent_rows(80).join("\n").contains("后台命令"));
+        let job = |id: u32| format!("#{id} 运行 1m02s · sleep 120");
+        state.panel_jobs = (70..73).map(job).collect();
+        let rows = state.agent_rows(80);
+        assert_eq!(
+            rows[1..],
+            [
+                "主任务：空闲",
+                "后台命令：",
+                "#70 运行 1m02s · sleep 120",
+                "#71 运行 1m02s · sleep 120",
+                "#72 运行 1m02s · sleep 120",
+                "子代理：无",
+            ]
+        );
+        // Too many to fit: the rest fold into one row, the sub-agent part keeps its room.
+        state.panel_jobs = (1..11).map(job).collect();
+        state.panel = Some(vec!["agent-2 explore 运行中 7秒".into()]);
+        let rows = state.agent_rows(80);
+        assert_eq!(rows.len(), 8, "{rows:?}");
+        assert_eq!(rows[6..], ["子代理：", "agent-2 explore 运行中 7秒"]);
+        assert_eq!(rows[5], "另有 8 个后台命令", "{rows:?}");
+        // Approvals and the count stay; the commands shrink to one row.
+        state.panel_jobs = (70..73).map(job).collect();
+        state.panel = Some(vec![
+            "agent-2 explore 运行中 7秒".into(),
+            "待确认：写 a.txt".into(),
+            "已结束 1 个（/status agents 查看）".into(),
+        ]);
+        let rows = state.agent_rows(80);
+        assert_eq!(rows.len(), 8, "{rows:?}");
+        assert_eq!(rows[3], "3 个后台命令在运行", "{rows:?}");
+        assert_eq!(
+            rows[6..],
+            ["待确认：写 a.txt", "已结束 1 个（/status agents 查看）"]
+        );
+    }
+
+    #[test]
+    fn a_busy_task_panel_keeps_approvals_ahead_of_background_commands() {
+        let (mut state, _) = state();
+        state.busy = true;
+        state.task = "修一个 bug".into();
+        state.plan = vec!["[ ] todo-1. 甲".into(), "1 open of 1".into()];
+        state.panel_jobs = (70..73)
+            .map(|id| format!("#{id} 运行 1m02s · sleep 120"))
+            .collect();
+        state.panel = Some(vec![
+            "agent-2 explore 运行中 7秒".into(),
+            "待确认：写 a.txt".into(),
+        ]);
+        let rows = state.agent_rows(80);
+        // Title, main task, request, plan; then the commands fold into one row
+        // with no header, so the sub-agent part keeps its approval.
+        assert_eq!(rows.len(), 8, "{rows:?}");
+        assert_eq!(rows[4], "3 个后台命令在运行", "{rows:?}");
+        assert_eq!(
+            rows[5..],
+            ["子代理：", "agent-2 explore 运行中 7秒", "待确认：写 a.txt"]
         );
     }
 

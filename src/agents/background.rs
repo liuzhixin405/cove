@@ -438,6 +438,28 @@ impl BackgroundState {
                 .collect()
         })
     }
+
+    /// The one-line notes of reports the model has and the user was not told about
+    /// yet; each is returned once. Reports the model has not had stay for `for_user`.
+    fn delivered_briefs(&self) -> Vec<String> {
+        self.notices.lock().map_or(Vec::new(), |mut notices| {
+            notices
+                .iter_mut()
+                .filter(|notice| notice.model_seen && !notice.user_seen)
+                .map(|notice| {
+                    notice.user_seen = true;
+                    notice.brief.clone()
+                })
+                .collect()
+        })
+    }
+
+    /// Whether a report waits that the model has not had.
+    fn unread_by_model(&self) -> bool {
+        self.notices
+            .lock()
+            .is_ok_and(|notices| notices.iter().any(|notice| !notice.model_seen))
+    }
 }
 
 /// Parent-side delivery: finished-agent notices and messages for the main task reach the
@@ -475,6 +497,10 @@ impl TurnHook for NoticeHook {
 
     fn tool_note(&self, _name: &str, _input: &Value, _output: &ToolOutput) -> Option<String> {
         self.note()
+    }
+
+    fn delivered_notices(&self) -> Vec<String> {
+        self.hub.background.delivered_briefs()
     }
 
     fn finish_nudge<'a>(&'a self, _session: &'a Session) -> BoxFuture<'a, Option<String>> {
@@ -551,6 +577,11 @@ impl AgentHub {
 
     pub fn notices_for_user(&self) -> Vec<String> {
         self.background.for_user()
+    }
+
+    /// Whether a background agent's report waits that the main task's model has not had.
+    pub fn has_unread_report(&self) -> bool {
+        self.background.unread_by_model()
     }
 
     pub async fn spawn_background(
@@ -1464,8 +1495,8 @@ impl AgentHub {
         text
     }
 
-    /// The Alt+M panel's sub-agent rows: what is still going on, one Chinese row each;
-    /// finished ones fold into one count (`/status agents` keeps the full list).
+    /// The Alt+M panel's sub-agent rows: the running ones, one Chinese row each; the
+    /// rest fold into one count (`/status agents` keeps the full list).
     pub fn panel_lines(&self) -> Vec<String> {
         let records = self.records().unwrap_or_default();
         let mut items = Vec::new();
@@ -1506,16 +1537,20 @@ struct PanelItem {
     step: String,
 }
 
-/// One Chinese row per agent still going on, then waiting approvals, then one count of
-/// the finished ones. Discarded agents are not shown.
+/// One Chinese row per running agent, then waiting approvals, then one row counting the
+/// rest: interrupted and paused ones do not move until someone resumes them, so they
+/// get no row of their own, only a count apart from the finished ones, since they can
+/// still be resumed (`/status agents` lists them all). Discarded agents are not shown.
 fn panel_rows(items: &[PanelItem], approvals: &[String]) -> Vec<String> {
     let mut lines = Vec::new();
     let mut ended = 0;
+    let mut resumable = 0;
     for item in items {
         match item.state {
             Lifecycle::Discarded => {}
+            Lifecycle::Paused | Lifecycle::Interrupted => resumable += 1,
             Lifecycle::Finished | Lifecycle::Failed => ended += 1,
-            state => lines.push(format!(
+            state @ Lifecycle::Running => lines.push(format!(
                 "{} {} {} {}秒 · {} · {}",
                 item.id,
                 item.kind,
@@ -1529,8 +1564,13 @@ fn panel_rows(items: &[PanelItem], approvals: &[String]) -> Vec<String> {
     for approval in approvals {
         lines.push(format!("待确认：{approval}"));
     }
-    if ended > 0 {
-        lines.push(format!("已结束 {ended} 个（/status agents 查看）"));
+    let counts: Vec<String> = [(ended, "已结束"), (resumable, "已停下可恢复")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, what)| format!("{what} {count} 个"))
+        .collect();
+    if !counts.is_empty() {
+        lines.push(format!("{}（/status agents 查看）", counts.join("，")));
     }
     lines
 }
@@ -1685,6 +1725,24 @@ mod tests {
         assert_eq!(state.for_model().as_deref(), Some("model text"));
     }
 
+    /// The line for a report the model just took is shown during the task, once; a
+    /// report the model has not had is not shortened and counts as unread.
+    #[test]
+    fn delivered_reports_are_told_once_and_unread_ones_wake_the_model() {
+        let notice = || Notice::new("model text".into(), "用户全文".into(), "一行".into());
+        let state = BackgroundState::default();
+        assert!(!state.unread_by_model());
+        state.push(notice());
+        assert!(state.unread_by_model());
+        assert!(state.delivered_briefs().is_empty());
+        assert!(state.for_model().is_some());
+        assert!(!state.unread_by_model());
+        assert_eq!(state.delivered_briefs(), ["一行"]);
+        assert!(state.delivered_briefs().is_empty());
+        // Already told: the between-tasks print has nothing left.
+        assert!(state.for_user().is_empty());
+    }
+
     #[test]
     fn finish_reasons_read_in_chinese() {
         assert_eq!(reason_zh("completed"), None);
@@ -1725,6 +1783,8 @@ mod tests {
                 item("agent-2", Lifecycle::Running),
                 item("agent-3", Lifecycle::Failed),
                 item("agent-4", Lifecycle::Discarded),
+                item("agent-5", Lifecycle::Interrupted),
+                item("agent-6", Lifecycle::Paused),
             ],
             &["写 a.txt".into()],
         );
@@ -1733,11 +1793,13 @@ mod tests {
             [
                 "agent-2 explore 运行中 7秒 · 排查 Grafana · 模型回答中",
                 "待确认：写 a.txt",
-                "已结束 2 个（/status agents 查看）",
+                "已结束 2 个，已停下可恢复 2 个（/status agents 查看）",
             ]
         );
         let only_ended = panel_rows(&[item("agent-1", Lifecycle::Finished)], &[]);
         assert_eq!(only_ended, ["已结束 1 个（/status agents 查看）"]);
+        let only_stopped = panel_rows(&[item("agent-5", Lifecycle::Interrupted)], &[]);
+        assert_eq!(only_stopped, ["已停下可恢复 1 个（/status agents 查看）"]);
     }
 
     #[test]

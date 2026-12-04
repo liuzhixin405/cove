@@ -498,14 +498,27 @@ impl Application {
         let mut reader = ReplInput::open();
         let panel = crate::app::console::active().map(|console| {
             let hub = self.agents.clone();
+            let jobs = self.tools.local.jobs();
+            // A command that ends leaves the panel at once, not at the next tick.
+            let mut ended = jobs.as_ref().map(|jobs| jobs.watch());
             tokio::spawn(async move {
                 loop {
-                    tokio::select! {
-                        () = console.panel_opened() => {}
-                        () = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    let closed = tokio::select! {
+                        () = console.panel_opened() => false,
+                        () = tokio::time::sleep(std::time::Duration::from_secs(2)) => false,
+                        open = async {
+                            match ended.as_mut() {
+                                Some(ended) => ended.changed().await.is_ok(),
+                                None => std::future::pending().await,
+                            }
+                        } => !open,
+                    };
+                    if closed {
+                        ended = None;
                     }
                     if console.panel_open() {
-                        console.set_panel(hub.panel_lines());
+                        let running = jobs.as_ref().map(|jobs| jobs.panel_rows());
+                        console.set_panel(hub.panel_lines(), running.unwrap_or_default());
                     }
                 }
             })
@@ -521,6 +534,7 @@ impl Application {
         // The banner carries its own styles; print_text would show them as text.
         crate::app::console::write(true, &self.banner())?;
         self.refresh_meter(true);
+        self.show_place();
         self.show_window_title();
         if self.session.has_conversation() {
             crate::commands::sessions::show_conversation(&self.store, &self.session)?;
@@ -568,10 +582,20 @@ impl Application {
     }
 
     async fn repl_lines(&mut self, reader: &mut ReplInput) -> Result<()> {
+        // Tasks cove started by itself for background results since the user last
+        // sent a line; bounded so that results starting new background work cannot loop.
+        let mut automatic_runs = 0u32;
+        // The last task or command ended without an error (not cancelled, failed or
+        // stopped by a limit).
+        let mut last_ended_cleanly = true;
         loop {
             crate::commands::agents::between_tasks(self).await?;
             self.apply_titles();
+            // The task or a command may have switched the branch.
+            self.show_place();
             let console = crate::app::console::active();
+            // The line is cove's own: background results arrived while nobody typed.
+            let mut automatic = false;
             // Steering the last task ended before taking runs as the next task.
             let line = if let Some(text) = console.and_then(|console| console.take_steer()) {
                 print_text("[steer] 任务已先结束，这条内容作为新消息发送\n", true)?;
@@ -589,13 +613,46 @@ impl Application {
                     Some(text) => Ok(Some(text)),
                     None => {
                         let agents = self.agents.clone();
+                        let jobs = self.tools.local.jobs();
+                        // Changes whenever a background command ends.
+                        let mut ended = jobs.as_ref().map(|jobs| jobs.watch());
                         let read = reader.read(crate::commands::completer(self));
                         tokio::pin!(read);
+                        // The first pass waits for nothing: it lets a line typed during the
+                        // task come first, then checks for results that arrived before this
+                        // watch was taken (after the last model call).
+                        let mut first_pass = true;
                         loop {
                             tokio::select! {
+                                // A line already typed always goes first.
+                                biased;
                                 line = &mut read => break line,
+                                _ = std::future::ready(()), if first_pass => {}
                                 _ = agents.background.notify.notified() => {
                                     crate::commands::agents::print_idle(&agents);
+                                }
+                                open = command_ended(&mut ended) => {
+                                    if !open {
+                                        ended = None;
+                                    }
+                                }
+                            }
+                            // A cancelled or failed task stopped its commands itself; their
+                            // results must not start a task the user just stopped.
+                            let after_stopped_task = first_pass && !last_ended_cleanly;
+                            first_pass = false;
+                            match self.background_wake(automatic_runs, after_stopped_task) {
+                                Wake::Nothing => {}
+                                Wake::Hint => {
+                                    if let Some(console) = console {
+                                        console
+                                            .set_hint("后台结果已到，会随你的下一条消息交给模型");
+                                    }
+                                }
+                                Wake::Run => {
+                                    // Giving up the read loses nothing: the input line is empty.
+                                    automatic = true;
+                                    break Ok(Some(AUTOMATIC_PROMPT.to_owned()));
                                 }
                             }
                         }
@@ -611,12 +668,28 @@ impl Application {
             if line.is_empty() {
                 continue;
             }
+            if automatic {
+                automatic_runs += 1;
+                print_text(
+                    "\n[后台] 后台结果已到，cove 自动继续处理（连按两次 Esc 中断；设置 COVE_AUTO_CONTINUE=0 可关闭）\n",
+                    true,
+                )?;
+            } else {
+                automatic_runs = 0;
+            }
             // A title finished while the line was typed is in place before it runs.
             self.apply_titles();
-            self.models.attachments.append(&mut reader.attachments);
+            if !automatic {
+                self.models.attachments.append(&mut reader.attachments);
+            }
             if let Some(console) = console {
+                let shown_task = if automatic {
+                    "处理后台结果"
+                } else {
+                    line
+                };
                 console.set_busy(true);
-                console.set_task(line);
+                console.set_task(shown_task);
                 console.set_plan(
                     &crate::tools::latest_todos(&self.session)
                         .map(|todos| crate::tools::render_todos(&todos))
@@ -628,7 +701,9 @@ impl Application {
                 self.session.compactions,
                 self.session.messages.len(),
             );
-            let result = if line == "/" {
+            let result = if automatic {
+                self.execute(Some(line.into())).await.map(|_| false)
+            } else if line == "/" {
                 // A bare `/` asks for the command list.
                 self.command("/help").await
             } else if line.starts_with('/') {
@@ -638,8 +713,9 @@ impl Application {
             } else {
                 self.execute(Some(line.into())).await.map(|_| false)
             };
-            if !line.starts_with('/') {
-                // A task ran: the next prompt may ask about a preference again.
+            if !line.starts_with('/') && !automatic {
+                // A task the user asked for ran: the next prompt may ask about a
+                // preference again.
                 self.sessions.preferences.task_done();
             }
             if let Some(console) = console {
@@ -654,6 +730,7 @@ impl Application {
                     || before.1 != self.session.compactions
                     || self.session.messages.len() < before.2,
             );
+            last_ended_cleanly = result.is_ok();
             match result {
                 Ok(true) => break,
                 Ok(false) => {}
@@ -668,6 +745,66 @@ impl Application {
             }
         }
         Ok(())
+    }
+}
+
+/// What cove sends the model when it starts a task by itself for background results;
+/// the results themselves come with it (agent reports) or right after it (commands).
+const AUTOMATIC_PROMPT: &str = "[cove: background work this session started finished while waiting for the user; this is not a new request from the user]\nRead the background results delivered with this message and finish the earlier task: tell the user what they show, in the user's language. Do not start work the user did not ask for.";
+
+/// Tasks cove starts by itself in a row, with no line from the user in between.
+const AUTOMATIC_RUNS: u32 = 3;
+
+/// `COVE_AUTO_CONTINUE=0` keeps background results for the user's next line.
+fn automatic_continue_enabled() -> bool {
+    std::env::var("COVE_AUTO_CONTINUE").map_or(true, |value| value.trim() != "0")
+}
+
+/// Waits until the next background command ends; `false` when the commands are gone
+/// (the watch is then dropped). Never returns without one.
+async fn command_ended(ended: &mut Option<tokio::sync::watch::Receiver<u64>>) -> bool {
+    match ended {
+        Some(ended) => ended.changed().await.is_ok(),
+        None => std::future::pending().await,
+    }
+}
+
+/// What the idle REPL knows when background work ends; see [`Wake::decide`].
+struct WakeFacts {
+    /// A background command ended, or an agent reported, and the model has not had it.
+    results_waiting: bool,
+    /// `COVE_AUTO_CONTINUE` is not `0`.
+    enabled: bool,
+    /// Nothing typed, attached or open on the input line.
+    input_idle: bool,
+    /// A background agent asks for an approval, which the user answers first.
+    approvals_waiting: bool,
+    /// The previous task was cancelled, failed or stopped, and nothing ended since:
+    /// what it left (commands it stopped on its way out) waits for the user.
+    after_stopped_task: bool,
+    automatic_runs: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Wake {
+    Nothing,
+    /// Say the results go with the next line.
+    Hint,
+    /// Start a task for the results now.
+    Run,
+}
+
+impl Wake {
+    fn decide(facts: WakeFacts) -> Self {
+        if !facts.results_waiting {
+            return Self::Nothing;
+        }
+        let may_run = facts.enabled
+            && facts.input_idle
+            && !facts.approvals_waiting
+            && !facts.after_stopped_task
+            && facts.automatic_runs < AUTOMATIC_RUNS;
+        if may_run { Self::Run } else { Self::Hint }
     }
 }
 
@@ -831,6 +968,46 @@ impl Application {
                 true,
             );
         }
+    }
+
+    /// What an idle REPL does after a background command ended or a background agent
+    /// reported: nothing when the model has had every result, else run a task for
+    /// them when nobody is busy on the input line, else point at them.
+    /// `after_stopped_task`: the check right after a cancelled or failed task.
+    fn background_wake(&self, automatic_runs: u32, after_stopped_task: bool) -> Wake {
+        let jobs_ended = self
+            .tools
+            .local
+            .jobs()
+            .is_some_and(|jobs| jobs.undelivered() > 0);
+        let console = crate::app::console::active();
+        Wake::decide(WakeFacts {
+            results_waiting: jobs_ended || self.agents.has_unread_report(),
+            enabled: automatic_continue_enabled(),
+            input_idle: console.is_some_and(|console| console.input_is_idle()),
+            approvals_waiting: !self.agents.approvals.descriptions().is_empty(),
+            after_stopped_task,
+            automatic_runs,
+        })
+    }
+
+    /// Which project this window works in, on the row above the input and in the
+    /// window title: the directory's name with the current branch, and its full path.
+    /// Asks git each time it is called, so it is called between tasks, not per redraw.
+    pub(crate) fn show_place(&self) {
+        let Some(console) = crate::app::console::active() else {
+            return;
+        };
+        let cwd = &self.settings.cwd;
+        let name = cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| crate::paths::display(cwd));
+        let place = match crate::engine::prompt::git_branch(cwd) {
+            Some(branch) => format!("{name} ({branch})"),
+            None => name,
+        };
+        console.set_place(&place, &crate::paths::display(cwd));
     }
 
     /// The session's title in the terminal window's title bar.
@@ -1733,5 +1910,61 @@ async fn drive<T>(
             "停止任务后的清理超过 10 秒；状态已保存，用 /status 查看待处理调用，/continue 继续"
                 .into(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn facts() -> WakeFacts {
+        WakeFacts {
+            results_waiting: true,
+            enabled: true,
+            input_idle: true,
+            approvals_waiting: false,
+            after_stopped_task: false,
+            automatic_runs: 0,
+        }
+    }
+
+    #[test]
+    fn background_results_start_a_task_only_when_nobody_is_busy_on_the_input() {
+        assert_eq!(Wake::decide(facts()), Wake::Run);
+        let without_results = WakeFacts {
+            results_waiting: false,
+            ..facts()
+        };
+        assert_eq!(Wake::decide(without_results), Wake::Nothing);
+        // Each of these keeps the results for the user's next line instead.
+        let typing = WakeFacts {
+            input_idle: false,
+            ..facts()
+        };
+        let turned_off = WakeFacts {
+            enabled: false,
+            ..facts()
+        };
+        let approval = WakeFacts {
+            approvals_waiting: true,
+            ..facts()
+        };
+        let too_many = WakeFacts {
+            automatic_runs: AUTOMATIC_RUNS,
+            ..facts()
+        };
+        // The user just stopped the task whose commands left these results.
+        let stopped = WakeFacts {
+            after_stopped_task: true,
+            ..facts()
+        };
+        for kept in [typing, turned_off, approval, too_many, stopped] {
+            assert_eq!(Wake::decide(kept), Wake::Hint);
+        }
+        let below_the_limit = WakeFacts {
+            automatic_runs: AUTOMATIC_RUNS - 1,
+            ..facts()
+        };
+        assert_eq!(Wake::decide(below_the_limit), Wake::Run);
     }
 }

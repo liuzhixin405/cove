@@ -2317,6 +2317,12 @@ impl Agent {
             // Background shell commands that ended report before the next call.
             self.deliver_jobs(session, persistence, &events, &cancel)
                 .await?;
+            // What the hooks handed the model since the last call, told to the user now.
+            for hook in &self.turn_hooks {
+                for line in hook.delivered_notices() {
+                    emit(&events, &cancel, Event::Notice(line)).await?;
+                }
+            }
             if self.output.mask(&mut session.messages).is_some() {
                 persistence.save(session)?;
             }
