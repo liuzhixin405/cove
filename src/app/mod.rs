@@ -264,7 +264,6 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     let interactive_browser = Arc::new(crate::tools::browser::interactive::BrowserManager::new(
         settings.data_dir.clone(),
         browser_path.clone(),
-        input.is_some() && !settings.one_shot,
     ));
     let workflow_tools = Arc::new(crate::tools::workflow_tools::WorkflowTools {
         inner: gates.tools.clone(),

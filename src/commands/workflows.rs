@@ -30,7 +30,7 @@ use crate::{
 pub(crate) const HELP: &str = "/race [<需求>]  一个需求两个方案：主模型和快速模型各在独立的 worktree 里实现，用同一组命令验证，选一个应用；不带参数查看最近一次\n\
 /changes [list|show <id>|diff <id>|export <id> <out>|apply <id> [confirm]|review <id> accepted|rejected|impact [turn|<git 区间>]|verify-browser <workflow.json> [--allow-local]|verify-browser results]  可审查的补丁：竞速方案和当前任务；impact 列出改动符号在其他文件的使用和有没有测试引用\n\
 /remote start [--bind 127.0.0.1:0] [--token-file <path>] [--allow-lan --tls-cert <pem> --tls-key <pem>] | status | stop  远程监督服务\n\
-/browser [status|open <url> [--allow-local]|close|clear-profile]  交互式浏览器：可见窗口人机接力、查看标签页、关闭或清空登录态";
+/browser [status|open <url> [--allow-local]|close|clear-profile]  交互式浏览器：后台默认运行，open 打开可见窗口人机接力，查看标签页、关闭或清空登录态";
 
 /// `/changes impact` prints at most this many lines of the list (30 with its title
 /// and timing).
@@ -570,6 +570,7 @@ async fn browser_command(app: &mut Application, args: &[&str]) -> Result<()> {
                         url: url.to_owned(),
                         allow_local,
                         new_tab,
+                        headless: Some(false),
                         ..Default::default()
                     },
                     &cancel,

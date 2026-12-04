@@ -1,4 +1,5 @@
-//! Stateful interactive browser session over CDP: visible window when interactive,
+//! Stateful interactive browser session over CDP: headless by default, with an explicit
+//! visible mode for user handoff,
 //! persistent `<data_dir>/browser-profile` login storage with cross-process locking,
 //! accessibility snapshots (`[ref=eN]`), trusted mouse/keyboard input, and file-chooser
 //! interception.
@@ -863,6 +864,14 @@ fn gui_available() -> bool {
     }
 }
 
+fn resolved_headed(headless_override: Option<bool>, gui_available: bool) -> bool {
+    match headless_override {
+        Some(true) => false,
+        Some(false) => gui_available,
+        None => false,
+    }
+}
+
 fn display_env_vars() -> Vec<(String, String)> {
     let mut out = Vec::new();
     for key in [
@@ -925,16 +934,14 @@ async fn attach_interactive_target(cdp: &Cdp, session: &str, kind: &str, ws_bloc
 pub struct BrowserManager {
     data_dir: PathBuf,
     browser_path: Option<PathBuf>,
-    interactive_window: bool,
     live: tokio::sync::Mutex<Option<Arc<LiveSession>>>,
 }
 
 impl BrowserManager {
-    pub fn new(data_dir: PathBuf, browser_path: Option<PathBuf>, interactive_window: bool) -> Self {
+    pub fn new(data_dir: PathBuf, browser_path: Option<PathBuf>) -> Self {
         Self {
             data_dir,
             browser_path,
-            interactive_window,
             live: tokio::sync::Mutex::new(None),
         }
     }
@@ -953,7 +960,7 @@ impl BrowserManager {
         else {
             return SessionStatus {
                 running: true,
-                headed: self.interactive_window && gui_available(),
+                headed: false,
                 allow_local: false,
                 profile_dir: self.profile_dir(),
                 profile_mode: "正在启动",
@@ -968,7 +975,7 @@ impl BrowserManager {
         let Some(live) = guard.clone() else {
             return SessionStatus {
                 running: false,
-                headed: self.interactive_window && gui_available(),
+                headed: false,
                 allow_local: false,
                 profile_dir: self.profile_dir(),
                 profile_mode: "未启动（默认使用持久化目录）",
@@ -1110,11 +1117,7 @@ impl BrowserManager {
             .await?
         };
         let profile = self.prepare_profile(ephemeral)?;
-        let headed = match headless_override {
-            Some(true) => false,
-            Some(false) => gui_available(),
-            None => self.interactive_window && gui_available(),
-        };
+        let headed = resolved_headed(headless_override, gui_available());
         let mut args: Vec<String> = vec![
             "--remote-debugging-port=0".into(),
             "--no-first-run".into(),
@@ -3748,6 +3751,15 @@ async fn dispatch_key(cdp: &Cdp, session: &str, raw_key: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_window_mode_defaults_to_headless() {
+        assert!(!resolved_headed(None, true));
+        assert!(!resolved_headed(None, false));
+        assert!(!resolved_headed(Some(true), true));
+        assert!(resolved_headed(Some(false), true));
+        assert!(!resolved_headed(Some(false), false));
+    }
 
     #[test]
     fn normalizes_ref_syntax_variants() {
