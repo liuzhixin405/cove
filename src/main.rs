@@ -174,9 +174,9 @@ async fn start(double_clicked: bool) -> anyhow::Result<u8> {
         Ok(settings) => settings,
     };
     // A loopback server (llama.cpp etc.) knows its real per-request context; probing it
-    // once beats the built-in table's guess for local models. Skipped when the window
-    // was pinned by CLI or config, and in non-interactive runs (a scripted endpoint
-    // must not receive an extra probe request).
+    // once beats the built-in table's guess for local models. A window pinned by CLI or
+    // config is never overwritten, and non-interactive runs skip the probe altogether (a
+    // scripted endpoint must not receive an extra request).
     if interactive
         && let Some(window) = cove::model::provider::probe_local_window(&settings.base_url).await
         && window != settings.context_window

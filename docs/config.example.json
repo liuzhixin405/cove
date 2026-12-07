@@ -28,9 +28,12 @@
       }
     },
     "local": {
-      "model": "qwen3.6-27b",
+      "model": "qwen4-35b-a3b",
+      "thinking": "adaptive",
+      "effort": "low",
+      "context_window": 65536,
       "provider": {
-        "name": "openai-compatible",
+        "name": "anthropic",
         "api_key": "local",
         "base_url": "http://127.0.0.1:8080/v1"
       }

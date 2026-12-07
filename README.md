@@ -123,6 +123,67 @@ cove -p "分析这段代码的问题" --permission plan          # 只读
 - **API key**：也可以用环境变量，如 `COVE_API_KEY`、`DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY`。
 - **项目配置**：项目根目录的 `.cove.json`。会执行命令或花钱的字段，要先 `/config trust` 信任这个项目才生效，见[项目信任](docs/reference.md#项目信任与-covejson)。
 
+### 本地模型示例：llama.cpp + Qwen4-35B-A3B
+
+不花 API 费用、数据不出本机。下面是实际长期稳定运行的一套，对应 [config.example.json](docs/config.example.json) 里的 `local` 配置。
+
+**电脑配置**：支持 Vulkan 的 GPU，显存要放得下整个 Q4_K_M 模型（约 34 GB）；显存不够时调小 `-ngl`，落到 CPU 的层会占用系统内存，速度也明显下降。
+
+**推理服务**：[llama.cpp](https://github.com/ggml-org/llama.cpp) 的 `llama-server`，用 Windows Vulkan 预编译包（本机目录 `llama-b11060-bin-win-vulkan-x64`）。
+
+**模型**：Qwen4-35B-A3B（MoE，总参数 35B、每个 token 约激活 3B），Unsloth 的 `UD-Q4_K_M` 量化，GGUF 分两卷共约 34 GB（`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` 和 `-00002-of-00002.gguf`，放在同一目录，启动时指第一卷即可）。
+
+**启动脚本**（`run-qwen4-server-vulkan-64k.bat` 的核心命令）：
+
+```bat
+llama-server.exe ^
+    -m "D:\software\models\qwen4-35b-a3b\Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf" ^
+    --alias qwen4-35b-a3b ^
+    -ngl 99 -np 1 -c 65536 ^
+    -fa on -ctk f16 -ctv f16 ^
+    -ub 2048 -b 2048 ^
+    --jinja ^
+    --spec-type draft-mtp --spec-draft-n-max 2 ^
+    --host 127.0.0.1 --port 8080
+```
+
+| 参数 | 作用 |
+| --- | --- |
+| `--alias qwen4-35b-a3b` | 对外的模型名，要和 cove 配置里的 `model` 一致 |
+| `-ngl 99` | 所有层都放到 GPU（Vulkan） |
+| `-np 1` | 只开 1 个并发槽位，64K 上下文全给它；cove 的主任务、后台压缩和子代理只能排队用这一个槽位（排队太久会撞上 cove 的 180 秒无响应上限，见下），所以不要再配 `model_fast` |
+| `-c 65536` | 总上下文 64K，`-np 1` 时整份都给一个请求，要和 cove 的 `context_window` 一致；开多个槽位时每槽位分到 `-c / -np` |
+| `-fa on -ctk f16 -ctv f16` | 开 Flash Attention，KV 缓存用 f16 |
+| `-ub 2048 -b 2048` | 提示处理的批大小，长提示（读大文件、长会话）更快 |
+| `--jinja` | 用模型自带的聊天模板，工具调用必须开 |
+| `--spec-type draft-mtp --spec-draft-n-max 2` | 用模型自带的 MTP 预测头做推测解码，每步最多预测 2 个 token |
+| `--host 127.0.0.1` | 只监听本机，不暴露到局域网 |
+
+**并发要注意**：cove 等响应头、等每个流式分片都只有 180 秒上限。等响应头超时直接报错；流式中途超时会整条重发，最多 3 次（2/4/8 秒退避），每次重发再占一轮槽位。本地服务一个槽位一次只处理一个请求，排队期间后面的请求收不到任何数据。按下面实测的约 21 token/s，单次生成超过约 3,800 token 就会占满这 180 秒，这期间发起的后台压缩或子代理请求会直接失败。所以一次只跑一个任务，别把子代理、长压缩和主任务叠在一起；确实要并发就加槽位，但 KV 缓存按槽位各占一份：`-np 2 -c 131072` 保持每槽位 64K（显存占用翻倍），或 `-np 2 -c 65536` 让每槽位 32K，并把 cove 的 `context_window` 改成 32768。
+
+**cove 配置**（写进 `%USERPROFILE%\.cove\config.json` 的 `profiles`，用 `cove --profile local` 启动）：
+
+```json
+"local": {
+  "model": "qwen4-35b-a3b",
+  "thinking": "adaptive",
+  "effort": "low",
+  "context_window": 65536,
+  "provider": {
+    "name": "anthropic",
+    "api_key": "local",
+    "base_url": "http://127.0.0.1:8080/v1"
+  }
+}
+```
+
+- `provider.name` 用 `anthropic`：llama-server 提供 `/v1/messages` 接口，cove 走 Anthropic 协议；`api_key` 随便填，服务端不校验。走这条路 cove 还会带上 `anthropic-version`、`anthropic-beta` 头和 `cache_control` 标记。
+- `thinking`、`effort` 是 Anthropic 服务的扩展字段（`{"type":"adaptive"}`、`output_config.effort`），cove 按协议照发，但 llama-server 不实现它们，这两个值不会改变本地的思考长短；留着是为了这档配置切回云端 Claude 时直接能用。如果你的 llama-server 因为不认识的字段报错，删掉这两行即可。想让本地模型少想，靠提示词约束，或换更小的量化。
+- `context_window` 显式写成和 `-c` 相同的值，免得被探测结果带偏（交互启动时 cove 仍会对回环地址发一次 `GET /props`，只是不再拿它覆盖这个值）；改大 `-c` 时两边一起改，KV 缓存占用随之增加。
+- 走 Anthropic 协议还会让“完成后追问一次是否做完”默认不触发（`done_check` 的 `auto` 只对非 Anthropic 协议生效，见[完成闸门](docs/reference.md#完成闸门)）；需要这个追问就显式写 `"done_check": "on"`。
+
+**实测速度**（在 2026-12 用上面这套参数，对本机服务发 150 token 的短提示）：生成约 21 token/s，MTP 推测解码接受率约 60%（81/134）。长提示会明显变慢：此前用旧参数（`-fa off -c 55296`）实测 7000 token 的提示，处理约 244 token/s、生成约 11 token/s，新参数下未重测。所以本地模型适合小而明确的改动和问答；大范围调查仍建议用云端模型。
+
 ## 进阶功能
 
 | 功能 | 一句话 | 详细说明 |

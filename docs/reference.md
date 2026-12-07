@@ -123,8 +123,11 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
       "provider": { "name": "deepseek" }
     },
     "local": {
-      "model": "qwen3.6-27b",
-      "provider": { "name": "openai-compatible", "api_key": "local", "base_url": "http://127.0.0.1:8080/v1" }
+      "model": "qwen4-35b-a3b",
+      "thinking": "adaptive",
+      "effort": "low",
+      "context_window": 65536,
+      "provider": { "name": "anthropic", "api_key": "local", "base_url": "http://127.0.0.1:8080/v1" }
     }
   }
 }
