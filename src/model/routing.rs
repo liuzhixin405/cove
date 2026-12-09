@@ -428,6 +428,17 @@ impl ModelPolicy for ModelRouter {
 }
 
 impl ModelRouter {
+    /// A task that needed a vision model stays on it, so the switch notice is
+    /// emitted once instead of on every request in the same task.
+    fn remember_vision_model(&self, model: &str, vision: &str, background: bool) {
+        let mut state = self.state();
+        if !background && state.task.as_deref() == Some(model) {
+            state.task = Some(vision.to_owned());
+            state.routed_fast = state.fast_distinct() == Some(vision);
+            state.announce = None;
+        }
+    }
+
     fn stream_inner(
         &self,
         mut request: ModelRequest,
@@ -472,6 +483,7 @@ impl ModelRouter {
                     .find(|candidate| models::vision_capable(candidate))
                 {
                     Some(vision) => {
+                        self.remember_vision_model(&model, vision, background);
                         emit(
                             &events,
                             &cancel,
@@ -627,6 +639,26 @@ mod tests {
         assert_eq!(
             single.model_for(Purpose::Background).as_deref(),
             Some("premium")
+        );
+    }
+
+    #[test]
+    fn image_fallback_persists_for_the_task() {
+        let router = self::router(Some("deepseek-v4-flash"));
+        router.begin_task_with_images("look at this", true);
+        assert_eq!(router.model_for(Purpose::Task).as_deref(), Some("premium"));
+
+        router.remember_vision_model("premium", "deepseek-v4-flash", false);
+        assert_eq!(
+            router.model_for(Purpose::Task).as_deref(),
+            Some("deepseek-v4-flash")
+        );
+
+        // Background bookkeeping must not move the task back to the non-vision model.
+        router.remember_vision_model("premium", "deepseek-v4-flash", true);
+        assert_eq!(
+            router.model_for(Purpose::Task).as_deref(),
+            Some("deepseek-v4-flash")
         );
     }
 
