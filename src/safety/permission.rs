@@ -211,7 +211,7 @@ fn lexical(path: &Path) -> PathBuf {
 }
 
 /// The comparable key of `file` as the command names it, run from `cwd`.
-fn file_key(cwd: &Path, file: &str) -> String {
+pub(crate) fn file_key(cwd: &Path, file: &str) -> String {
     // Git Bash writes `D:\x` as `/d/x`.
     let bytes = file.as_bytes();
     let file = if cfg!(windows)

@@ -70,6 +70,8 @@ pub struct Progress {
     /// round of each occurrence).
     errors: HashMap<u64, (usize, String, Vec<u32>)>,
     changed: Vec<String>,
+    /// How often the user said something during this run.
+    user_inputs: u32,
 }
 
 fn hash(value: impl Hash) -> u64 {
@@ -184,6 +186,7 @@ impl Progress {
             review: None,
             errors: HashMap::new(),
             changed: Vec::new(),
+            user_inputs: 0,
         }
     }
 
@@ -318,6 +321,12 @@ impl Progress {
     /// The user said something (steering, a typed instruction): count afresh.
     pub fn user_input(&mut self) {
         self.idle = 0;
+        self.user_inputs = self.user_inputs.saturating_add(1);
+    }
+
+    /// How often the user said something during this run.
+    pub fn user_inputs(&self) -> u32 {
+        self.user_inputs
     }
 
     /// The task changed models (the fast model escalated to the main one): the new

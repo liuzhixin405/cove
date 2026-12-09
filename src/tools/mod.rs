@@ -1748,6 +1748,7 @@ impl ToolExecutor for LocalTools {
                      Any command is stopped after 180 s without activity (output, CPU or I/O), or after timeout_seconds when that is longer (give ssh, sleep and other long-silent commands a long timeout_seconds), and at 3600 s in total. \
                      run_in_background: true starts a command that keeps running (dev server, watcher) and returns after a few seconds with its id and first output; it runs until stopped or the session ends. \
                      Long output keeps its head and tail (stdout ~30 KB, stderr ~10 KB). Host access is NOT sandboxed. \
+                     Run the project's check command as it is (e.g. `cargo test`, not piped into tail or grep): a passing run is then reused by the end-of-task verification and the pre-commit check instead of running again. \
                      Not for reading, searching or editing files.",
                     self.shell.describe()
                 ),
@@ -1984,6 +1985,33 @@ mod tests {
             stalled: None,
             encoding_warning: false,
         }
+    }
+
+    #[test]
+    fn the_shell_tool_asks_for_check_commands_as_they_are() {
+        use crate::safety::permission::{LocalAuthorizer, Mode};
+        let dir = tempfile::tempdir().unwrap();
+        let tools = LocalTools::new(
+            dir.path().to_path_buf(),
+            Arc::new(LocalAuthorizer {
+                mode: Mode::Bypass,
+                input: None,
+            }),
+        )
+        .unwrap();
+        let shell = tools
+            .definitions()
+            .into_iter()
+            .find(|definition| definition.name == "shell")
+            .unwrap();
+        assert!(
+            shell
+                .description
+                .contains("Run the project's check command as it is"),
+            "{}",
+            shell.description
+        );
+        assert!(shell.description.contains("not piped into tail or grep"));
     }
 
     #[test]

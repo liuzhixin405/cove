@@ -1,7 +1,9 @@
-//! Pre-commit gate: a shell `git commit` first runs the verification checks (when there
-//! are any) and the review of the staged change (`commit_review`, or the project's
-//! review command when `review_when` includes `commit`), and requires the staged
-//! content to match the worktree, before and after the checks.
+//! Pre-commit gate: a shell `git commit` runs the verification checks (when there are
+//! any) and, side by side, the review of the staged change (`commit_review`, or the
+//! project's review command when `review_when` includes `commit`), and requires the
+//! staged content to match the worktree, before and after them. Shell runs of a check
+//! command that pass are tied to the work tree's content, so a commit of that content
+//! does not run them again.
 
 use std::{
     path::{Path, PathBuf},
@@ -20,7 +22,7 @@ use super::{
 use crate::{
     domain::{Progress, Result, ToolDefinition},
     safety::permission::shell::{self, Dialect},
-    safety::verify::{CommandVerifier, Outcome},
+    safety::verify::{CommandVerifier, Outcome, Verification},
     tools::{ToolExecutor, ToolOutput},
 };
 
@@ -269,7 +271,8 @@ impl WithCommitGate {
         if self.verifier.is_none() && self.review.is_none() {
             return Ok(Ok(()));
         }
-        if let Err(err) = check_shape(command) {
+        // `cd <root> &&` changes nothing: the shell already starts in the root.
+        if let Err(err) = check_shape(super::without_root_cd(&self.root, command)) {
             return Ok(Err(err));
         }
         let staged = match git(&self.root, &["diff", "--cached", "--name-only", "-z"]).await {
@@ -318,41 +321,9 @@ impl WithCommitGate {
             }
             Some(JudgedTree::ReviewFailed { .. }) | None => {}
         }
-        let mut entry = JudgedTree::Passed;
-        if let Some(verifier) = &self.verifier {
-            let changed: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
-            let verification = verifier
-                .verify_commit(&changed, Some(&tree), cancel.clone())
-                .await?;
-            if cancel.is_cancelled() {
-                return Err(crate::domain::Error::Cancelled);
-            }
-            if verification.outcome != Outcome::Passed {
-                entry = JudgedTree::VerifyFailed(format!(
-                    "pre-commit verification did not pass; nothing was committed.\n{}{}",
-                    verification.summary, verification.detail
-                ));
-            }
-        }
-        let mut passed_by_cap = false;
-        if matches!(entry, JudgedTree::Passed)
-            && let Some(review) = &self.review
-        {
-            let (verdict, by_cap) = self.review(review, cancel.clone()).await;
-            passed_by_cap = by_cap;
-            if cancel.is_cancelled() {
-                return Err(crate::domain::Error::Cancelled);
-            }
-            if let Verdict::Issues(findings) = verdict {
-                entry = JudgedTree::ReviewFailed {
-                    task_seq: current_seq,
-                    message: format!(
-                        "the pre-commit review found issues; nothing was committed. Fix the real ones, stage and commit again. If a finding is wrong, do not commit around it: tell the user why and let them decide.\n{}",
-                        super::review::findings_text(&findings)
-                    ),
-                };
-            }
-        }
+        let (entry, passed_by_cap) = self
+            .check_and_review(&paths, &tree, current_seq, cancel.clone())
+            .await?;
         // Declined checks count too: asking again on a retry is what made commits drag.
         if !passed_by_cap && let Ok(mut judged) = self.judged.lock() {
             judged.insert(tree.clone(), entry.clone());
@@ -374,6 +345,160 @@ impl WithCommitGate {
             )),
             Err(err) => Ok(Err(err)),
         }
+    }
+}
+
+/// Which of the two pre-commit runs ended first.
+enum FirstDone<C, R> {
+    Checks(C),
+    Review(R),
+}
+
+/// The judgement of failed checks, or `None` when they passed or there were none.
+fn checks_failure(verification: Option<&Verification>) -> Option<JudgedTree> {
+    let verification = verification.filter(|v| v.outcome != Outcome::Passed)?;
+    Some(JudgedTree::VerifyFailed(format!(
+        "pre-commit verification did not pass; nothing was committed.\n{}{}",
+        verification.summary, verification.detail
+    )))
+}
+
+/// The judgement of a review that found issues, or `None` when it did not (or none ran).
+fn review_failure(reviewed: Option<&(Verdict, bool)>, task_seq: u64) -> Option<JudgedTree> {
+    let Some((Verdict::Issues(findings), _)) = reviewed else {
+        return None;
+    };
+    Some(JudgedTree::ReviewFailed {
+        task_seq,
+        message: format!(
+            "the pre-commit review found issues; nothing was committed. Fix the real ones, stage and commit again. If a finding is wrong, do not commit around it: tell the user why and let them decide.\n{}",
+            super::review::findings_text(findings)
+        ),
+    })
+}
+
+impl WithCommitGate {
+    /// Runs the checks and the review of the staged content side by side. Either one
+    /// failing decides the commit, so the other is cancelled and awaited (nothing keeps
+    /// running or spending unrecorded); a commit needs both to pass. Returns the
+    /// judgement and whether the review passed only because its round cap was reached.
+    async fn check_and_review(
+        &self,
+        paths: &[String],
+        tree: &str,
+        task_seq: u64,
+        cancel: CancellationToken,
+    ) -> Result<(JudgedTree, bool)> {
+        let checks_cancel = cancel.child_token();
+        let review_cancel = cancel.child_token();
+        let changed: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
+        let checks = async {
+            match &self.verifier {
+                Some(verifier) => verifier
+                    .verify_commit(&changed, Some(tree), checks_cancel.clone())
+                    .await
+                    .map(Some),
+                None => Ok(None),
+            }
+        };
+        let review = async {
+            match &self.review {
+                Some(review) => Some(self.review(review, review_cancel.clone()).await),
+                None => None,
+            }
+        };
+        tokio::pin!(checks);
+        tokio::pin!(review);
+        let first = tokio::select! {
+            verification = &mut checks => FirstDone::Checks(verification),
+            reviewed = &mut review => FirstDone::Review(reviewed),
+        };
+        let (verification, reviewed) = match first {
+            FirstDone::Checks(verification) => {
+                let verification = match verification {
+                    Ok(verification) => verification,
+                    Err(err) => {
+                        review_cancel.cancel();
+                        review.await;
+                        return Err(err);
+                    }
+                };
+                if cancel.is_cancelled() {
+                    review.await;
+                    return Err(crate::domain::Error::Cancelled);
+                }
+                if let Some(failure) = checks_failure(verification.as_ref()) {
+                    review_cancel.cancel();
+                    review.await;
+                    return Ok((failure, false));
+                }
+                (verification, review.await)
+            }
+            FirstDone::Review(reviewed) => {
+                if cancel.is_cancelled() {
+                    let _ = checks.await;
+                    return Err(crate::domain::Error::Cancelled);
+                }
+                if let Some(failure) = review_failure(reviewed.as_ref(), task_seq) {
+                    checks_cancel.cancel();
+                    let _ = checks.await;
+                    return Ok((failure, false));
+                }
+                (checks.await?, reviewed)
+            }
+        };
+        if cancel.is_cancelled() {
+            return Err(crate::domain::Error::Cancelled);
+        }
+        if let Some(failure) = checks_failure(verification.as_ref())
+            .or_else(|| review_failure(reviewed.as_ref(), task_seq))
+        {
+            return Ok((failure, false));
+        }
+        let passed_by_cap = reviewed.is_some_and(|(_, by_cap)| by_cap);
+        Ok((JudgedTree::Passed, passed_by_cap))
+    }
+
+    /// The check key of a shell call worth tying to the work tree's content when it
+    /// passes: a foreground command that can stand in for one of the checks.
+    fn content_check_key(&self, input: &Value) -> Option<String> {
+        let evidence = self.evidence.as_ref()?;
+        let verifier = self.verifier.as_ref()?;
+        if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let command = input.get("command").and_then(Value::as_str)?;
+        let key = evidence.check_key(command);
+        verifier.may_reuse(&key).then_some(key)
+    }
+
+    /// Runs shell call `input` and, when it passes on content that did not change while
+    /// it ran, records `key` as passed on that content: a later write to an ignored file
+    /// clears the task's passes but not this, so the commit reuses it.
+    async fn run_recording_content(
+        &self,
+        key: String,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> Result<ToolOutput> {
+        let before = crate::safety::verify::work_tree_hash(&self.root, &cancel).await;
+        let output = self
+            .inner
+            .execute("shell".into(), input, cancel.clone())
+            .await?;
+        let (passed, background) = super::shell_outcome(&output);
+        if passed
+            && background.is_none()
+            && let Some(before) = before
+            && let Some(evidence) = &self.evidence
+            && crate::safety::verify::work_tree_hash(&self.root, &cancel)
+                .await
+                .as_deref()
+                == Some(before.as_str())
+        {
+            evidence.record_content_pass(&before, &key);
+        }
+        Ok(output)
     }
 }
 
@@ -411,6 +536,12 @@ impl ToolExecutor for WithCommitGate {
                 && let Err(reason) = self.gate(&command, cancel.clone()).await?
             {
                 return Ok(tool_output(format!("[pre-commit gate] {reason}"), true));
+            }
+            if name == "shell"
+                && !is_commit(&command)
+                && let Some(key) = self.content_check_key(&input)
+            {
+                return self.run_recording_content(key, input, cancel).await;
             }
             self.inner.execute(name, input, cancel).await
         })
@@ -608,5 +739,311 @@ mod tests {
         assert!(check_shape("git add . && git commit -m x").is_err());
         assert!(check_shape("git commit -m x > log").is_err());
         assert!(check_shape("git commit -m").is_err());
+    }
+
+    /// How Git Bash writes `path`: `/d/x` for `D:\x`; other platforms keep it.
+    fn bash_path(path: &Path) -> String {
+        let plain = crate::paths::plain(path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = plain.as_bytes();
+        if cfg!(windows) && bytes.get(1) == Some(&b':') {
+            let drive = char::from(bytes[0]).to_ascii_lowercase();
+            let rest = plain
+                .strip_prefix(|c: char| c.is_ascii_alphabetic())
+                .unwrap_or(&plain);
+            format!("/{drive}{}", rest.strip_prefix(':').unwrap_or(rest))
+        } else {
+            plain
+        }
+    }
+
+    #[test]
+    fn a_cd_to_the_workspace_root_does_not_split_the_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        let plain = crate::paths::plain(&root).to_string_lossy().into_owned();
+        let shape = |command: &str| check_shape(super::super::without_root_cd(&root, command));
+        for accepted in [
+            format!("cd {} && git commit -m x", bash_path(&root)),
+            format!("cd \"{plain}\" && git commit -m x"),
+            format!("cd '{plain}'; git commit -m 'fix: x'"),
+            "cd . && git commit -m x".to_owned(),
+        ] {
+            assert!(shape(&accepted).is_ok(), "{accepted}");
+        }
+        for refused in [
+            format!("cd {}/sub && git commit -m x", bash_path(&root)),
+            "cd .. && git commit -m x".to_owned(),
+            "cd $HOME && git commit -m x".to_owned(),
+            format!("cd {} || git commit -m x", bash_path(&root)),
+            format!("cd {} && git add . && git commit -m x", bash_path(&root)),
+            "git add . && git commit -m x".to_owned(),
+        ] {
+            assert!(shape(&refused).is_err(), "{refused}");
+        }
+    }
+
+    /// A Git repository with `a.txt` staged, `runs.log` and `.local/` ignored, and a
+    /// committer, so a gate that lets the commit through really commits.
+    fn staged_repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(root.join(".gitignore"), "runs.log\n.local/\n").unwrap();
+        std::fs::write(root.join("a.txt"), "uses display\n").unwrap();
+        git(&["add", ".gitignore", "a.txt"]);
+        (dir, root)
+    }
+
+    fn bypass() -> Arc<dyn crate::safety::permission::Authorizer> {
+        use crate::safety::permission::{LocalAuthorizer, Mode};
+        Arc::new(LocalAuthorizer {
+            mode: Mode::Bypass,
+            input: None,
+        })
+    }
+
+    fn checks(root: &Path, data: &Path, command: &str) -> CommandVerifier {
+        let store = crate::session::Store::open(data).unwrap();
+        let workspace =
+            Arc::new(crate::session::workspace::Workspace::new(root.to_path_buf(), store).unwrap());
+        CommandVerifier::new(
+            root.to_path_buf(),
+            vec![command.into()],
+            None,
+            workspace,
+            bypass(),
+        )
+    }
+
+    fn runs(root: &Path) -> usize {
+        std::fs::read_to_string(root.join("runs.log"))
+            .unwrap_or_default()
+            .matches("run")
+            .count()
+    }
+
+    async fn shell(gate: &WithCommitGate, command: &str) -> ToolOutput {
+        gate.execute(
+            "shell".into(),
+            serde_json::json!({ "command": command }),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn ok_note(text: &str) -> ToolOutput {
+        ToolOutput {
+            content: text.into(),
+            failed: false,
+            ..ToolOutput::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_the_model_passed_is_reused_by_the_commit_after_an_ignored_write() {
+        let (_dir, root) = staged_repo();
+        let data = tempfile::tempdir().unwrap();
+        let check = "echo run >> runs.log";
+        let evidence = Arc::new(super::super::Evidence::for_root(root.clone()));
+        let verifier = Arc::new(checks(&root, data.path(), check).with_evidence(evidence.clone()));
+        let tools = Arc::new(crate::tools::LocalTools::new(root.clone(), bypass()).unwrap());
+        let gate = WithCommitGate::new(tools, Some(verifier), None, root.clone())
+            .with_evidence(evidence.clone());
+
+        // The model runs the check itself, as the agent loop would note it.
+        let input = serde_json::json!({ "command": check });
+        let output = shell(&gate, check).await;
+        assert!(!output.failed, "{}", output.content);
+        evidence.observe("shell", &input, &output);
+        assert_eq!(runs(&root), 1);
+        // A note in an ignored file: the task's passes are cleared, the content is not.
+        std::fs::create_dir_all(root.join(".local")).unwrap();
+        std::fs::write(root.join(".local/notes.md"), "n\n").unwrap();
+        evidence.observe(
+            "write",
+            &serde_json::json!({ "path": ".local/notes.md" }),
+            &ok_note("Created .local/notes.md"),
+        );
+        assert!(!evidence.passed(check));
+        let committed = shell(&gate, "git commit -m first").await;
+        assert!(
+            !committed.content.contains("[pre-commit gate]"),
+            "{}",
+            committed.content
+        );
+        assert_eq!(runs(&root), 1, "the commit reused the model's run");
+
+        // A tracked file changed: that content was never checked, so the check runs.
+        std::fs::write(root.join("a.txt"), "uses display\nmore\n").unwrap();
+        evidence.observe(
+            "write",
+            &serde_json::json!({ "path": "a.txt" }),
+            &ok_note("Edited a.txt"),
+        );
+        let output = shell(&gate, "git add a.txt").await;
+        assert!(!output.failed, "{}", output.content);
+        let committed = shell(&gate, "git commit -m second").await;
+        assert!(
+            !committed.content.contains("[pre-commit gate]"),
+            "{}",
+            committed.content
+        );
+        assert_eq!(runs(&root), 2);
+    }
+
+    /// A reviewer model that never answers until it is cancelled: it marks the moment it
+    /// is asked (`started`, an ignored file) and notes the cancellation.
+    struct Hanging {
+        started: PathBuf,
+        cancelled: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl crate::domain::Provider for Hanging {
+        fn stream(
+            &self,
+            _request: crate::domain::ModelRequest,
+            _events: tokio::sync::mpsc::Sender<crate::domain::Event>,
+            cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<crate::domain::ModelResponse>> {
+            let cancelled = self.cancelled.clone();
+            std::fs::write(&self.started, "asked\n").unwrap();
+            Box::pin(async move {
+                cancel.cancelled().await;
+                cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(crate::domain::Error::Cancelled)
+            })
+        }
+    }
+
+    fn builtin_review(
+        provider: Arc<dyn crate::domain::Provider>,
+        tools: Arc<dyn ToolExecutor>,
+    ) -> Arc<CommitReview> {
+        use crate::safety::gates::review::{ReviewSettings, Reviewer};
+        Arc::new(CommitReview::Builtin {
+            mode: crate::safety::gates::Switch::On,
+            block: crate::safety::gates::review_command::Severity::High,
+            reviewer: Reviewer {
+                provider,
+                tools,
+                settings: ReviewSettings {
+                    max_turns: 3,
+                    max_output_tokens: 1000,
+                    prices: None,
+                    context_tokens: 100_000,
+                    project_context: None,
+                },
+                ledger: Default::default(),
+                rules: None,
+                instructions: None,
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn the_checks_and_the_review_run_side_by_side_and_either_failure_stops_the_other() {
+        let data = tempfile::tempdir().unwrap();
+
+        // A slow check and a review that finds an issue at once: the review decides.
+        let (_dir, root) = staged_repo();
+        let tools: Arc<dyn ToolExecutor> =
+            Arc::new(crate::tools::LocalTools::new(root.clone(), bypass()).unwrap());
+        let reviewer = Arc::new(Reviewing {
+            reply: "a.txt:1 - uses display - breaks rule 1",
+            calls: Default::default(),
+        });
+        let gate = WithCommitGate::new(
+            tools.clone(),
+            Some(Arc::new(checks(&root, data.path(), "sleep 60"))),
+            Some(builtin_review(reviewer, tools.clone())),
+            root.clone(),
+        );
+        let started = std::time::Instant::now();
+        let refused = shell(&gate, "git commit -m x").await;
+        assert!(
+            refused.content.contains("review found issues"),
+            "{}",
+            refused.content
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "the check was cancelled, not waited for: {:?}",
+            started.elapsed()
+        );
+
+        // A check that fails only once the review has been asked, and a review that
+        // never answers: the check decides and the review is cancelled.
+        std::fs::create_dir_all(root.join(".local")).unwrap();
+        let review_asked = root.join(".local/review.started");
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hanging = Arc::new(Hanging {
+            started: review_asked.clone(),
+            cancelled: cancelled.clone(),
+        });
+        let fails_once_the_review_is_asked = "for i in $(seq 600); do \
+             [ -f .local/review.started ] && exit 1; sleep 0.1; done; exit 2";
+        let gate = WithCommitGate::new(
+            tools.clone(),
+            Some(Arc::new(checks(
+                &root,
+                data.path(),
+                fails_once_the_review_is_asked,
+            ))),
+            Some(builtin_review(hanging, tools.clone())),
+            root.clone(),
+        );
+        let refused =
+            tokio::time::timeout(Duration::from_secs(90), shell(&gate, "git commit -m x"))
+                .await
+                .expect("the failed check cancels the review instead of waiting for it");
+        assert!(
+            refused.content.contains("verification did not pass"),
+            "{}",
+            refused.content
+        );
+        assert!(
+            review_asked.exists(),
+            "the review was asked while the check ran"
+        );
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Both pass: the commit goes through.
+        let clean = Arc::new(Reviewing {
+            reply: crate::safety::gates::review::NO_ISSUES,
+            calls: Default::default(),
+        });
+        let gate = WithCommitGate::new(
+            tools.clone(),
+            Some(Arc::new(checks(&root, data.path(), "exit 0"))),
+            Some(builtin_review(clean, tools.clone())),
+            root.clone(),
+        );
+        let committed = shell(&gate, "git commit -m x").await;
+        assert!(
+            !committed.content.contains("[pre-commit gate]"),
+            "{}",
+            committed.content
+        );
+        let log = std::process::Command::new("git")
+            .args(["log", "--oneline"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).lines().count(), 1);
     }
 }

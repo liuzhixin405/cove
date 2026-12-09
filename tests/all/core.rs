@@ -470,6 +470,167 @@ async fn task_end_hooks_receive_distinct_persisted_task_ids_and_verification() {
     assert_eq!(entries[1].2, None);
 }
 
+fn checks(outcome: cove::safety::verify::Outcome) -> Option<cove::safety::verify::Verification> {
+    Some(cove::safety::verify::Verification {
+        outcome,
+        summary: format!("{outcome:?}"),
+        detail: String::new(),
+    })
+}
+
+#[tokio::test]
+async fn a_failed_check_is_not_run_again_when_the_reply_changed_nothing() {
+    use cove::safety::verify::Outcome;
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider {
+        responses: Mutex::new(VecDeque::from([
+            response(vec![Block::Text("done".into())]),
+            // The failure is handed back; the reply only explains it.
+            response(vec![Block::Text(
+                "these failures were there before my change; nothing changed".into(),
+            )]),
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let verifier = Arc::new(SequenceVerifier(Mutex::new(VecDeque::from([
+        checks(Outcome::Failed),
+        checks(Outcome::Failed),
+    ]))));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(tools(dir.path(), Mode::Auto)),
+        limits(),
+    )
+    .unwrap()
+    .with_verifier(Some(verifier.clone()));
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let report = agent
+        .run("fix it".into(), tx, CancellationToken::new())
+        .await
+        .unwrap();
+    drain.await.unwrap();
+    assert_eq!(report.verification, Some(Outcome::Failed));
+    assert_eq!(report.model_calls, 2, "no second failure was handed back");
+    assert_eq!(
+        verifier.0.lock().unwrap().len(),
+        1,
+        "the checks ran once, not again on the same files"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_check_runs_again_after_the_reply_changed_a_file() {
+    use cove::safety::verify::Outcome;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("code.txt"), "old").unwrap();
+    let provider = Arc::new(FakeProvider {
+        responses: Mutex::new(VecDeque::from([
+            response(vec![Block::Text("done".into())]),
+            response(vec![Block::ToolUse {
+                id: "call-1".into(),
+                name: "edit".into(),
+                input: json!({"path":"code.txt","old":"old","new":"new"}),
+                extra: None,
+            }]),
+            response(vec![Block::Text("fixed".into())]),
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let verifier = Arc::new(SequenceVerifier(Mutex::new(VecDeque::from([
+        checks(Outcome::Failed),
+        checks(Outcome::Passed),
+    ]))));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(tools(dir.path(), Mode::Auto)),
+        limits(),
+    )
+    .unwrap()
+    .with_verifier(Some(verifier.clone()));
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let report = agent
+        .run("fix it".into(), tx, CancellationToken::new())
+        .await
+        .unwrap();
+    drain.await.unwrap();
+    assert_eq!(report.verification, Some(Outcome::Passed));
+    assert_eq!(report.model_calls, 3);
+    assert!(
+        verifier.0.lock().unwrap().is_empty(),
+        "the checks ran again"
+    );
+}
+
+/// The user's text, typed while a tool ran, riding on that tool's result once.
+#[derive(Default)]
+struct TypedDuringTools(Mutex<bool>);
+
+impl cove::engine::turn::TurnHook for TypedDuringTools {
+    fn tool_note(
+        &self,
+        _name: &str,
+        _input: &serde_json::Value,
+        _output: &cove::tools::ToolOutput,
+    ) -> Option<String> {
+        let mut sent = self.0.lock().unwrap();
+        if *sent {
+            return None;
+        }
+        *sent = true;
+        Some(format!(
+            "{}\nI started the database, try again",
+            cove::session::turns::STEER_PREFIXES[0]
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_check_runs_again_after_the_user_typed_along_with_a_read() {
+    use cove::safety::verify::Outcome;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("notes.txt"), "n").unwrap();
+    let provider = Arc::new(FakeProvider {
+        responses: Mutex::new(VecDeque::from([
+            response(vec![Block::Text("done".into())]),
+            // Only a read after the failure, but the user's words come with its result.
+            response(vec![Block::ToolUse {
+                id: "call-1".into(),
+                name: "read".into(),
+                input: json!({"path":"notes.txt"}),
+                extra: None,
+            }]),
+            response(vec![Block::Text("ok, the database is up".into())]),
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let verifier = Arc::new(SequenceVerifier(Mutex::new(VecDeque::from([
+        checks(Outcome::Failed),
+        checks(Outcome::Passed),
+    ]))));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(tools(dir.path(), Mode::Auto)),
+        limits(),
+    )
+    .unwrap()
+    .with_verifier(Some(verifier.clone()))
+    .with_turn_hook(Arc::new(TypedDuringTools::default()));
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let report = agent
+        .run("fix it".into(), tx, CancellationToken::new())
+        .await
+        .unwrap();
+    drain.await.unwrap();
+    assert_eq!(report.verification, Some(Outcome::Passed));
+    assert!(
+        verifier.0.lock().unwrap().is_empty(),
+        "the user's words could change the result, so the checks ran again"
+    );
+}
+
 /// First call hangs forever (a slow model mid-generation); later calls use `inner`.
 struct HangOnce {
     first: std::sync::atomic::AtomicBool,

@@ -216,6 +216,15 @@ impl TurnMachine {
         }
     }
 
+    /// The checks failed, and since then nothing ran that could change their result
+    /// (no tool call that may change files or the environment, no word from the user):
+    /// running them again would fail the same way, so the task ends with the failure.
+    #[must_use]
+    pub fn on_unchanged_failure(&mut self) -> VerifyDecision {
+        self.verify_failures = self.verify_failures.max(self.max_verify_rounds);
+        VerifyDecision::FinishWithoutReview
+    }
+
     /// Whether the final review should be warned that quota is nearly exhausted.
     pub fn near_quota(&self) -> bool {
         self.calls_used.saturating_add(2) > self.max_turns
@@ -375,5 +384,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_unchanged_failure_ends_the_task_and_feeds_back_no_more() {
+        let mut machine = TurnMachine::new(50, 3, 3);
+        assert_eq!(
+            machine.on_verification(Some(Outcome::Failed), false),
+            VerifyDecision::FeedBackFailure
+        );
+        assert_eq!(
+            machine.on_unchanged_failure(),
+            VerifyDecision::FinishWithoutReview
+        );
+        // Spent: a later failure in the same run is not handed back either.
+        assert_eq!(
+            machine.on_verification(Some(Outcome::Failed), false),
+            VerifyDecision::FinishWithoutReview
+        );
     }
 }

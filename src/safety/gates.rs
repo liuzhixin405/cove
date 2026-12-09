@@ -14,6 +14,7 @@ pub mod review_command;
 
 use std::{
     collections::{HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 
@@ -118,6 +119,76 @@ pub fn normalize_command(command: &str) -> String {
     command.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// `command` without a leading `cd <dir> &&` (or `cd <dir>;`) whose `<dir>` is the
+/// workspace root `root`: the shell tool already starts there, so the prefix changes
+/// nothing about what runs. Another directory, or a target the shell would expand or
+/// unescape (`$VAR`, `~`, globs, an unquoted backslash), keeps the line as written.
+pub(crate) fn without_root_cd<'a>(root: &Path, command: &'a str) -> &'a str {
+    let Some(after_cd) = command.trim_start().strip_prefix("cd") else {
+        return command;
+    };
+    if !after_cd.starts_with([' ', '\t']) {
+        return command;
+    }
+    let target_and_rest = after_cd.trim_start();
+    let (target, rest) = match target_and_rest.chars().next() {
+        Some(quote @ ('"' | '\'')) => {
+            let Some((target, rest)) = target_and_rest
+                .strip_prefix(quote)
+                .and_then(|quoted| quoted.split_once(quote))
+            else {
+                return command;
+            };
+            // Inside double quotes `$` and backticks still expand.
+            if quote == '"' && target.contains(['$', '`']) {
+                return command;
+            }
+            (target, rest)
+        }
+        _ => {
+            let end = target_and_rest
+                .find(|c: char| c.is_whitespace() || c == ';' || c == '&')
+                .unwrap_or(target_and_rest.len());
+            let (target, rest) = target_and_rest.split_at(end);
+            let expands = |c: char| {
+                matches!(
+                    c,
+                    '$' | '`' | '~' | '*' | '?' | '[' | '{' | '\\' | '"' | '\'' | '(' | '|'
+                )
+            };
+            if target.contains(expands) {
+                return command;
+            }
+            (target, rest)
+        }
+    };
+    let rest = rest.trim_start();
+    let Some(next) = rest
+        .strip_prefix("&&")
+        .or_else(|| rest.strip_prefix(';'))
+        .map(str::trim_start)
+    else {
+        return command;
+    };
+    let is_root = !target.is_empty()
+        && crate::safety::permission::file_key(root, target) == crate::paths::key(root);
+    if is_root && !next.is_empty() {
+        next
+    } else {
+        command
+    }
+}
+
+/// `command` without a final `2>&1`: merging stderr into stdout leaves the exit code,
+/// and so the check's outcome, unchanged.
+fn without_stderr_merge(command: &str) -> &str {
+    let trimmed = command.trim_end();
+    trimmed
+        .strip_suffix("2>&1")
+        .filter(|before| before.ends_with([' ', '\t']))
+        .map_or(trimmed, str::trim_end)
+}
+
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct CheckRecord {
     pub command: String,
@@ -186,13 +257,15 @@ pub struct Evidence {
     /// Checks that passed on a work tree's exact content, by Git tree hash; kept across
     /// tasks, so content tested once is not tested again before a commit.
     by_tree: Mutex<VecDeque<(String, HashSet<String>)>>,
+    /// The workspace root: a shell line's leading `cd <root> &&` is not part of its check.
+    root: Option<PathBuf>,
 }
 
 /// Trees whose passed checks are kept; the oldest goes first.
 const TREES_KEPT: usize = 16;
 
 fn is_simple_cargo_subset(command: &str) -> bool {
-    if command.contains(['&', ';', '|', '>', '<', '\n', '`', '$']) {
+    if !is_plain(command) {
         return false;
     }
     let words: Vec<&str> = command.split_whitespace().collect();
@@ -216,6 +289,18 @@ fn command_covered(passed: &HashSet<String>, command: &str) -> bool {
     passed.contains(&command) || (is_simple_cargo_subset(&command) && passed.contains("cargo test"))
 }
 
+/// A single command with no chaining, pipe, redirection or expansion: its exit code is
+/// the command's own.
+fn is_plain(command: &str) -> bool {
+    !command.contains(['&', ';', '|', '>', '<', '\n', '`', '$'])
+}
+
+/// Whether a passing run of `key` (a [`Evidence::check_key`]) covers one of `checks`.
+pub(crate) fn covers_any(key: &str, checks: &[String]) -> bool {
+    let one = HashSet::from([key.to_owned()]);
+    checks.iter().any(|check| command_covered(&one, check))
+}
+
 pub(crate) fn shell_may_change_files(command: &str) -> bool {
     let dialect = Dialect::for_command(command);
     (!classify::auto_approvable(command, dialect)
@@ -224,7 +309,7 @@ pub(crate) fn shell_may_change_files(command: &str) -> bool {
         || classify::may_rewrite_sources(command, dialect)
 }
 
-fn shell_outcome(output: &ToolOutput) -> (bool, Option<u32>) {
+pub(crate) fn shell_outcome(output: &ToolOutput) -> (bool, Option<u32>) {
     if let Some(crate::tools::ToolResultMeta::Shell {
         exit_code,
         timed_out,
@@ -258,6 +343,41 @@ fn shell_outcome(output: &ToolOutput) -> (bool, Option<u32>) {
 }
 
 impl Evidence {
+    /// Evidence for the workspace at `root`.
+    pub fn for_root(root: PathBuf) -> Self {
+        Self {
+            root: Some(root),
+            ..Self::default()
+        }
+    }
+
+    /// The form a shell line is recorded and compared in: whitespace collapsed, a
+    /// leading `cd <workspace root> &&` and a final `2>&1` dropped (neither changes what
+    /// runs or its exit code). Pipes and other chaining stay, so they never match a check.
+    pub fn check_key(&self, command: &str) -> String {
+        let command = match &self.root {
+            Some(root) => without_root_cd(root, command),
+            None => command,
+        };
+        normalize_command(without_stderr_merge(command))
+    }
+
+    /// `key` passed on content hashing to `tree` (the same before and after the run),
+    /// unless a background command that may change files is still running.
+    pub fn record_content_pass(&self, tree: &str, key: &str) {
+        let quiet = self
+            .with(|state| {
+                !state
+                    .in_flight
+                    .values()
+                    .any(|(_, cmd)| shell_may_change_files(cmd))
+            })
+            .unwrap_or(false);
+        if quiet {
+            self.record_tree_pass(tree, key);
+        }
+    }
+
     fn with<T>(&self, f: impl FnOnce(&mut EvidenceState) -> T) -> Option<T> {
         self.state.lock().ok().map(|mut state| f(&mut state))
     }
@@ -437,17 +557,18 @@ impl Evidence {
 
     /// Updates the evidence from one finished tool call.
     pub fn observe(&self, name: &str, input: &Value, output: &ToolOutput) {
+        let raw = input
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        // The whole line decides what it may change; the key is what a check compares.
+        let command = normalize_command(raw);
+        let key = self.check_key(raw);
         self.with(|state| {
             if !output.failed && !crate::tools::meta::non_mutating_tool(name) {
                 state.did_work = true;
             }
             if name == "shell" {
-                let command = normalize_command(
-                    input
-                        .get("command")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default(),
-                );
                 if command.is_empty() {
                     return;
                 }
@@ -467,9 +588,9 @@ impl Evidence {
                     return;
                 }
                 if passed {
-                    state.passed.insert(command.clone());
+                    state.passed.insert(key);
                 } else {
-                    state.passed.remove(&command);
+                    state.passed.remove(&key);
                 }
                 for action in git_actions(&command) {
                     state.git.push(GitEvent {
@@ -491,6 +612,7 @@ impl Evidence {
     /// Updates evidence when background shell command `id` finishes: only valid if no
     /// check-invalidating change bumped `epoch` since `id` started.
     pub fn observe_background(&self, id: u32, command: &str, output: &ToolOutput) {
+        let key = self.check_key(command);
         self.with(|state| {
             let command = normalize_command(command);
             if command.is_empty() {
@@ -509,9 +631,9 @@ impl Evidence {
             }
             if epoch_matches {
                 if passed {
-                    state.passed.insert(command.clone());
+                    state.passed.insert(key);
                 } else {
-                    state.passed.remove(&command);
+                    state.passed.remove(&key);
                 }
             }
             for action in git_actions(&command) {
@@ -633,8 +755,8 @@ impl Assembly {
     pub fn new(settings: &crate::config::Settings, parts: Parts) -> Self {
         use std::sync::Arc;
         let config = GateConfig::from_json(&settings.file);
-        let evidence = Arc::new(Evidence::default());
         let root = settings.cwd.clone();
+        let evidence = Arc::new(Evidence::for_root(root.clone()));
         let detected = settings.file.get("done_verify_commands").is_none()
             && settings
                 .file
@@ -866,6 +988,50 @@ mod tests {
         ));
         assert!(!verification_preapproved(Mode::Plan, false, "cargo check"));
         assert!(verification_preapproved(Mode::Default, true, "cargo fmt"));
+    }
+
+    #[test]
+    fn a_cd_to_the_root_and_a_final_stderr_merge_do_not_hide_a_passing_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let plain = crate::paths::plain(&root).to_string_lossy().into_owned();
+        let ok = "exit_code=Some(0) timed_out=false truncated=false encoding_warning=false";
+        let ran = |command: &str| {
+            let evidence = Evidence::for_root(root.clone());
+            evidence.observe(
+                "shell",
+                &serde_json::json!({ "command": command }),
+                &out(ok, false),
+            );
+            evidence
+        };
+        for counted in [
+            format!("cd \"{plain}\" && cargo test"),
+            format!("cd '{plain}'; cargo test 2>&1"),
+            "cd . && cargo  test".to_owned(),
+            "cargo test 2>&1".to_owned(),
+        ] {
+            let evidence = ran(&counted);
+            assert!(evidence.passed("cargo test"), "{counted}");
+            assert!(evidence.passed("cargo test --lib foo::"), "{counted}");
+        }
+        for not_counted in [
+            "cd .. && cargo test".to_owned(),
+            "cd $HOME && cargo test".to_owned(),
+            "cargo test 2>&1 | tail -5".to_owned(),
+            format!("cd \"{plain}\" && cargo test | grep ok"),
+            "cargo test >log 2>&1".to_owned(),
+        ] {
+            assert!(!ran(&not_counted).passed("cargo test"), "{not_counted}");
+        }
+        // Without a known root the line is compared as written.
+        let unrooted = Evidence::default();
+        unrooted.observe(
+            "shell",
+            &serde_json::json!({ "command": "cd . && cargo test" }),
+            &out(ok, false),
+        );
+        assert!(!unrooted.passed("cargo test"));
     }
 
     #[test]

@@ -469,7 +469,10 @@ async fn background_agent_interrupt_restart_resume_notify_and_merge() {
         ),
     ])
     .await;
-    let (ok, _, stderr) = run(cli_with(root.path(), data.path(), &server.url, "60")
+    // The deadline ends the first run while the background agent's call hangs. It has to
+    // outlast spawning the worktree agent and the parent's two calls on a busy machine
+    // (6 s was too short under the full parallel suite); everything past that is waiting.
+    let (ok, _, stderr) = run(cli_with(root.path(), data.path(), &server.url, "20")
         .args(["-p", "add a feature in the background"]))
     .await;
     assert!(ok, "{stderr}");

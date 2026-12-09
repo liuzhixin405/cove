@@ -263,6 +263,11 @@ pub struct TaskReport {
     pub model_calls: u32,
     pub tools_run: u32,
     pub tools_failed: u32,
+    /// Tool calls that ran and may change files or the environment (not read-only or
+    /// session-only ones).
+    changing_tools_run: u32,
+    /// User text delivered along with a tool result (typed while the tools ran).
+    typed_with_results: u32,
     /// True when any mutating tool failed or the final read-only batch ended unhealed.
     pub unrecovered_tool_failure: bool,
     mutating_tool_failed: bool,
@@ -276,6 +281,18 @@ pub struct TaskReport {
     pub stop: Option<Stop>,
     /// Tool calls of the round in progress, for the progress check.
     round: Vec<Observed>,
+}
+
+/// What could change the result of the end-of-task checks: the tool calls that may
+/// change files or the environment, and the user's inputs (as their own message or along
+/// with a tool result). Equal counts before and after a reply mean nothing of that ran.
+fn what_could_change_the_checks(report: &TaskReport, progress: &Progress) -> (u32, u32) {
+    (
+        report.changing_tools_run,
+        progress
+            .user_inputs()
+            .saturating_add(report.typed_with_results),
+    )
 }
 
 impl TaskReport {
@@ -2212,6 +2229,10 @@ impl Agent {
         });
         for hook in &self.turn_hooks {
             if let Some(note) = hook.tool_note(&call.name, &call.input, &output) {
+                // Text the user typed rides on the result: it is input all the same.
+                if crate::session::is_steer(&note) {
+                    report.typed_with_results += 1;
+                }
                 output.content.push('\n');
                 output.content.push_str(&note);
             }
@@ -2234,6 +2255,9 @@ impl Agent {
         .await?;
         report.tools_run += 1;
         report.tools_failed += u32::from(failed);
+        if !output.refused && !crate::tools::meta::non_mutating_tool(&call.name) {
+            report.changing_tools_run += 1;
+        }
         emit(
             events,
             cancel,
@@ -2276,6 +2300,9 @@ impl Agent {
             STREAM_RETRIES,
             VERIFY_ROUNDS,
         );
+        // After a failed end-of-task check: what could change its result, counted when
+        // the failure went to the model (see `what_could_change_the_checks`).
+        let mut failed_checks_at: Option<(u32, u32)> = None;
         loop {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -2600,7 +2627,29 @@ impl Agent {
                 let mut verify_outcome = None;
                 let mut verify_detail = String::new();
                 let mut checks_skipped = false;
-                if let Some(verifier) = &self.verifier {
+                // Failed before, and nothing since could change the result (no tool call
+                // that may change files or the environment, no word from the user, no
+                // background command still going): running the checks again would only
+                // fail the same way.
+                let background_quiet = self
+                    .tools
+                    .jobs()
+                    .is_none_or(|jobs| jobs.running() == 0 && jobs.undelivered() == 0);
+                let unchanged_failure = background_quiet
+                    && failed_checks_at == Some(what_could_change_the_checks(report, &progress));
+                if unchanged_failure {
+                    report.verification = Some(Outcome::Failed);
+                    verify_outcome = Some(Outcome::Failed);
+                    emit(
+                        &events,
+                        &cancel,
+                        Event::Notice(
+                            "[验证] 上一轮自动验证失败后，没有改文件、运行命令或新的输入，结果不会变，不再重跑；验证未通过"
+                                .into(),
+                        ),
+                    )
+                    .await?;
+                } else if let Some(verifier) = &self.verifier {
                     let check_cancel = cancel.child_token();
                     let ran = match &self.skip_checks {
                         Some(skip) => {
@@ -2647,11 +2696,15 @@ impl Agent {
                         None => return Err(Error::Cancelled),
                     }
                 }
-                let proceed_to_review = match machine
-                    .on_verification(verify_outcome, checks_skipped)
-                {
+                let decision = if unchanged_failure {
+                    machine.on_unchanged_failure()
+                } else {
+                    machine.on_verification(verify_outcome, checks_skipped)
+                };
+                let proceed_to_review = match decision {
                     crate::engine::turn_machine::VerifyDecision::ProceedToReview => true,
                     crate::engine::turn_machine::VerifyDecision::FeedBackFailure => {
+                        failed_checks_at = Some(what_could_change_the_checks(report, &progress));
                         let mut switched = false;
                         if let Some(notice) = self
                             .policy

@@ -932,6 +932,9 @@ pub struct CommandVerifier {
     /// Tests failing before the task's changes, per command and changed-file set;
     /// `None` when the baseline run gave no answer.
     baselines: Mutex<HashMap<String, Option<BTreeSet<String>>>>,
+    /// The project's whole-suite test commands, found once: [`Self::may_reuse`] asks on
+    /// every shell call, and finding them may walk the tree.
+    full_suite: std::sync::OnceLock<Vec<String>>,
 }
 
 impl CommandVerifier {
@@ -955,6 +958,7 @@ impl CommandVerifier {
             evidence: None,
             ledger: None,
             baselines: Mutex::default(),
+            full_suite: std::sync::OnceLock::new(),
         }
     }
 
@@ -999,6 +1003,23 @@ impl CommandVerifier {
                 .detected
                 .as_ref()
                 .is_some_and(|(tests, _)| *tests && !test_commands(&self.root, &[]).is_empty())
+    }
+
+    /// Whether a passing shell run of `key` (an [`Evidence::check_key`]) can stand in for
+    /// a check here, so tying it to the work tree's content is worth two tree hashes: it
+    /// covers a configured check or the project's whole-suite test command.
+    pub fn may_reuse(&self, key: &str) -> bool {
+        if crate::safety::gates::covers_any(key, &self.commands) {
+            return true;
+        }
+        self.detected.as_ref().is_some_and(|(tests, _)| {
+            *tests
+                && crate::safety::gates::covers_any(
+                    key,
+                    self.full_suite
+                        .get_or_init(|| test_commands(&self.root, &[])),
+                )
+        })
     }
 
     /// The task's changed files that scope the checks: scratch files it created and then

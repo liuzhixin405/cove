@@ -758,9 +758,11 @@ async fn init_drafts_with_the_model_and_applies_without_overwriting() {
 async fn commit_takes_staged_content_or_a_selection_and_never_pushes() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
+    // The pre-commit review is not what this test is about, and with no model behind
+    // NOWHERE each review only waits out the connection retries (about 20 s a commit).
     std::fs::write(
         data.path().join("config.json"),
-        r#"{"done_verify_commands":["git --version"]}"#,
+        r#"{"done_verify_commands":["git --version"],"commit_review":"off"}"#,
     )
     .unwrap();
     git(root.path(), &["init", "-q"]);
