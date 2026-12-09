@@ -134,6 +134,9 @@ struct State {
     pinned: bool,
     routed_fast: bool,
     last: Option<String>,
+    /// The model this conversation already picked for images; it stays until the
+    /// provider or its models change, so the switch notice is said once.
+    vision: Option<String>,
     fell_back: bool,
     failed_batches: u32,
     fast_failures: VecDeque<bool>,
@@ -260,6 +263,7 @@ impl ModelRouter {
         state.pinned = false;
         state.routed_fast = false;
         state.last = None;
+        state.vision = None;
     }
 
     pub fn main_model(&self) -> String {
@@ -333,6 +337,16 @@ impl ModelPolicy for ModelRouter {
             state.routed_fast = state.fast_distinct() == Some(pinned.as_str());
             state.announce = Some(format!("本任务用 {pinned}（/model next 指定）"));
             state.task = Some(pinned);
+            return;
+        }
+        let known_vision = has_images
+            .then(|| state.vision.clone())
+            .flatten()
+            .filter(|vision| models::vision_capable(vision));
+        if let Some(vision) = known_vision {
+            state.routed_fast = state.fast_distinct() == Some(vision.as_str());
+            state.announce = None;
+            state.task = Some(vision);
             return;
         }
         let Some(fast) = state.fast_distinct().map(str::to_owned) else {
@@ -428,15 +442,34 @@ impl ModelPolicy for ModelRouter {
 }
 
 impl ModelRouter {
-    /// A task that needed a vision model stays on it, so the switch notice is
-    /// emitted once instead of on every request in the same task.
+    /// The conversation keeps the model it picked for images, so the switch
+    /// notice is emitted once instead of on every request.
     fn remember_vision_model(&self, model: &str, vision: &str, background: bool) {
         let mut state = self.state();
+        state.vision = Some(vision.to_owned());
         if !background && state.task.as_deref() == Some(model) {
             state.task = Some(vision.to_owned());
             state.routed_fast = state.fast_distinct() == Some(vision);
             state.announce = None;
         }
+    }
+
+    /// The model for a request carrying images: the one this conversation
+    /// already picked, else the first candidate that can see them. The flag says
+    /// whether the choice is new and therefore worth a notice.
+    fn vision_pick(&self, candidates: &[String]) -> Option<(String, bool)> {
+        let state = self.state();
+        if let Some(known) = state
+            .vision
+            .clone()
+            .filter(|known| models::vision_capable(known))
+        {
+            return Some((known, false));
+        }
+        candidates
+            .iter()
+            .find(|candidate| models::vision_capable(candidate))
+            .map(|candidate| (candidate.clone(), true))
     }
 
     fn stream_inner(
@@ -478,19 +511,20 @@ impl ModelRouter {
                 emit(&events, &cancel, Event::Notice(announce)).await?;
             }
             if images && !models::vision_capable(&model) {
-                match candidates
-                    .iter()
-                    .find(|candidate| models::vision_capable(candidate))
-                {
-                    Some(vision) => {
-                        self.remember_vision_model(&model, vision, background);
-                        emit(
-                            &events,
-                            &cancel,
-                            Event::Notice(format!("{model} 可能不支持图片；本次请求改用 {vision}")),
-                        )
-                        .await?;
-                        model = vision.clone();
+                match self.vision_pick(&candidates) {
+                    Some((vision, first_time)) => {
+                        self.remember_vision_model(&model, &vision, background);
+                        if first_time {
+                            emit(
+                                &events,
+                                &cancel,
+                                Event::Notice(format!(
+                                    "{model} 可能不支持图片；本会话改用 {vision}"
+                                )),
+                            )
+                            .await?;
+                        }
+                        model = vision;
                     }
                     None => {
                         emit(
@@ -660,6 +694,34 @@ mod tests {
             router.model_for(Purpose::Task).as_deref(),
             Some("deepseek-v4-flash")
         );
+    }
+
+    #[test]
+    fn vision_choice_sticks_to_the_conversation() {
+        let router = self::router(Some("deepseek-v4-flash"));
+        let candidates = vec!["deepseek-v4-flash".to_owned(), "premium".to_owned()];
+        // The first request carrying images says which model it picked ...
+        assert_eq!(
+            router.vision_pick(&candidates),
+            Some(("deepseek-v4-flash".to_owned(), true))
+        );
+        router.remember_vision_model("premium", "deepseek-v4-flash", false);
+        // ... and later requests reuse it without a notice.
+        assert_eq!(
+            router.vision_pick(&candidates),
+            Some(("deepseek-v4-flash".to_owned(), false))
+        );
+        // A later task that opens with an image goes straight to that model.
+        router.end_task(true);
+        router.begin_task_with_images("look at this", true);
+        assert_eq!(
+            router.model_for(Purpose::Task).as_deref(),
+            Some("deepseek-v4-flash")
+        );
+        // A complex task without images still routes by its own content.
+        router.end_task(true);
+        router.begin_task("refactor the parser in a.rs b.rs");
+        assert_eq!(router.model_for(Purpose::Task).as_deref(), Some("premium"));
     }
 
     #[test]
