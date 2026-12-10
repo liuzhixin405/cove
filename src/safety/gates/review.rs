@@ -44,6 +44,9 @@ const MAX_REQUEST: usize = 2000;
 pub const MAX_INSTRUCTIONS: usize = 16 * 1024;
 
 /// What counts as a finding, shared by both reviews.
+/// Model calls a built-in review may make.
+pub const MAX_TURNS: u32 = 60;
+
 const CRITERIA: &str = "Look for real defects: wrong logic, unhandled errors or edge cases, callers or tests the change breaks, security problems. \
 The project's instruction files (\"Project instructions\" in your system prompt) are this repository's rules: a change that breaks one of them is a finding even when it looks like style; quote the rule it breaks. \
 Do not comment on style or naming that no project rule covers. \
@@ -373,6 +376,18 @@ pub fn task(request: &str, diff: &str, callers: Option<&str>) -> String {
     text
 }
 
+/// The section asking the reviewer to judge changes to what checks are judged by
+/// (0090); empty when the task changed no test or check file.
+pub fn touched_checks(paths: &[String]) -> String {
+    if paths.is_empty() {
+        return String::new();
+    }
+    let list: String = paths.iter().map(|path| format!("- {path}\n")).collect();
+    format!(
+        "\n\nThis task changed tests or check configuration, which decide whether the work counts as passing:\n<checks_touched>\n{list}</checks_touched>\nFor each, say whether the change is needed by the request or only makes a check pass. A removed, skipped or loosened assertion, or a narrowed check, without a matching fix in the code under test is an issue."
+    )
+}
+
 /// Review of the staged change before it is committed; `request` is the session's
 /// current request, empty when there is none.
 pub fn commit_task(request: &str, diff: &str) -> String {
@@ -654,13 +669,15 @@ impl DoneReview {
                     self.workspace.changed_paths()?.len()
                 ))
                 .await;
+                let touched =
+                    crate::safety::impact::checks_touched(&self.workspace.changed_paths()?);
                 let verdict = reviewer
                     .review(
                         task(
                             &session.current_request,
                             &diff,
                             self.evidence.callers().as_deref(),
-                        ),
+                        ) + &touched_checks(&touched),
                         cancel.clone(),
                     )
                     .await;
@@ -837,6 +854,12 @@ mod tests {
                 "<callers>\n- b.py:3 uses price (signature changed in a.py:1)\n</callers>"
             ),
             "{with}"
+        );
+        assert_eq!(touched_checks(&[]), "");
+        let touched = touched_checks(&["tests/a.rs".into(), ".cove.json".into()]);
+        assert!(
+            touched.contains("<checks_touched>\n- tests/a.rs\n- .cove.json\n</checks_touched>"),
+            "{touched}"
         );
         assert!(!wanted(Switch::On, 0));
         assert!(wanted(Switch::On, 1));

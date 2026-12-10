@@ -400,6 +400,29 @@ fn entry_block(scope: Scope, entry: &Entry, limit: usize) -> String {
     )
 }
 
+/// The entries whose content is in each session's context for its current task (this
+/// task's note or an earlier one still in the history), for the task ledger: written by
+/// [`MemoryRecall`], taken when the task ends.
+#[derive(Default)]
+pub struct Injected(Mutex<HashMap<String, Vec<String>>>);
+
+impl Injected {
+    fn set(&self, session: &str, ids: Vec<String>) {
+        if let Ok(mut map) = self.0.lock() {
+            map.insert(session.to_owned(), ids);
+        }
+    }
+
+    /// The ids injected for `session`'s current task (full ids), cleared.
+    pub fn take(&self, session: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(session))
+            .unwrap_or_default()
+    }
+}
+
 /// Injects memories into each new task's first message: everything the first time in a
 /// session (and after a compaction), then only what was added or changed since, so the
 /// same memories do not pile up in the history task after task.
@@ -407,6 +430,7 @@ pub struct MemoryRecall {
     pub memory: Arc<Memory>,
     pub embedder: Option<Arc<Embedder>>,
     injected: Mutex<HashMap<String, Shown>>,
+    record: Arc<Injected>,
 }
 
 impl MemoryRecall {
@@ -415,7 +439,14 @@ impl MemoryRecall {
             memory,
             embedder,
             injected: Mutex::new(HashMap::new()),
+            record: Arc::default(),
         }
+    }
+
+    /// Records each task's injected entries in `record` (shared with the task ledger).
+    pub fn with_record(mut self, record: Arc<Injected>) -> Self {
+        self.record = record;
+        self
     }
 
     /// Top matches for `query`, blending embeddings when configured.
@@ -461,6 +492,8 @@ impl MemoryRecall {
             .await
             .ok()?
             .ok()?;
+        // Cleared first: a task with no memories has none in context.
+        self.record.set(&session.id, Vec::new());
         if entries.is_empty() {
             return None;
         }
@@ -565,6 +598,11 @@ impl MemoryRecall {
                 out.push_str(&index);
             }
         }
+        // Shown once a session, an entry stays in context for every later task: those
+        // tasks used it too, so the ledger counts them (a cleanup ranks by it).
+        let mut in_context: Vec<String> = shown.contents.keys().cloned().collect();
+        in_context.sort();
+        self.record.set(&session.id, in_context);
         if let Ok(mut injected) = self.injected.lock() {
             injected.insert(session.id.clone(), shown);
         }
@@ -653,15 +691,31 @@ mod tests {
         };
         save("build", "use cargo nextest".into(), Scope::Project);
         save("style", "回复使用中文".into(), Scope::Global);
-        let recall = MemoryRecall::new(memory.clone(), None);
+        let record = Arc::new(Injected::default());
+        let recall = MemoryRecall::new(memory.clone(), None).with_record(record.clone());
         let mut session = Session::new(root.path().into(), String::new(), String::new(), None);
         session.current_request = "anything".into();
         let note = recall.note(&session).await.unwrap();
         assert!(note.contains("use cargo nextest") && note.contains("回复使用中文"));
+        // The task ledger gets the ids whose content is in context, once per task.
+        let mut ids: Vec<String> = memory
+            .all()
+            .unwrap()
+            .into_iter()
+            .map(|(_, e)| e.id)
+            .collect();
+        ids.sort();
+        let mut taken = record.take(&session.id);
+        taken.sort();
+        assert_eq!(taken, ids);
+        assert!(record.take(&session.id).is_empty());
         assert!(
             recall.note(&session).await.is_none(),
             "unchanged memories are not repeated"
         );
+        let mut again = record.take(&session.id);
+        again.sort();
+        assert_eq!(again, ids, "still in context from the first note");
         session.compactions += 1;
         assert!(
             recall.note(&session).await.is_some(),

@@ -1019,7 +1019,11 @@ async fn doctor(app: &mut Application, args: &[&str]) -> Result<()> {
             let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
             let cancel = CancellationToken::new();
             let result = tokio::time::timeout(
-                app.settings.timeout.min(Duration::from_secs(120)),
+                app.settings
+                    .timeout
+                    .map_or(Duration::from_secs(120), |limit| {
+                        limit.min(Duration::from_secs(120))
+                    }),
                 app.agent.analyze_diagnostics(
                     &mut app.session,
                     &app.store,

@@ -61,6 +61,10 @@ pub struct Report {
     /// The cove build that wrote the report; absent in older reports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub build: Option<String>,
+    /// Test files and check configuration the task changed (at most 30), so a check
+    /// that passes because its own test was changed is visible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks_touched: Vec<String>,
 }
 
 pub fn path(data_dir: &Path, session_id: &str) -> PathBuf {
@@ -112,6 +116,12 @@ pub fn summary(report: &Report) -> String {
                 caller.file, caller.line, caller.symbol
             ));
         }
+    }
+    if !report.checks_touched.is_empty() {
+        out.push_str(&format!(
+            "改了测试或检查配置：{}\n",
+            report.checks_touched.join("、")
+        ));
     }
     for check in &report.checks {
         out.push_str(&format!(
@@ -227,6 +237,9 @@ pub struct Acceptance {
     root: PathBuf,
     evidence: Arc<Evidence>,
     started: Mutex<Option<u64>>,
+    workspace: Option<Arc<crate::session::workspace::Workspace>>,
+    rules: Option<Arc<crate::memory::rules::RulesFile>>,
+    injected: Option<Arc<crate::memory::recall::Injected>>,
 }
 
 impl Acceptance {
@@ -236,7 +249,65 @@ impl Acceptance {
             root,
             evidence,
             started: Mutex::new(None),
+            workspace: None,
+            rules: None,
+            injected: None,
         }
+    }
+
+    /// The task's changes (for `checks_touched`), the project's rules and the injected
+    /// memories (for the task ledger).
+    pub fn with_context(
+        mut self,
+        workspace: Arc<crate::session::workspace::Workspace>,
+        rules: Option<Arc<crate::memory::rules::RulesFile>>,
+        injected: Option<Arc<crate::memory::recall::Injected>>,
+    ) -> Self {
+        self.workspace = Some(workspace);
+        self.rules = rules;
+        self.injected = injected;
+        self
+    }
+
+    fn checks_touched(&self) -> Vec<String> {
+        self.workspace
+            .as_ref()
+            .and_then(|workspace| workspace.changed_paths().ok())
+            .map(|paths| crate::safety::impact::checks_touched(&paths))
+            .unwrap_or_default()
+    }
+
+    /// Appends the task's line to the task ledger; a failure is dropped.
+    fn ledger(&self, session: &Session, report: &Report) {
+        let reason = match &session.state {
+            crate::session::State::Interrupted(reason) if !report.completed => Some(reason),
+            _ => None,
+        };
+        let rules = self.rules.as_ref().and_then(|rules| rules.list().ok());
+        let line = super::tasks::Line {
+            session_id: &report.session_id,
+            task_id: report.task_id.as_deref(),
+            cwd: crate::paths::key(&self.root),
+            completed: report.completed,
+            error_kind: reason.map(|reason| crate::app::diagnostics::classify(reason)),
+            verification: report.verification.as_deref(),
+            failed_checks: report
+                .checks
+                .iter()
+                .filter(|check| check.status == "failed")
+                .map(|check| check.command.as_str())
+                .collect(),
+            failures: session.task_failures,
+            review: report.review.as_ref().map(|review| review.outcome.as_str()),
+            checks_touched: report.checks_touched.len(),
+            memories: self
+                .injected
+                .as_ref()
+                .map(|injected| injected.take(&session.id))
+                .unwrap_or_default(),
+            rules: rules.as_deref(),
+        };
+        super::tasks::log(&self.data_dir).write("task", line.to_json());
     }
 }
 
@@ -275,7 +346,9 @@ impl TurnHook for Acceptance {
                 review: self.evidence.review(),
                 impact: self.evidence.impact(),
                 build: Some(crate::build_id::BUILD.into()),
+                checks_touched: self.checks_touched(),
             };
+            self.ledger(session, &report);
             let target = path(&self.data_dir, &session.id);
             if let Some(parent) = target.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -327,12 +400,53 @@ mod tests {
             },
             None,
         );
-        let hook = Acceptance::new(data.path().into(), root.path().into(), evidence);
+        let canonical = root.path().canonicalize().unwrap();
+        std::fs::create_dir_all(canonical.join("tests")).unwrap();
+        std::fs::write(canonical.join("tests/a.rs"), "old").unwrap();
+        let store = crate::session::Store::open(&data.path().join("store")).unwrap();
+        let workspace =
+            Arc::new(crate::session::workspace::Workspace::new(canonical.clone(), store).unwrap());
+        workspace.begin().unwrap();
+        workspace
+            .replace(&canonical.join("tests/a.rs"), Some("old"), "new")
+            .unwrap();
+        let rules = Arc::new(crate::memory::rules::RulesFile::at(
+            crate::memory::rules::Kind::Project,
+            canonical.join(crate::memory::rules::FILE),
+        ));
+        rules.add("不要猜，先读代码").unwrap();
+        let injected = Arc::new(crate::memory::recall::Injected::default());
+        let hook = Acceptance::new(data.path().into(), root.path().into(), evidence).with_context(
+            workspace,
+            Some(rules),
+            Some(injected),
+        );
         let mut session = Session::new(root.path().into(), String::new(), String::new(), None);
         session.current_request = "fix the bug".into();
+        session.task_id = Some("task-1".into());
         hook.task_note(&session).await;
         hook.task_end(&session, true).await;
+        session.task_id = Some("task-2".into());
+        hook.task_end(&session, false).await;
+        // One ledger line per task, unlike the per-session report.
+        let lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(super::super::tasks::path(data.path()))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["task_id"], "task-1");
+        assert_eq!(lines[0]["verification"], "passed");
+        assert_eq!(lines[0]["review"], "passed");
+        assert_eq!(lines[0]["rules"], 1);
+        assert_eq!(lines[0]["checks_touched"], 1);
+        assert_eq!(lines[1]["task_id"], "task-2");
+        assert_eq!(lines[1]["completed"], false);
         let report = load(data.path(), &session.id).unwrap();
+        assert_eq!(report.task_id.as_deref(), Some("task-2"));
+        assert_eq!(report.checks_touched, ["tests/a.rs"]);
+        assert!(summary(&report).contains("改了测试或检查配置：tests/a.rs"));
         assert_eq!(report.verification.as_deref(), Some("passed"));
         assert_eq!(report.build.as_deref(), Some(crate::build_id::BUILD));
         let text = summary(&report);
@@ -356,8 +470,10 @@ mod tests {
         let mut old = serde_json::to_value(&report).unwrap();
         old.as_object_mut().unwrap().remove("impact");
         old.as_object_mut().unwrap().remove("build");
+        old.as_object_mut().unwrap().remove("checks_touched");
         let old: Report = serde_json::from_value(old).unwrap();
         assert!(old.impact.is_none());
         assert!(old.build.is_none());
+        assert!(old.checks_touched.is_empty());
     }
 }

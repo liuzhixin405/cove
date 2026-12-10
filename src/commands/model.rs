@@ -51,6 +51,7 @@ pub(crate) fn new_router(settings: &Settings) -> Result<Arc<ModelRouter>> {
         settings.model_fast.clone(),
         settings.prices,
     ));
+    router.set_served_window(settings.served_window);
     set_window_sink(&router, settings);
     Ok(router)
 }
@@ -307,6 +308,13 @@ impl Application {
             .map_err(|err| Error::Session(format!("保存配置失败：{err:#}")))?;
         drop(config_lock);
         next.config_path = Some(path);
+        // Reloading takes the window from config and the built-in table again; a local
+        // server's own report must survive the change, or a thinking or effort switch
+        // would shrink a llama.cpp window to the table's guess. Probed after the config
+        // lock is released: other windows need not wait for the server.
+        if let Some(notice) = next.carry_local_window(&self.settings).await {
+            next.warnings.push(notice);
+        }
         self.apply(next)
     }
 
@@ -316,6 +324,7 @@ impl Application {
         self.models
             .router
             .replace(provider, next.model_fast.clone(), next.prices);
+        self.models.router.set_served_window(next.served_window);
         set_window_sink(&self.models.router, &next);
         let current = &mut self.settings;
         let mut notes = Vec::new();
@@ -349,6 +358,8 @@ impl Application {
         current.instructions = next.instructions;
         current.context_window = next.context_window;
         current.context_tokens = next.context_tokens;
+        current.probe_local_window = next.probe_local_window;
+        current.served_window = next.served_window;
         current.max_output_tokens = next.max_output_tokens;
         current.prices = next.prices;
         current.cli = next.cli;

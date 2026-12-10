@@ -187,6 +187,43 @@ impl Limits {
     };
 }
 
+/// Whether `path` (`/`-separated, workspace-relative) is something checks are judged
+/// by: a test file, cove's project config (verification commands), a test framework's
+/// config, or a CI pipeline. Mixed manifests (`Cargo.toml`, `package.json`) are not.
+pub fn is_check_path(path: &str) -> bool {
+    if is_test_path(path) {
+        return true;
+    }
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with(".github/workflows/") {
+        return true;
+    }
+    let name = lower.rsplit('/').next().unwrap_or_default();
+    matches!(
+        name,
+        ".cove.json" | ".gitlab-ci.yml" | "pytest.ini" | "tox.ini" | "conftest.py" | "phpunit.xml"
+    ) || name.ends_with(".runsettings")
+        || ["jest.config.", "vitest.config."]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+}
+
+/// Most changed test or check files listed (report and review).
+pub const CHECKS_TOUCHED: usize = 30;
+
+/// The changed `paths` (workspace-relative) that are [`is_check_path`], `/`-separated
+/// and sorted, at most [`CHECKS_TOUCHED`].
+pub fn checks_touched(paths: &[PathBuf]) -> Vec<String> {
+    let mut touched: Vec<String> = paths
+        .iter()
+        .map(|path| path.to_string_lossy().replace('\\', "/"))
+        .filter(|path| is_check_path(path))
+        .collect();
+    touched.sort();
+    touched.truncate(CHECKS_TOUCHED);
+    touched
+}
+
 /// Whether `path` (`/`-separated, workspace-relative) is a test file by the usual
 /// conventions of the languages the index reads.
 pub fn is_test_path(path: &str) -> bool {
@@ -1483,6 +1520,30 @@ mod tests {
         ] {
             assert!(!is_test_path(path), "{path}");
         }
+        for path in [
+            "tests/all/model.rs",
+            ".cove.json",
+            "sub/.cove.json",
+            ".github/workflows/ci.yml",
+            ".gitlab-ci.yml",
+            "pytest.ini",
+            "web/jest.config.ts",
+            "vitest.config.mjs",
+            "Tests.runsettings",
+        ] {
+            assert!(is_check_path(path), "{path}");
+        }
+        for path in ["Cargo.toml", "package.json", "src/store.rs", "docs/ci.md"] {
+            assert!(!is_check_path(path), "{path}");
+        }
+        assert_eq!(
+            checks_touched(&[
+                PathBuf::from("src/a.rs"),
+                PathBuf::from("tests\\b.rs"),
+                PathBuf::from(".cove.json"),
+            ]),
+            [".cove.json", "tests/b.rs"]
+        );
         // Rust: the test module of the same file.
         let impact = impact(
             &[

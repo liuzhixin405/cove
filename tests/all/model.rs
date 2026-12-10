@@ -1035,6 +1035,63 @@ async fn images_move_to_a_configured_vision_model() {
     assert!(seen[0].body.to_string().contains("data:image/png;base64,"));
 }
 
+/// The fast model is the only one that can see the task's images. A failed
+/// verification must not "escalate" to the main model: the next request would go
+/// back to the fast model for its images, and the agent would count a model
+/// switch that never happened (resetting its stall detection every time).
+#[tokio::test]
+async fn vision_task_does_not_escalate_to_a_blind_main_model() {
+    use cove::domain::{Block, Cache, Message, ModelRequest, Provider};
+    use cove::model::routing::{ModelPolicy, ModelRouter, Purpose};
+
+    let provider = cove::model::provider::HttpProvider::new(
+        cove::config::Protocol::Openai,
+        "http://127.0.0.1:9/v1",
+        "deepseek-v4-pro".into(),
+        "key",
+    )
+    .unwrap();
+    let router = ModelRouter::new(
+        std::sync::Arc::new(provider),
+        Some("deepseek-v4-flash".into()),
+        None,
+    );
+    router.begin_task_with_images("refactor the layout shown in the screenshot", true);
+
+    let mut message = Message::human("refactor the layout shown in the screenshot");
+    message.blocks.push(Block::Image {
+        media_type: "image/png".into(),
+        data_base64: String::new(),
+    });
+    let request = ModelRequest {
+        system: String::new(),
+        messages: vec![message],
+        tools: Vec::new(),
+        max_output_tokens: 1024,
+        estimated_tokens: None,
+        model: router.model_for(Purpose::Task),
+        cache: Cache::Short,
+    };
+    // A cancelled token: the router routes and records its choice, then the
+    // request stops before it reaches the network. This holds only because no
+    // routing notice is pending (an image task starts on the main model): a
+    // pending notice would stop the request before the image fallback.
+    let (events, _received) = tokio::sync::mpsc::channel(8);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    let _ = router.stream(request, events, cancel).await;
+
+    assert_eq!(
+        router.model_for(Purpose::Task).as_deref(),
+        Some("deepseek-v4-flash")
+    );
+    assert_eq!(router.verification_failed(), None);
+    assert_eq!(
+        router.model_for(Purpose::Task).as_deref(),
+        Some("deepseek-v4-flash")
+    );
+}
+
 #[tokio::test]
 async fn reasoning_is_shown_only_when_configured() {
     let root = tempfile::tempdir().unwrap();
@@ -1060,4 +1117,66 @@ async fn reasoning_is_shown_only_when_configured() {
     assert_success(&output);
     assert!(String::from_utf8_lossy(&output.stderr).contains("hidden thoughts"));
     server.await.unwrap();
+}
+
+/// Background work (compaction, summaries) runs on the fast model, which is also
+/// the model of a task routed there. When it is overloaded, only that background
+/// request falls back: the task keeps its model and its one fallback.
+#[tokio::test]
+async fn an_overloaded_background_request_does_not_move_the_task() {
+    use cove::domain::{Cache, Message, ModelRequest};
+    use cove::model::routing::{ModelPolicy, ModelRouter, Purpose};
+    use std::sync::Arc;
+
+    let overloaded = || Reply {
+        status: 503,
+        headers: vec![("retry-after-ms", "0".into())],
+        body: r#"{"error":{"message":"overloaded"}}"#.into(),
+    };
+    // The fast model is tried four times (three retries), then this request alone
+    // falls back to the main model, which ends it.
+    let mut replies: Vec<Reply> = (0..4).map(|_| overloaded()).collect();
+    replies.push(status(400, r#"{"error":{"message":"stop here"}}"#));
+    let (url, server) = mock_server(replies).await;
+    let provider = cove::model::provider::HttpProvider::new(
+        cove::config::Protocol::Openai,
+        &url,
+        "deepseek-v4-pro".into(),
+        "key",
+    )
+    .unwrap();
+    let router = Arc::new(ModelRouter::new(
+        Arc::new(provider),
+        Some("deepseek-v4-flash".into()),
+        None,
+    ));
+    router.begin_task("rename a variable");
+    assert_eq!(
+        router.model_for(Purpose::Task).as_deref(),
+        Some("deepseek-v4-flash")
+    );
+
+    let request = ModelRequest {
+        system: String::new(),
+        messages: vec![Message::human("summarise the conversation")],
+        tools: Vec::new(),
+        max_output_tokens: 1024,
+        estimated_tokens: None,
+        model: None,
+        cache: Cache::Short,
+    };
+    let (events, _received) = tokio::sync::mpsc::channel(32);
+    let result = router
+        .background()
+        .stream(request, events, tokio_util::sync::CancellationToken::new())
+        .await;
+    assert!(result.is_err());
+
+    let seen = server.await.unwrap();
+    assert_eq!(seen[0].body["model"], "deepseek-v4-flash");
+    assert_eq!(seen[4].body["model"], "deepseek-v4-pro");
+    assert_eq!(
+        router.model_for(Purpose::Task).as_deref(),
+        Some("deepseek-v4-flash")
+    );
 }

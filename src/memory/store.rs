@@ -84,8 +84,50 @@ pub enum MemoryArgs {
 pub const ENTRY_LIMIT: usize = 25 * 1024;
 /// Largest total content of one scope.
 pub const TOTAL_LIMIT: usize = 300 * 1024;
-const ENTRIES_LIMIT: usize = 256;
+/// Most entries in one scope.
+pub const ENTRIES_LIMIT: usize = 256;
 const SOURCES_KEPT: usize = 8;
+/// Share of a scope's limits at which cove suggests a cleanup (0089).
+pub const NEAR_FULL: f64 = 0.8;
+
+/// How much of one scope's limits its entries use.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Usage {
+    pub entries: usize,
+    /// Content bytes, counted as the limit counts them (titles excluded).
+    pub bytes: usize,
+}
+
+impl Usage {
+    pub fn of<'a>(entries: impl IntoIterator<Item = &'a Entry>) -> Self {
+        entries
+            .into_iter()
+            .fold(Self::default(), |usage, entry| Self {
+                entries: usage.entries + 1,
+                bytes: usage.bytes + entry.content.len(),
+            })
+    }
+
+    /// The larger of the two shares used, entries or bytes.
+    pub fn ratio(&self) -> f64 {
+        (self.entries as f64 / ENTRIES_LIMIT as f64).max(self.bytes as f64 / TOTAL_LIMIT as f64)
+    }
+
+    pub fn near_full(&self) -> bool {
+        self.ratio() >= NEAR_FULL
+    }
+
+    /// `212 条，224 KiB / 300 KiB，已用 83%`.
+    pub fn summary(&self) -> String {
+        format!(
+            "{} 条（上限 {ENTRIES_LIMIT}），{} KiB / {} KiB，已用 {:.0}%",
+            self.entries,
+            self.bytes / 1024,
+            TOTAL_LIMIT / 1024,
+            self.ratio() * 100.0
+        )
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]

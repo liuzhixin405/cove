@@ -143,6 +143,58 @@ pub struct MemoryTools {
 struct DreamTools {
     memory: MemoryTools,
     rules: Option<Arc<crate::memory::rules::RulesFile>>,
+    /// The first 8 characters of each session in this run's digest: a rule must cite
+    /// them (0090).
+    sessions: Vec<String>,
+    /// Project memory ids from before the run: a memory the run itself wrote is not a
+    /// second source.
+    existing: std::collections::HashSet<String>,
+}
+
+/// Title of the old memory entry whose rules move to the rules file.
+const RULES_ENTRY: &str = "rules and patterns";
+
+impl DreamTools {
+    /// Why `input` may not add a rule, or `None` when its sources hold: two of this
+    /// run's sessions, or one plus an existing project memory, or the old rules entry.
+    fn unsupported(&self, input: &Value) -> Option<String> {
+        let mut cited: Vec<&str> = input
+            .get("sessions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(|id| crate::text::head(id.trim(), 8))
+            .filter(|id| self.sessions.iter().any(|known| known == id))
+            .collect();
+        cited.sort_unstable();
+        cited.dedup();
+        let memory = input
+            .get("memory")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .and_then(|id| self.memory.memory.find(id).ok())
+            .filter(|(scope, entry)| {
+                *scope == crate::memory::store::Scope::Project && self.existing.contains(&entry.id)
+            })
+            .map(|(_, entry)| entry);
+        let migrated = memory
+            .as_ref()
+            .is_some_and(|entry| entry.title.trim().eq_ignore_ascii_case(RULES_ENTRY));
+        if cited.len() >= 2 || (cited.len() == 1 && memory.is_some()) || migrated {
+            return None;
+        }
+        Some(format!(
+            "rule not added: cite at least two of this run's sessions in `sessions` (first 8 characters, as in the digest), or one session plus the id of a project memory that existed before this run in `memory`; got {} matching session(s){}",
+            cited.len(),
+            if memory.is_some() {
+                " and a memory"
+            } else {
+                " and no existing memory"
+            }
+        ))
+    }
 }
 
 impl ToolExecutor for DreamTools {
@@ -151,9 +203,10 @@ impl ToolExecutor for DreamTools {
         if self.rules.is_some() {
             definitions.push(ToolDefinition {
                 name: "project_rules".into(),
-                description: "The project's rules file (.cove/rules.md): short standing rules every task follows. list them, or add one imperative sentence (what not to do, what to do instead).".into(),
+                description: "The project's rules file (.cove/rules.md): short standing rules every task follows. list them, or add one imperative sentence (what not to do, what to do instead). add needs its sources: `sessions`, the ids (first 8 characters) of at least two digest sessions showing the pattern, or one of them plus `memory`, the id of the existing project memory that already records it.".into(),
                 schema: json!({"type":"object","properties":{
-                    "action":{"enum":["list","add"]},"rule":{"type":"string"}},
+                    "action":{"enum":["list","add"]},"rule":{"type":"string"},
+                    "sessions":{"type":"array","items":{"type":"string"}},"memory":{"type":"string"}},
                     "required":["action"],"additionalProperties":false}),
             });
         }
@@ -181,7 +234,17 @@ impl ToolExecutor for DreamTools {
         let Some(rules) = self.rules.clone().filter(|_| name == "project_rules") else {
             return self.memory.execute(name, input, cancel);
         };
+        let refused = (input.get("action").and_then(Value::as_str) == Some("add"))
+            .then(|| self.unsupported(&input))
+            .flatten();
         Box::pin(async move {
+            if let Some(reason) = refused {
+                return Ok(ToolOutput {
+                    content: reason,
+                    failed: true,
+                    ..Default::default()
+                });
+            }
             let rule = input
                 .get("rule")
                 .and_then(Value::as_str)
@@ -767,7 +830,7 @@ impl Dreamer {
         let (tools, rules) = if self.rules.is_some() {
             (
                 "Your tools are `memory` (scopes project and global) and `project_rules` (the project's rules file).",
-                "3. Rules: list project_rules first. For a \"problem -> tried -> failed -> fixed\" pattern that shows up in at least two of the recent sessions, or that an existing memory already records and a recent session repeats, add one rule with project_rules: a single imperative sentence saying what not to do and what to do instead, in the language of the sessions. Never add a one-off incident, a status update or a fact; never repeat a listed rule. If an entry titled \"rules and patterns\" exists, add each still-valid rule from it to project_rules; do not write new \"rules and patterns\" entries.",
+                "3. Rules: list project_rules first. For a \"problem -> tried -> failed -> fixed\" pattern that shows up in at least two of the recent sessions, or that an existing memory already records and a recent session repeats, add one rule with project_rules: a single imperative sentence saying what not to do and what to do instead, in the language of the sessions, with `sessions` set to the ids (as in the digest) of the sessions that show it and, when an existing memory records it, `memory` set to that entry's id; an add without them is refused. Never add a one-off incident, a status update or a fact; never repeat a listed rule. If an entry titled \"rules and patterns\" exists, add each still-valid rule from it to project_rules with `memory` set to that entry's id; do not write new \"rules and patterns\" entries.",
             )
         } else {
             (
@@ -830,6 +893,15 @@ Finish with a brief summary of what you merged, updated or pruned (or that nothi
                     memory: self.memory.clone(),
                 },
                 rules: self.rules.clone(),
+                sessions: sessions
+                    .iter()
+                    .map(|session| crate::text::head(&session.id, 8).to_owned())
+                    .collect(),
+                existing: self
+                    .memory
+                    .entries(crate::memory::store::Scope::Project)
+                    .map(|entries| entries.into_iter().map(|entry| entry.id).collect())
+                    .unwrap_or_default(),
             }),
             Limits {
                 max_turns: 30,
@@ -969,6 +1041,8 @@ mod tests {
                 memory: memory.clone(),
             },
             rules: Some(rules.clone()),
+            sessions: vec!["aaaaaaaa".into(), "bbbbbbbb".into()],
+            existing: Default::default(),
         };
         let names: Vec<String> = tools.definitions().into_iter().map(|d| d.name).collect();
         assert_eq!(names, ["memory", "project_rules"]);
@@ -979,20 +1053,75 @@ mod tests {
             "(no rules yet)"
         );
         let rule = "不要列系统临时目录，只检查测试自己创建的文件";
+        // A rule needs its sources: two of this run's sessions, or one plus a memory.
+        for refused in [
+            json!({"action":"add","rule":rule}),
+            json!({"action":"add","rule":rule,"sessions":["aaaaaaaa"]}),
+            json!({"action":"add","rule":rule,"sessions":["aaaaaaaa","aaaaaaaa"]}),
+            json!({"action":"add","rule":rule,"sessions":["aaaaaaaa","cccccccc"]}),
+            json!({"action":"add","rule":rule,"sessions":["aaaaaaaa"],"memory":"ffffffff"}),
+        ] {
+            let output = call(refused.clone()).await.unwrap();
+            assert!(output.failed, "{refused}");
+            assert!(
+                output.content.contains("rule not added"),
+                "{}",
+                output.content
+            );
+        }
+        assert!(rules.list().unwrap().is_empty());
+        let both = json!({"action":"add","rule":rule,"sessions":["aaaaaaaa1234"," bbbbbbbb"]});
+        assert_eq!(call(both.clone()).await.unwrap().content, "added");
+        assert_eq!(call(both).await.unwrap().content, "already there");
+        let save = |title: &str| {
+            memory
+                .save(
+                    Scope::Project,
+                    None,
+                    title.into(),
+                    "- 先查再改".into(),
+                    "test".into(),
+                    ProvenanceSource::default(),
+                )
+                .unwrap()["saved"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+        let noted = save("debug notes");
+        let old = save("rules and patterns");
+        // Written during this run (after the tools were made): not a source.
+        let fresh =
+            json!({"action":"add","rule":"先查再改","sessions":["bbbbbbbb"],"memory":noted});
+        assert!(call(fresh.clone()).await.unwrap().failed);
+        let tools = DreamTools {
+            memory: MemoryTools {
+                memory: memory.clone(),
+            },
+            rules: Some(rules.clone()),
+            sessions: vec!["aaaaaaaa".into(), "bbbbbbbb".into()],
+            existing: memory
+                .entries(Scope::Project)
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.id)
+                .collect(),
+        };
+        let call =
+            |input: Value| tools.execute("project_rules".into(), input, CancellationToken::new());
+        assert_eq!(call(fresh).await.unwrap().content, "added");
         assert_eq!(
-            call(json!({"action":"add","rule":rule}))
+            call(json!({"action":"add","rule":"不要猜，先读代码","memory":old}))
                 .await
                 .unwrap()
                 .content,
             "added"
         );
-        assert_eq!(
-            call(json!({"action":"add","rule":rule}))
-                .await
-                .unwrap()
-                .content,
-            "already there"
-        );
+        let after = rules.list().unwrap().len();
+        assert_eq!(after, 3);
+        rules.take_unseen();
+        let one = json!({"action":"add","rule":"x","sessions":["aaaaaaaa"],"memory":noted});
+        assert_eq!(call(one).await.unwrap().content, "added");
         assert!(
             call(json!({"action":"list"}))
                 .await
@@ -1006,6 +1135,8 @@ mod tests {
         let outside = DreamTools {
             memory: MemoryTools { memory },
             rules: None,
+            sessions: Vec::new(),
+            existing: Default::default(),
         };
         assert_eq!(outside.definitions().len(), 1);
     }

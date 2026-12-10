@@ -40,7 +40,7 @@ pub(crate) const HELP: &str = "\
 /usage  同 /status usage
 /cost [month|YYYY-MM|30d|24h|today|all] [export [file]]  同 /status cost
 /undo [<#n|hash>|files <#n|hash> <file…>|confirm]  列出回滚点；/undo #n 预览恢复，/undo confirm 执行（含 Shell 的影响）
-/config memory [list|add [global] <text>|remove <id>|search <query>|stats|source <id>|dream [status|run|backups|show <backup>|preview <backup> <id>|restore <token>]]  长期记忆：查看、添加、删除、搜索、整理";
+/config memory [list|add [global] <text>|remove <id>|search <query>|stats|review [project|global]|source <id>|dream [status|run|backups|show <backup>|preview <backup> <id>|restore <token>]]  长期记忆：查看、添加、删除、搜索、清理建议、整理";
 
 /// A previewed snapshot restore waiting for `/undo confirm` (the token checks that the
 /// workspace did not change since the preview); kept on disk so a later one-shot
@@ -95,6 +95,7 @@ impl Services {
         ledger: Arc<UsageLedger>,
         rules: Option<Arc<crate::memory::rules::RulesFile>>,
         preferences: Arc<crate::memory::preferences::Preferences>,
+        injected: Arc<crate::memory::recall::Injected>,
     ) -> Arc<Self> {
         // Snapshotting a home directory or a drive would stage everything on it.
         let (snapshots, snapshot_error) = match crate::safety::protected::too_wide(&settings.cwd) {
@@ -125,7 +126,7 @@ impl Services {
         Arc::new(Self {
             snapshots,
             snapshot_error,
-            recall: Arc::new(MemoryRecall::new(memory.clone(), embedder)),
+            recall: Arc::new(MemoryRecall::new(memory.clone(), embedder).with_record(injected)),
             extractor: Arc::new(
                 Extractor::new(
                     memory.clone(),
@@ -754,6 +755,29 @@ fn latest_task_title(session: &Session) -> String {
 
 fn turns(count: usize) -> String {
     format!("{count} 轮")
+}
+
+/// The line shown at startup when a memory scope of this workspace is near its limits.
+pub(crate) fn memory_notice(app: &Application) -> Option<String> {
+    let entries = app.sessions.memory.all().ok()?;
+    let mut text = String::new();
+    for (scope, name) in [(Scope::Project, "项目"), (Scope::Global, "全局")] {
+        let usage = crate::memory::store::Usage::of(
+            entries.iter().filter(|(s, _)| *s == scope).map(|(_, e)| e),
+        );
+        if usage.near_full() {
+            let command = if scope == Scope::Global {
+                "/config memory review global"
+            } else {
+                "/config memory review"
+            };
+            text.push_str(&format!(
+                "{name}记忆快满了：{}。满了以后自动提取和 dream 都写不进去；{command} 列出最久没用到的条目。\n",
+                usage.summary()
+            ));
+        }
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 /// The line shown at startup when this workspace has work to go back to.
@@ -2046,6 +2070,29 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
             }
             say(&text)
         }
+        ["review", rest @ ..] if rest.len() <= 1 => {
+            let scope = match rest.first() {
+                None => Scope::Project,
+                Some(word) => scope_of(word).ok_or_else(|| {
+                    Error::Tool("用法：/config memory review [project|global]".into())
+                })?,
+            };
+            let data_dir = app.store.root().to_path_buf();
+            let text = blocking(move || {
+                let entries = memory.entries(scope)?;
+                let (injected, since) = crate::safety::gates::tasks::last_injected(&data_dir);
+                let name = if scope == Scope::Global { "全局" } else { "项目" };
+                Ok(crate::memory::cleanup::render(
+                    name,
+                    &entries,
+                    &injected,
+                    since,
+                    crate::session::now(),
+                ))
+            })
+            .await?;
+            say(&text)
+        }
         ["stats"] => {
             let entries = blocking(move || memory.all()).await?;
             let bytes = |scope: Scope| -> (usize, usize) {
@@ -2055,10 +2102,20 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
             let (project, project_bytes) = bytes(Scope::Project);
             let (global, global_bytes) = bytes(Scope::Global);
             let total = project_bytes + global_bytes;
+            let used = |scope: Scope| {
+                crate::memory::store::Usage::of(
+                    entries.iter().filter(|(s, _)| *s == scope).map(|(_, e)| e),
+                )
+                .ratio()
+                    * 100.0
+            };
             let mut text = format!(
-                "项目：{project} 条，{project_bytes} 字节（{}）\n全局：{global} 条，{global_bytes} 字节（{}）\n限制：每条 25 KiB，每个范围 300 KiB\n注入方式：{}\n",
+                "项目：{project} 条，{project_bytes} 字节，已用 {:.0}%（{}）\n全局：{global} 条，{global_bytes} 字节，已用 {:.0}%（{}）\n限制：每条 25 KiB，每个范围 300 KiB、{} 条；用到 80% 时可用 /config memory review 找出可删的条目\n注入方式：{}\n",
+                used(Scope::Project),
                 crate::paths::display(app.sessions.memory.directory(Scope::Project)),
+                used(Scope::Global),
                 crate::paths::display(app.sessions.memory.directory(Scope::Global)),
+                crate::memory::store::ENTRIES_LIMIT,
                 if total <= INLINE_LIMIT {
                     "全部记忆直接注入（<= 8 KiB）".to_owned()
                 } else {
@@ -2187,7 +2244,7 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
             }
         }
         _ => Err(Error::Tool(
-            "用法：/config memory [list [project|global]|add [global] <text>|remove <id>|search <query>|stats|source <id>|dream [status|run|backups|show <backup>|preview <backup> <id>|restore <token>]] 或 /config memory <tool JSON>".into(),
+            "用法：/config memory [list [project|global]|add [global] <text>|remove <id>|search <query>|stats|review [project|global]|source <id>|dream [status|run|backups|show <backup>|preview <backup> <id>|restore <token>]] 或 /config memory <tool JSON>".into(),
         )),
     }
 }

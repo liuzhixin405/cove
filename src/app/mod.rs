@@ -242,6 +242,8 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         )?),
         allowed: READ_TOOLS,
     });
+    // The memories each task is given: recorded by recall, read by the task ledger.
+    let injected = Arc::new(crate::memory::recall::Injected::default());
     let gates = crate::safety::gates::Assembly::new(
         &settings,
         crate::safety::gates::Parts {
@@ -251,13 +253,17 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             authorizer: authorizer.clone(),
             progress: progress.clone(),
             tools: tools.clone(),
-            provider: provider.clone(),
+            // The built-in done review runs as its own agent: its requests must
+            // not move the task to another model, and its dropped notices must
+            // not use up the image-model notice.
+            provider: metered(traced(router.detached()), "session"),
             background: background.clone(),
             readonly,
             ledger: ledger.clone(),
             project_context: Some(project_context.clone()),
             trust: Arc::new(crate::config::trust::StoreTrust),
             rules: rules.clone(),
+            injected: Some(injected.clone()),
         },
     );
     let browser_path = crate::commands::workflows::browser_path(&settings);
@@ -278,8 +284,12 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     let agents = crate::commands::agents::hub(
         &settings,
         models.clone(),
-        // Sub-agent calls are their own source in the usage ledger.
-        metered(traced(router.clone()), "agent"),
+        // Sub-agent calls are their own source in the usage ledger, and do not
+        // move the main task to another model.
+        metered(traced(router.sub_agents()), "agent"),
+        // Their compaction (often detached, its notices dropped) also leaves the
+        // image-model notice to callers whose notices are shown.
+        metered(traced(router.detached()), "agent"),
         tools.clone(),
         authorizer.clone(),
         input.clone(),
@@ -302,6 +312,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         usage.clone(),
         rules,
         preferences,
+        injected,
     )
     .await;
     let agent_tools = sessions.wrap_tools(agent_tools, settings.permission);
@@ -315,6 +326,9 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         },
     )?
     .mark_foreground()
+    // Compaction and diagnostic analysis are bookkeeping: an overloaded request
+    // must not move the task to another model or use up its one fallback.
+    .with_bookkeeping_provider(metered(traced(router.background()), "session"))
     .with_stall_rounds(settings.stall_rounds)
     .with_work_tree(sessions.snapshots.clone().map(
         |snapshots| -> Arc<dyn crate::engine::progress::WorkTree> {
@@ -539,6 +553,9 @@ impl Application {
         if self.session.has_conversation() {
             crate::commands::sessions::show_conversation(&self.store, &self.session)?;
         } else if let Some(notice) = crate::commands::sessions::startup_notice(self) {
+            print_text(&notice, true)?;
+        }
+        if let Some(notice) = crate::commands::sessions::memory_notice(self) {
             print_text(&notice, true)?;
         }
         let result = self.repl_lines(reader).await;
@@ -1891,15 +1908,25 @@ impl Application {
 async fn drive<T>(
     future: impl Future<Output = Result<T>>,
     cancel: CancellationToken,
-    timeout: Duration,
+    timeout: Option<Duration>,
 ) -> Result<T> {
     tokio::pin!(future);
+    // Only a deadline the user set: by default a task runs until it ends, makes no
+    // progress, or is interrupted (0092).
+    let deadline = async {
+        match timeout {
+            Some(timeout) => tokio::time::sleep(timeout).await,
+            None => std::future::pending().await,
+        }
+    };
     let reason = tokio::select! {
         result = &mut future => return result,
         signal = crate::app::console::interrupted() => { signal?; Error::Cancelled },
-        _ = tokio::time::sleep(timeout) => Error::Limit(format!(
+        () = deadline => Error::Limit(format!(
             "任务超过时限（{}）；输入 /continue，或调高 --timeout / max_turn_minutes",
-            crate::app::diagnostics::duration(timeout.as_millis() as u64)
+            crate::app::diagnostics::duration(
+                timeout.unwrap_or_default().as_millis() as u64
+            )
         )),
     };
     cancel.cancel();
@@ -1916,6 +1943,31 @@ async fn drive<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_a_set_deadline_stops_a_task() {
+        // No deadline: the task's own result comes back, however long it took.
+        let slow = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            Ok::<_, Error>(7)
+        };
+        assert_eq!(
+            drive(slow, CancellationToken::new(), None).await.unwrap(),
+            7
+        );
+        // A set deadline still stops it, and the task is cancelled.
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let stuck = async move {
+            token.cancelled().await;
+            Err::<(), _>(Error::Cancelled)
+        };
+        let error = drive(stuck, cancel.clone(), Some(Duration::from_millis(20)))
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("任务超过时限"), "{error}");
+        assert!(cancel.is_cancelled());
+    }
 
     fn facts() -> WakeFacts {
         WakeFacts {

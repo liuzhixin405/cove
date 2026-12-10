@@ -1078,6 +1078,9 @@ pub struct SubAgentSettings {
 
 pub struct HubParts {
     pub provider: Arc<dyn Provider>,
+    /// Sub-agents' bookkeeping (compaction, summaries written ahead): its
+    /// notices are dropped, so it must not take the image-model notice.
+    pub bookkeeping_provider: Arc<dyn Provider>,
     pub factory: ToolFactory,
     pub types: TypeRegistry,
     pub settings: SubAgentSettings,
@@ -1097,6 +1100,7 @@ pub struct HubParts {
 
 pub struct AgentHub {
     pub provider: Arc<dyn Provider>,
+    pub bookkeeping_provider: Arc<dyn Provider>,
     pub factory: ToolFactory,
     pub types: TypeRegistry,
     pub settings: SubAgentSettings,
@@ -1170,6 +1174,7 @@ impl AgentHub {
                 authorizer: parts.authorizer.clone(),
             },
             provider: parts.provider,
+            bookkeeping_provider: parts.bookkeeping_provider,
             factory: parts.factory,
             types: parts.types,
             settings: parts.settings,
@@ -1336,6 +1341,7 @@ impl AgentHub {
                 prices: self.settings.prices,
             },
         )?
+        .with_bookkeeping_provider(self.bookkeeping_provider.clone())
         .with_model(model)
         .with_pricing(pricing(catalog))
         .with_stall_rounds(self.settings.stall_rounds)
@@ -1798,7 +1804,7 @@ impl ToolExecutor for WithSubAgent {
         definitions.push(ToolDefinition {
             name: "agent".into(),
             description: format!(
-                "Delegate a self-contained subtask to a sub-agent (at most {} model calls). Types: {}. \
+                "Delegate a self-contained subtask to a sub-agent{}. Types: {}. \
                  Editing types share your approvals and checkpoint; read-only types (explore, plan) have file/search tools plus web_fetch/web_search, and do not have shell or mcp (call shell/mcp directly yourself). It sees nothing of this conversation: give full context in prompt. \
                  worktree=<branch>: an editing agent works in a worktree made with the worktree tool. background=true returns an id at once \
                  (editing types get their own git worktree; you are notified when it ends; see agent_control). \
@@ -1808,7 +1814,12 @@ impl ToolExecutor for WithSubAgent {
                  Its prompt: the question (not your guess to confirm), facts you have, directions ruled out, and thoroughness (quick, normal or thorough). \
                  It answers with Conclusion, Evidence (path:line) and Not determined: cite the evidence without re-reading it; read only the key lines \
                  before changing code on it or when it contradicts what you know. [未核实] or citations: none means a lead, not a fact.",
-                self.hub.settings.max_turns,
+                if self.hub.settings.max_turns == u32::MAX {
+                    // No call limit (0092): it stops when it makes no progress.
+                    String::new()
+                } else {
+                    format!(" (at most {} model calls)", self.hub.settings.max_turns)
+                },
                 self.hub.types.summary(),
                 if self.hub.explore_on_fast() { "fast" } else { "main" },
                 explore::EXPLORE_MAX_TURNS.min(self.hub.settings.max_turns)

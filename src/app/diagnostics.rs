@@ -635,6 +635,9 @@ impl TurnHook for TraceHook {
                 _ => None,
             };
             let mut fields = json!({
+                // Joins the line to the session and to the task ledger (0089).
+                "session_id": session.id,
+                "task_id": session.task_id,
                 "completed": completed,
                 "messages": session.messages.len(),
                 "est_tokens": crate::engine::context::tokens(&session.messages),

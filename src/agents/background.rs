@@ -1368,9 +1368,10 @@ impl AgentHub {
         }
     }
 
-    /// Waits until no background agent runs, up to `limit`; then stops the rest.
-    pub async fn wait_all(&self, limit: Duration, mut on_notice: impl FnMut(String)) {
-        let deadline = tokio::time::Instant::now() + limit;
+    /// Waits until no background agent runs, up to `limit` (none: until they end);
+    /// then stops the rest.
+    pub async fn wait_all(&self, limit: Option<Duration>, mut on_notice: impl FnMut(String)) {
+        let deadline = limit.map(|limit| tokio::time::Instant::now() + limit);
         loop {
             for notice in self.notices_for_user() {
                 on_notice(notice);
@@ -1382,6 +1383,10 @@ impl AgentHub {
                 return;
             }
             let notified = self.background.notify.notified();
+            let Some(deadline) = deadline else {
+                notified.await;
+                continue;
+            };
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 self.stop_all().await;
                 for notice in self.notices_for_user() {

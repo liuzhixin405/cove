@@ -11,6 +11,7 @@ pub mod nudge;
 pub mod plan;
 pub mod review;
 pub mod review_command;
+pub mod tasks;
 
 use std::{
     collections::{HashSet, VecDeque},
@@ -729,8 +730,10 @@ pub struct Parts {
     pub ledger: std::sync::Arc<crate::engine::agent::Ledger>,
     pub project_context: Option<String>,
     pub trust: std::sync::Arc<dyn crate::safety::verify::ProjectTrust>,
-    /// The project's rules, for the reviews.
+    /// The project's rules, for the reviews and the task ledger.
     pub rules: Option<std::sync::Arc<crate::memory::rules::RulesFile>>,
+    /// The memories each task was given, for the task ledger.
+    pub injected: Option<std::sync::Arc<crate::memory::recall::Injected>>,
 }
 
 fn verification_preapproved(
@@ -789,7 +792,9 @@ impl Assembly {
             Arc::new(verifier)
         });
         let review_settings = || review::ReviewSettings {
-            max_turns: settings.subagent_max_turns,
+            // A review is cove's own bounded check, not the user's task: it keeps a
+            // cap when sub-agents have none (0092).
+            max_turns: settings.subagent_max_turns.min(review::MAX_TURNS),
             max_output_tokens: settings.max_output_tokens,
             prices: settings.prices,
             context_tokens: settings.context_tokens,
@@ -924,11 +929,10 @@ impl Assembly {
                 evidence.clone(),
                 Some(parts.progress.clone()),
             )),
-            Arc::new(acceptance::Acceptance::new(
-                settings.data_dir.clone(),
-                root,
-                evidence,
-            )),
+            Arc::new(
+                acceptance::Acceptance::new(settings.data_dir.clone(), root, evidence)
+                    .with_context(parts.workspace.clone(), parts.rules.clone(), parts.injected),
+            ),
         ];
         if let Some(review) = &done_review {
             hooks.push(review.clone());

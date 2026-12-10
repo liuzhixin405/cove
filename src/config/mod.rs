@@ -484,6 +484,18 @@ const ROOT_KEYS: &[&str] = &[
 const PROVIDER_KEYS: &[&str] = &["name", "api_key", "api_keys", "base_url"];
 pub const MODEL_CONTEXT_WINDOWS_CACHE: &str = "model-context-windows.json";
 
+/// The window of a model served by a loopback server that reported `served`: the
+/// server's report, capped by `learned`, a window an overflow error showed to be the
+/// real one (the server can report more than one request may use).
+pub fn served_window_capped(served: usize, learned: Option<usize>) -> usize {
+    learned.map_or(served, |learned| learned.min(served))
+}
+
+/// A model-call limit: unset or `0` is no limit.
+fn unlimited_if_zero(limit: Option<u32>) -> u32 {
+    limit.filter(|limit| *limit > 0).unwrap_or(u32::MAX)
+}
+
 pub fn model_context_cache_key(provider: &str, base_url: &str, model: &str) -> String {
     let mut hash = Sha256::new();
     for part in [provider, base_url, &model.to_ascii_lowercase()] {
@@ -750,12 +762,21 @@ pub struct Settings {
     /// Model window and the compaction budget derived from it, in estimated tokens.
     pub context_window: usize,
     pub context_tokens: usize,
+    /// This run may ask a loopback server for its real window (`adopt_local_window`):
+    /// set by `main` for terminal sessions only, so a scripted endpoint never gets
+    /// an extra request. Loading leaves it false; a reload carries it over.
+    pub probe_local_window: bool,
+    /// The window the loopback server reported (`adopt_local_window`), for every
+    /// model served there, sub-agents' included. `None` when not probed.
+    pub served_window: Option<usize>,
     pub permission: Mode,
     pub interactive: bool,
+    /// Model calls a task may make; `u32::MAX` (the default) is no limit.
     pub max_turns: u32,
     /// Rounds without new changes or information that stop a task (0 = off).
     pub stall_rounds: u32,
-    pub timeout: Duration,
+    /// The task's deadline; `None` (the default) is none.
+    pub timeout: Option<Duration>,
     pub max_output_tokens: u32,
     pub prices: Option<(f64, f64)>,
     /// Commands run when a task that changed files ends; empty disables the gate.
@@ -791,6 +812,96 @@ impl Settings {
             Some(path) => Some(path.clone()),
             None => Some(data_dir(cli)?.join("config.json")).filter(|path| path.is_file()),
         })
+    }
+
+    /// True when one of `keys` is set by the user in the config, at the root or in
+    /// the active profile.
+    fn configured(&self, keys: &[&str]) -> bool {
+        let profile = self
+            .profile
+            .as_deref()
+            .and_then(|profile| self.file.get("profiles")?.get(profile));
+        keys.iter().any(|key| {
+            self.file.get(*key).is_some() || profile.is_some_and(|block| block.get(*key).is_some())
+        })
+    }
+
+    /// True when the user pinned the context window via CLI or config (root or profile).
+    pub fn window_configured(&self) -> bool {
+        self.cli.context_window.is_some()
+            || self.cli.context_bytes.is_some()
+            || self.configured(&["context_window", "context_bytes"])
+            || self
+                .file
+                .get("model_context_windows")
+                .and_then(|windows| windows.get(self.model.to_ascii_lowercase()))
+                .is_some()
+    }
+
+    /// The window an overflow error taught for this provider, endpoint and model.
+    fn learned_window(&self) -> Option<usize> {
+        read_json_file(&self.data_dir.join(MODEL_CONTEXT_WINDOWS_CACHE))
+            .ok()?
+            .get(model_context_cache_key(
+                &self.provider,
+                &self.base_url,
+                &self.model,
+            ))?
+            .as_u64()
+            .and_then(|window| usize::try_from(window).ok())
+            .filter(|window| (8192..=10_000_000).contains(window))
+    }
+
+    /// True when the user pinned the reply limit via CLI or config (root or profile).
+    fn output_configured(&self) -> bool {
+        self.cli.max_output_tokens.is_some() || self.configured(&["max_output_tokens"])
+    }
+
+    /// A loopback server (llama.cpp etc.) knows its real per-request context, which
+    /// beats the built-in table's guess for local models. When this run may probe
+    /// (`probe_local_window`) and no window is pinned, takes the server's window as
+    /// if it were configured: records it in `served_window`, and derives the reply
+    /// limit (unless pinned) and the context budget from it. `reported_before` is
+    /// what the same server said earlier, used when it does not answer now (busy,
+    /// restarting). Returns the line to show when the window changed.
+    pub async fn adopt_local_window(&mut self, reported_before: Option<usize>) -> Option<String> {
+        if !self.probe_local_window || self.window_configured() {
+            return None;
+        }
+        let probed = crate::model::provider::probe_local_window(&self.base_url).await;
+        let served = probed.or(reported_before)?;
+        // Kept as reported, for every model the server serves; each caps it itself.
+        self.served_window = Some(served);
+        let window = served_window_capped(served, self.learned_window());
+        let changed = window != self.context_window;
+        self.context_window = window;
+        if !self.output_configured() {
+            self.max_output_tokens = crate::model::models::max_output_tokens(&self.model, window);
+        }
+        self.context_tokens =
+            crate::model::models::context_budget(window, self.max_output_tokens).min(10_000_000);
+        changed.then(|| self.local_window_notice())
+    }
+
+    /// After a live change reloaded these settings (window from config and the
+    /// table again), keeps the local server's window as at start-up: probes again,
+    /// falling back to what the same server reported before. Returns the line to
+    /// show when the session's window changes because of the server's report.
+    pub async fn carry_local_window(&mut self, current: &Settings) -> Option<String> {
+        self.probe_local_window = current.probe_local_window;
+        let reported_before = current
+            .served_window
+            .filter(|_| current.base_url == self.base_url);
+        self.adopt_local_window(reported_before).await;
+        let changed = self.served_window.is_some() && self.context_window != current.context_window;
+        changed.then(|| self.local_window_notice())
+    }
+
+    fn local_window_notice(&self) -> String {
+        format!(
+            "本地服务报告的上下文窗口为 {} tokens，已按此调整（配置 context_window 可固定）",
+            self.context_window
+        )
     }
 
     /// Like `load`, with `raw` as the config file content; lets a live change be
@@ -1013,14 +1124,16 @@ impl Settings {
             (8192..=10_000_000).contains(&context_window),
             "context_window must be 8192..10000000 tokens"
         );
-        let max_turns = cli.max_turns.or(config.max_iterations).unwrap_or(200);
+        // No call limit and no deadline unless the user sets one: a task stops when it
+        // makes no progress (`stall_rounds`), not after a fixed count or time (0092).
+        let max_turns = unlimited_if_zero(cli.max_turns.or(config.max_iterations));
         let timeout = match (cli.timeout, config.max_turn_minutes) {
-            (Some(seconds), _) => seconds,
+            (Some(seconds), _) => Some(seconds),
             (None, Some(minutes)) => {
                 anyhow::ensure!(minutes > 0, "max_turn_minutes 必须为正数");
-                minutes.saturating_mul(60)
+                Some(minutes.saturating_mul(60))
             }
-            (None, None) => 3600,
+            (None, None) => None,
         };
         let max_output_tokens = cli
             .max_output_tokens
@@ -1038,7 +1151,7 @@ impl Settings {
                 .min(10_000_000),
         };
         anyhow::ensure!(
-            max_turns > 0 && timeout > 0 && max_output_tokens > 0,
+            timeout != Some(0) && max_output_tokens > 0,
             "limits must be positive"
         );
         // Prices are a pair: any command-line price replaces both configured prices.
@@ -1100,11 +1213,7 @@ impl Settings {
             }
             None => None,
         };
-        let subagent_max_turns = config.subagent_max_iterations.unwrap_or(60);
-        anyhow::ensure!(
-            subagent_max_turns > 0,
-            "subagent_max_iterations must be positive"
-        );
+        let subagent_max_turns = unlimited_if_zero(config.subagent_max_iterations);
         let extension_base = match &config_path {
             Some(path) if path.is_file() => path
                 .canonicalize()?
@@ -1148,13 +1257,15 @@ impl Settings {
             data_dir,
             context_window,
             context_tokens,
+            probe_local_window: false,
+            served_window: None,
             permission,
             interactive,
             max_turns,
             stall_rounds: config
                 .stall_rounds
                 .unwrap_or(crate::engine::progress::STALL_ROUNDS),
-            timeout: Duration::from_secs(timeout),
+            timeout: timeout.map(Duration::from_secs),
             max_output_tokens,
             prices,
             verify_commands,
@@ -1209,6 +1320,57 @@ mod tests {
             Protocol::Anthropic
         ));
         assert!(provider_info("my-gateway").is_none());
+    }
+
+    #[test]
+    fn tasks_have_no_deadline_or_call_limit_unless_set() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut cli = Cli::parse_from(["cove"]);
+        cli.cwd = directory.path().to_path_buf();
+        cli.data_dir = Some(directory.path().to_path_buf());
+        cli.config = None;
+        cli.profile = None;
+        cli.max_turns = None;
+        cli.timeout = None;
+        let load = |cli: Cli, extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "model": "m",
+                "provider": {"name": "openai", "base_url": "http://127.0.0.1:9/v1", "api_key": "k"}
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Settings::load_with(cli, Some(value))
+        };
+        let settings = load(cli.clone(), serde_json::json!({})).unwrap();
+        assert_eq!(settings.timeout, None);
+        assert_eq!(settings.max_turns, u32::MAX);
+        assert_eq!(settings.subagent_max_turns, u32::MAX);
+        let set = load(
+            cli.clone(),
+            serde_json::json!({"max_turn_minutes": 30, "max_iterations": 50, "subagent_max_iterations": 20}),
+        )
+        .unwrap();
+        assert_eq!(set.timeout, Some(Duration::from_secs(1800)));
+        assert_eq!((set.max_turns, set.subagent_max_turns), (50, 20));
+        // 0 is no limit, as for `stall_rounds`; a zero deadline is still an error.
+        let zero = load(
+            cli.clone(),
+            serde_json::json!({"max_iterations": 0, "subagent_max_iterations": 0}),
+        )
+        .unwrap();
+        assert_eq!(
+            (zero.max_turns, zero.subagent_max_turns),
+            (u32::MAX, u32::MAX)
+        );
+        assert!(load(cli.clone(), serde_json::json!({"max_turn_minutes": 0})).is_err());
+        let mut flags = cli;
+        flags.timeout = Some(90);
+        flags.max_turns = Some(5);
+        let flagged = load(flags, serde_json::json!({})).unwrap();
+        assert_eq!(flagged.timeout, Some(Duration::from_secs(90)));
+        assert_eq!(flagged.max_turns, 5);
     }
 
     #[test]
@@ -1287,6 +1449,165 @@ mod tests {
         cli.context_window = Some(65432);
         let pinned = Settings::load_with(cli, Some(value)).unwrap();
         assert_eq!(pinned.context_window, 65432);
+    }
+
+    #[tokio::test]
+    async fn a_local_servers_window_is_adopted_unless_pinned_or_not_allowed() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // A llama.cpp-like server: every connection is one `/props` request.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = probes.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut request = [0; 2048];
+                let _ = socket.read(&mut request).await;
+                let body = r#"{"default_generation_settings":{"n_ctx":65536}}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+        });
+        let directory = tempfile::tempdir().unwrap();
+        let mut cli = Cli::parse_from(["cove"]);
+        cli.cwd = directory.path().to_path_buf();
+        cli.data_dir = Some(directory.path().to_path_buf());
+        cli.config = None;
+        cli.profile = None;
+        cli.provider = None;
+        cli.model = None;
+        cli.base_url = None;
+        cli.context_window = None;
+        cli.max_output_tokens = None;
+        // A port nobody listens on: a server that does not answer.
+        let silent = {
+            let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/v1", unused.local_addr().unwrap())
+        };
+        let live = format!("http://{address}/v1");
+        let load = |base_url: &str, extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "model": "qwen3.6-27b",
+                "provider": {"name": "openai", "base_url": base_url, "api_key": "test-key"}
+            });
+            value
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Settings::load_with(cli.clone(), Some(value)).unwrap()
+        };
+        let probes_so_far = || probes.load(std::sync::atomic::Ordering::SeqCst);
+
+        // Loading starts from the built-in table's guess for the model ...
+        let mut settings = load(&live, serde_json::json!({}));
+        assert_eq!(settings.context_window, 32_000);
+        // ... and without permission (a scripted run) the server is not asked.
+        assert_eq!(settings.adopt_local_window(None).await, None);
+        assert_eq!(probes_so_far(), 0);
+
+        // A terminal session takes the server's window as if it were configured: the
+        // reply limit and the budget follow it.
+        settings.probe_local_window = true;
+        let notice = settings.adopt_local_window(None).await.unwrap();
+        assert!(notice.contains("65536"), "{notice}");
+        assert_eq!(settings.context_window, 65_536);
+        assert_eq!(settings.served_window, Some(65_536));
+        assert_eq!(
+            settings.max_output_tokens,
+            crate::model::models::max_output_tokens("qwen3.6-27b", 65_536)
+        );
+        assert_eq!(
+            settings.context_tokens,
+            crate::model::models::context_budget(65_536, settings.max_output_tokens)
+        );
+        assert_eq!(probes_so_far(), 1);
+
+        // A live change reloads the table's guess; the server's window is kept, and
+        // the unchanged window is not announced again.
+        let mut reloaded = load(&live, serde_json::json!({"thinking": "disabled"}));
+        assert_eq!(reloaded.context_window, 32_000);
+        assert_eq!(reloaded.carry_local_window(&settings).await, None);
+        assert_eq!(reloaded.context_window, 65_536);
+        assert_eq!(reloaded.context_tokens, settings.context_tokens);
+        assert_eq!(probes_so_far(), 2);
+
+        // When the same server does not answer (busy, restarting), what it reported
+        // before still holds.
+        let mut current = load(&silent, serde_json::json!({}));
+        current.probe_local_window = true;
+        current.served_window = Some(65_536);
+        current.context_window = 65_536;
+        let mut reloaded = load(&silent, serde_json::json!({}));
+        assert_eq!(reloaded.carry_local_window(&current).await, None);
+        assert_eq!(reloaded.context_window, 65_536);
+        assert_eq!(reloaded.served_window, Some(65_536));
+
+        // Another server's earlier report does not carry over.
+        let mut elsewhere = load(&silent, serde_json::json!({}));
+        assert_eq!(elsewhere.carry_local_window(&settings).await, None);
+        assert_eq!(elsewhere.context_window, 32_000);
+        assert_eq!(elsewhere.served_window, None);
+
+        // A window pinned in the config wins, and the server is not asked.
+        let mut pinned = load(&live, serde_json::json!({"context_window": 40_000}));
+        pinned.probe_local_window = true;
+        assert_eq!(pinned.adopt_local_window(None).await, None);
+        assert_eq!(pinned.context_window, 40_000);
+        assert_eq!(pinned.served_window, None);
+        // So does a pinned reply limit, while the window still follows the server.
+        let mut output_pinned = load(&live, serde_json::json!({"max_output_tokens": 4096}));
+        output_pinned.probe_local_window = true;
+        assert!(output_pinned.adopt_local_window(None).await.is_some());
+        assert_eq!(output_pinned.max_output_tokens, 4096);
+        assert_eq!(output_pinned.context_window, 65_536);
+        assert_eq!(probes_so_far(), 3);
+
+        // A `model_context_windows` entry for the model, or `--context-bytes`, pins it
+        // too: the server is not asked and the budget stays.
+        let mut per_model = load(
+            &live,
+            serde_json::json!({"model_context_windows": {"qwen3.6-27b": 40_000}}),
+        );
+        per_model.probe_local_window = true;
+        assert_eq!(per_model.adopt_local_window(None).await, None);
+        assert_eq!(per_model.context_window, 40_000);
+        let mut bytes_cli = cli.clone();
+        bytes_cli.context_bytes = Some(65_536);
+        let mut bytes = Settings::load_with(
+            bytes_cli,
+            Some(serde_json::json!({
+                "model": "qwen3.6-27b",
+                "provider": {"name": "openai", "base_url": &live, "api_key": "test-key"}
+            })),
+        )
+        .unwrap();
+        let budget = bytes.context_tokens;
+        bytes.probe_local_window = true;
+        assert_eq!(bytes.adopt_local_window(None).await, None);
+        assert_eq!(bytes.context_tokens, budget);
+        assert_eq!(probes_so_far(), 3);
+
+        // A window an overflow error taught caps the server's larger report; the
+        // report itself is kept for the other models it serves.
+        let key = model_context_cache_key("openai", &live, "qwen3.6-27b");
+        std::fs::write(
+            directory.path().join(MODEL_CONTEXT_WINDOWS_CACHE),
+            serde_json::json!({ key: 40_000 }).to_string(),
+        )
+        .unwrap();
+        let mut capped = load(&live, serde_json::json!({}));
+        assert_eq!(capped.context_window, 40_000);
+        capped.probe_local_window = true;
+        // Not raised to the report, so nothing to announce.
+        assert_eq!(capped.adopt_local_window(None).await, None);
+        assert_eq!(capped.context_window, 40_000);
+        assert_eq!(capped.served_window, Some(65_536));
+        assert_eq!(probes_so_far(), 4);
     }
 
     #[test]

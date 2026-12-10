@@ -179,7 +179,7 @@ llama-server.exe ^
 
 - `provider.name` 用 `anthropic`：llama-server 提供 `/v1/messages` 接口，cove 走 Anthropic 协议；`api_key` 随便填，服务端不校验。走这条路 cove 还会带上 `anthropic-version`、`anthropic-beta` 头和 `cache_control` 标记。
 - `thinking`、`effort` 是 Anthropic 服务的扩展字段（`{"type":"adaptive"}`、`output_config.effort`），cove 按协议照发，但 llama-server 不实现它们，这两个值不会改变本地的思考长短；留着是为了这档配置切回云端 Claude 时直接能用。如果你的 llama-server 因为不认识的字段报错，删掉这两行即可。想让本地模型少想，靠提示词约束，或换更小的量化。
-- `context_window` 显式写成和 `-c` 相同的值，免得被探测结果带偏（交互启动时 cove 仍会对回环地址发一次 `GET /props`，只是不再拿它覆盖这个值）；改大 `-c` 时两边一起改，KV 缓存占用随之增加。
+- `context_window` 显式写成和 `-c` 相同的值，免得被探测结果带偏（写了这个值，cove 就不再向回环地址发 `GET /props` 探测）；改大 `-c` 时两边一起改，KV 缓存占用随之增加。不写时，cove 在交互启动和每次用 `/model` 改设置（换模型、切换思考模式等）之后都会探测一次，并按服务报告的窗口计算主任务和子代理的上下文预算。
 - 走 Anthropic 协议还会让“完成后追问一次是否做完”默认不触发（`done_check` 的 `auto` 只对非 Anthropic 协议生效，见[完成闸门](docs/reference.md#完成闸门)）；需要这个追问就显式写 `"done_check": "on"`。
 
 **实测速度**（在 2026-12 用上面这套参数，对本机服务发 150 token 的短提示）：生成约 21 token/s，MTP 推测解码接受率约 60%（81/134）。长提示会明显变慢：此前用旧参数（`-fa off -c 55296`）实测 7000 token 的提示，处理约 244 token/s、生成约 11 token/s，新参数下未重测。所以本地模型适合小而明确的改动和问答；大范围调查仍建议用云端模型。

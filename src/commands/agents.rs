@@ -40,11 +40,18 @@ struct RouterModels {
 }
 
 impl RouterModels {
-    /// The window of `model` as `Settings::load` finds the main model's: learned from an
-    /// overflow error (cache file, then `model_context_windows`), else the table.
+    /// The window of `model` as `Settings` finds the main model's: what the loopback
+    /// server reported for the models it serves, capped by a window learned from an
+    /// overflow error, unless `model_context_windows` names the model; otherwise the
+    /// learned window (cache file, then `model_context_windows`), else the table.
     fn window(&self, model: &str) -> usize {
         let valid = |window: &u64| (8192..=10_000_000).contains(window);
-        crate::persist::read_json::<serde_json::Value>(&self.cache)
+        let explicit = self
+            .learned
+            .get(model.to_ascii_lowercase())
+            .and_then(serde_json::Value::as_u64)
+            .filter(valid);
+        let learned = crate::persist::read_json::<serde_json::Value>(&self.cache)
             .ok()
             .and_then(|cache| {
                 cache
@@ -56,16 +63,16 @@ impl RouterModels {
                     .as_u64()
             })
             .filter(valid)
-            .or_else(|| {
-                self.learned
-                    .get(model.to_ascii_lowercase())?
-                    .as_u64()
-                    .filter(valid)
-            })
-            .map_or_else(
-                || crate::model::models::context_window(model),
-                |window| window as usize,
-            )
+            .map(|window| window as usize);
+        match self.router.served_window() {
+            // A `model_context_windows` entry pins the window, as for the main model.
+            Some(served) if explicit.is_none() => {
+                crate::config::served_window_capped(served, learned)
+            }
+            _ => learned
+                .or(explicit.map(|window| window as usize))
+                .unwrap_or_else(|| crate::model::models::context_window(model)),
+        }
     }
 
     fn budget_of(&self, model: &str) -> (usize, u32) {
@@ -124,6 +131,7 @@ pub(crate) fn hub(
     settings: &Settings,
     catalog: Arc<dyn ModelCatalog>,
     provider: Arc<dyn Provider>,
+    bookkeeping_provider: Arc<dyn Provider>,
     tools: Arc<ExtensionTools>,
     authorizer: Arc<dyn Authorizer>,
     input: Option<Arc<dyn UserInput>>,
@@ -223,6 +231,7 @@ pub(crate) fn hub(
     });
     AgentHub::new(HubParts {
         provider,
+        bookkeeping_provider,
         factory,
         types,
         settings: SubAgentSettings {
@@ -323,9 +332,12 @@ pub(crate) async fn shutdown(app: &mut Application) {
         if app.settings.one_shot {
             let _ = print_text(
                 &format!(
-                    "[agents] 正在等待 {} 个后台代理，最多 {} 秒\n",
+                    "[agents] 正在等待 {} 个后台代理{}\n",
                     hub.running_count(),
-                    app.settings.timeout.as_secs()
+                    app.settings
+                        .timeout
+                        .map(|limit| format!("，最多 {} 秒", limit.as_secs()))
+                        .unwrap_or_default()
                 ),
                 true,
             );
@@ -562,7 +574,40 @@ mod tests {
             "http://127.0.0.1:9/v1",
             "claude-haiku-4-5",
         );
-        std::fs::write(&cache, serde_json::json!({ key: 120_000 }).to_string()).unwrap();
+        std::fs::write(
+            &cache,
+            serde_json::json!({ key.clone(): 120_000 }).to_string(),
+        )
+        .unwrap();
         assert_eq!(models.window("claude-haiku-4-5"), 120_000);
+
+        // A local server's own report covers every model it serves, and a provider
+        // switch forgets it until it is probed again.
+        models.router.set_served_window(Some(65_536));
+        assert_eq!(models.window("claude-haiku-4-5"), 65_536);
+        // A `model_context_windows` entry still pins its model, as for the main one.
+        assert_eq!(models.window("learned-model"), 50_000);
+        // An overflow showed the real window is smaller than the report: it caps it.
+        std::fs::write(
+            &cache,
+            serde_json::json!({ key.clone(): 32_768 }).to_string(),
+        )
+        .unwrap();
+        assert_eq!(models.window("claude-haiku-4-5"), 32_768);
+        std::fs::write(&cache, serde_json::json!({ key: 120_000 }).to_string()).unwrap();
+        models.router.replace(provider_for_replace(), None, None);
+        assert_eq!(models.window("claude-haiku-4-5"), 120_000);
+    }
+
+    fn provider_for_replace() -> Arc<crate::model::provider::HttpProvider> {
+        Arc::new(
+            crate::model::provider::HttpProvider::new(
+                crate::config::Protocol::Openai,
+                "http://127.0.0.1:9/v1",
+                "claude-opus-5-5".into(),
+                "test-only-not-a-real-key",
+            )
+            .unwrap(),
+        )
     }
 }
