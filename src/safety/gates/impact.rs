@@ -1,8 +1,9 @@
 //! The change impact at the end of a task (`change_impact`): when the model
-//! finishes after file-tool edits, lists the changed symbols' callers in other files
-//! for the user, and once per task hands the untested callers of a removed or
-//! re-signed symbol to the model. Runs after the finish nudges and before the
-//! automatic verification and the end-of-task review, which reuses the list.
+//! finishes after file-tool edits, finds the changed symbols' callers in other files,
+//! and once per task hands the untested callers of a removed or re-signed symbol to
+//! the model. Runs after the finish nudges and before the automatic verification and
+//! the end-of-task review, which reuses the list. Nothing is shown to the user here;
+//! `/changes impact` shows the list on request.
 
 use std::{
     path::Path,
@@ -12,18 +13,12 @@ use std::{
 use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use super::{Evidence, Switch, review};
+use super::{Evidence, Switch};
 use crate::{
-    domain::Progress,
     engine::turn::TurnHook,
-    safety::impact::{self, FileChange, Impact, Limits},
+    safety::impact::{self, FileChange, Limits},
     session::{Session, workspace::Workspace},
 };
-
-/// `auto` shows a change of function bodies only from this many changed lines.
-pub const MIN_BODY_LINES: usize = 20;
-/// The block for the user at the end of a task.
-const MAX_SHOWN_LINES: usize = 12;
 
 #[derive(Default)]
 struct State {
@@ -38,19 +33,7 @@ pub struct ChangeImpact {
     max_turns: u32,
     workspace: Arc<Workspace>,
     evidence: Arc<Evidence>,
-    progress: Option<Arc<Progress>>,
     state: Mutex<State>,
-}
-
-/// Whether the user sees the list: `on` whenever a symbol changed; `auto` when some
-/// symbol has callers elsewhere and a symbol was removed or re-signed, or the change
-/// has at least [`MIN_BODY_LINES`] lines.
-pub fn shown(mode: Switch, impact: &Impact, changed_lines: usize) -> bool {
-    match mode {
-        Switch::Off => false,
-        Switch::On => !impact.symbols.is_empty(),
-        Switch::Auto => impact.has_callers() && (impact.risky() || changed_lines >= MIN_BODY_LINES),
-    }
 }
 
 /// The task's file-tool changes as before/after text; files over the snapshot limit
@@ -79,14 +62,12 @@ impl ChangeImpact {
         max_turns: u32,
         workspace: Arc<Workspace>,
         evidence: Arc<Evidence>,
-        progress: Option<Arc<Progress>>,
     ) -> Self {
         Self {
             mode,
             max_turns,
             workspace,
             evidence,
-            progress,
             state: Mutex::default(),
         }
     }
@@ -145,21 +126,11 @@ impl TurnHook for ChangeImpact {
                 return None;
             }
             found.skipped.shell = self.workspace.shell_effects();
-            let lines = self
-                .workspace
-                .diff()
-                .map(|diff| review::changed_lines(&diff))
-                .unwrap_or_default();
             let notice = (!handed && !near_limit).then(|| found.notice()).flatten();
             self.evidence.set_impact(
                 found.record(handed || notice.is_some()),
                 found.for_reviewer(),
             );
-            if shown(self.mode, &found, lines)
-                && let Some(progress) = &self.progress
-            {
-                progress.notice(found.render(MAX_SHOWN_LINES)).await;
-            }
             if notice.is_some()
                 && let Ok(mut state) = self.state.lock()
             {
@@ -216,7 +187,6 @@ mod tests {
                 max_turns,
                 self.workspace.clone(),
                 self.evidence.clone(),
-                None,
             )
         }
     }
@@ -280,7 +250,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn body_changes_below_the_threshold_are_not_shown_and_never_handed_back() {
+    async fn body_changes_are_recorded_but_never_handed_back() {
         let fx = Fixture::new(FILES);
         let gate = fx.gate(Switch::Auto, 50);
         gate.task_note(&fx.session).await;
@@ -291,28 +261,6 @@ mod tests {
         assert!(gate.finish_nudge(&fx.session).await.is_none());
         let record = fx.evidence.impact().unwrap();
         assert_eq!((record.body, record.handed_back), (1, false));
-        let found = impact::compute(
-            &fx.root,
-            &task_changes(&fx.workspace),
-            None,
-            Limits::TASK,
-            std::time::Instant::now(),
-        );
-        let mut with_callers = found.clone();
-        with_callers.callers.push(impact::Caller {
-            symbol: 0,
-            file: "invoice.py".into(),
-            lines: vec![4],
-            enclosing: None,
-            enclosing_kind: "",
-            tests: impact::Tested::None,
-            changed: false,
-        });
-        assert!(!shown(Switch::Auto, &with_callers, MIN_BODY_LINES - 1));
-        assert!(shown(Switch::Auto, &with_callers, MIN_BODY_LINES));
-        assert!(!shown(Switch::Auto, &found, 100), "no callers");
-        assert!(shown(Switch::On, &found, 1));
-        assert!(!shown(Switch::Off, &with_callers, 100));
     }
 
     #[tokio::test]

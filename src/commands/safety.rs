@@ -11,7 +11,7 @@ use crate::{
     safety::permission::{Effect, Mode},
 };
 
-pub(crate) const HELP: &str = "/mode [default|plan|auto|bypass|review|once|direct] [save]  权限模式或工作流，立即生效；加 save 写入配置\n/status acceptance  上一个任务的检查、验证和 git 状态";
+pub(crate) const HELP: &str = "/mode [default|plan|auto|bypass|review|once|direct] [save]  权限模式或工作流，立即生效（权限模式在任务运行中也立即生效；Shift+Tab 在 default、auto、bypass 之间切换）；加 save 写入配置\n/status acceptance  上一个任务的检查、验证和 git 状态";
 
 pub(crate) async fn handle(
     app: &mut Application,
@@ -140,6 +140,22 @@ fn status(app: &Application) -> String {
 }
 
 /// Writes `key` into the config file the session loaded (or `<data_dir>/config.json`).
+/// Writes `mode` to the configuration as `permission_mode`, without switching to it:
+/// for `/mode <mode> save` typed during a task, which switched at once (the user may
+/// have switched again since).
+pub(crate) async fn save_permission_mode(app: &Application, mode: Mode) -> Result<()> {
+    let path = save_config(app, "permission_mode", mode.name()).await?;
+    print_text(
+        &format!(
+            "已将 permission_mode={} 保存到 {}\n",
+            mode.name(),
+            crate::paths::display(&path)
+        ),
+        false,
+    )?;
+    Ok(())
+}
+
 async fn save_config(app: &Application, key: &str, value: &str) -> Result<std::path::PathBuf> {
     let path = app
         .settings

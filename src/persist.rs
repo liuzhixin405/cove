@@ -76,7 +76,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     file.as_file()
         .sync_all()
         .map_err(|err| io_context("sync", file.path(), err))?;
-    replace_with(file, path).map_err(|err| {
+    replace_within(file, path, OWN_FILE_PATIENCE).map_err(|err| {
         let holders = file_holders(path);
         let op = if holders.is_empty() {
             "replace".to_owned()
@@ -340,17 +340,42 @@ fn file_holders(_: &Path) -> String {
 /// reader, an editor, a virus scanner, the search indexer) has the target open, even
 /// with delete sharing; `std::fs::rename` uses POSIX rename semantics there and
 /// replaces the file anyway, as it does on Unix.
+/// For a file in the user's workspace: the caller has just checked that nobody
+/// changed it, so the wait stays short.
 pub fn replace_with(file: tempfile::NamedTempFile, path: &Path) -> std::io::Result<()> {
+    replace_within(file, path, WORKSPACE_FILE_PATIENCE)
+}
+
+/// How long a replace waits for a file someone holds open, for cove's own files
+/// (`write_atomic`: sessions, configuration, state). Virus scanners and indexers
+/// usually let go within a second, but a busy machine (a build, a full scan) has held
+/// a session file for several, and failing the save ends the task.
+const OWN_FILE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The same for a file in the user's workspace (`replace_with`).
+const WORKSPACE_FILE_PATIENCE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+fn replace_within(
+    file: tempfile::NamedTempFile,
+    path: &Path,
+    patience: std::time::Duration,
+) -> std::io::Result<()> {
     let temporary = file.into_temp_path();
     // A scanner or indexer that opened the target without delete sharing holds it only
-    // briefly; wait it out instead of failing the save (about 1.5s in all).
-    let mut attempt = 0;
+    // for a while; wait it out instead of failing the save: 100 ms, 200 ms ... up to a
+    // second between tries, `patience` in all.
+    let deadline = std::time::Instant::now() + patience;
+    let mut pause = std::time::Duration::ZERO;
     while let Err(err) = std::fs::rename(&temporary, path) {
-        if attempt >= 5 || err.kind() != std::io::ErrorKind::PermissionDenied {
+        if err.kind() != std::io::ErrorKind::PermissionDenied {
             return Err(err);
         }
-        attempt += 1;
-        std::thread::sleep(std::time::Duration::from_millis(100 * attempt));
+        pause =
+            (pause + std::time::Duration::from_millis(100)).min(std::time::Duration::from_secs(1));
+        if std::time::Instant::now() + pause > deadline {
+            return Err(err);
+        }
+        std::thread::sleep(pause);
     }
     let _ = temporary.keep();
     Ok(())
@@ -392,6 +417,42 @@ mod tests {
         );
         drop(held);
         assert!(file_holders(&path).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_save_waits_for_a_file_held_without_delete_sharing() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.json");
+        std::fs::write(&path, "old").unwrap();
+        // Read sharing only, as a scanner may open it: renaming over it is refused.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let release = std::thread::spawn(move || {
+            // Longer than the 1.5 s an earlier version waited.
+            std::thread::sleep(std::time::Duration::from_millis(2500));
+            drop(held);
+        });
+        let mut file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        std::io::Write::write_all(&mut file, b"new").unwrap();
+        replace_within(file, &path, OWN_FILE_PATIENCE).unwrap();
+        release.join().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+
+        // A file that stays held fails once the patience runs out.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let err = replace_within(file, &path, std::time::Duration::from_millis(300)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        drop(held);
     }
 
     #[test]

@@ -920,7 +920,6 @@ impl Assembly {
                 settings.max_turns,
                 parts.workspace.clone(),
                 evidence.clone(),
-                Some(parts.progress.clone()),
             )),
             Arc::new(cite::Citations::new(
                 config.cite_check != Switch::Off,

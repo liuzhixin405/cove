@@ -348,10 +348,11 @@ impl Mcp {
             )
             .await
             .map_err(|err| Error::Tool(format!("MCP connect {}: {err}", config.id)))?;
+            // Initialization only: no tool was called, so nothing can have taken effect.
             let client = tokio::select! {
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
                 client = watcher.serve(transport) => client
-                    .map_err(|err| Error::Uncertain(format!("MCP initialize {}: {err}", config.id)))?,
+                    .map_err(|err| Error::Tool(format!("MCP initialize {}: {err}", config.id)))?,
             };
             return Ok(Connection {
                 client,
@@ -381,15 +382,20 @@ impl Mcp {
         let transport = AsyncRwTransport::new_client(read, write).with_max_line_length(1024 * 1024);
         let client = match watcher.serve(transport).await {
             Ok(client) => client,
+            // Initialization only: no tool was called. A server that was stopped
+            // leaves nothing behind; one that could not be stopped may still be
+            // running, which needs a look.
             Err(err) => {
-                let detail = match process.stop().await {
-                    Ok(stderr) => format!("stderr: {stderr}"),
-                    Err(cleanup) => format!("cleanup: {cleanup}"),
-                };
-                return Err(Error::Uncertain(format!(
-                    "MCP initialize {}: {err}; {detail}",
-                    config.id
-                )));
+                return Err(match process.stop().await {
+                    Ok(stderr) => Error::Tool(format!(
+                        "MCP initialize {}: {err}; stderr: {stderr}",
+                        config.id
+                    )),
+                    Err(cleanup) => Error::Uncertain(format!(
+                        "MCP initialize {}: {err}; cleanup: {cleanup}",
+                        config.id
+                    )),
+                });
             }
         };
         Ok(Connection {
@@ -602,9 +608,7 @@ impl Mcp {
                             CallToolRequestParams::new(tool.clone()).with_arguments(arguments),
                         )
                         .await
-                        .map_err(|err| {
-                            Error::Uncertain(format!("MCP 调用失败（不会自动重试）：{err}"))
-                        })?;
+                        .map_err(call_error)?;
                     let CallToolResponse::Complete(result) = result else {
                         return Err(Error::Uncertain(
                             "MCP 返回了后台任务或需要输入的响应；暂不支持，也不会自动跟进".into(),
@@ -694,9 +698,12 @@ impl Mcp {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
             result = tokio::time::timeout(Duration::from_secs(server.config.value.timeout_seconds), operation) =>
-                result.map_err(|_| Error::Uncertain("MCP 操作超时；远端可能已产生效果".into())).and_then(|r| r),
+                result.map_err(|_| Error::Tool(TIMED_OUT.into())).and_then(|r| r),
         };
+        // A call the server refused leaves the connection as healthy as it was; any
+        // other failure may leave it mid-operation, so it is closed.
         if result.is_err()
+            && !refused(&result)
             && let Some(mut connection) = guard.take()
         {
             self.forget(&id);
@@ -711,6 +718,34 @@ impl Mcp {
             })?;
         }
         result
+    }
+}
+
+/// An MCP operation that did not answer in time. The model gets it as a failed call
+/// and checks for itself, rather than the task stopping for a person to look.
+const TIMED_OUT: &str =
+    "MCP 操作超时；远端可能已经执行。先用只读的方式确认它是否已生效，再决定是否重试";
+
+/// Starts the message of a call the server refused to route (see `call_error`).
+const REFUSED: &str = "MCP 服务拒绝了这次调用，没有执行";
+
+fn refused(result: &Result<ToolOutput>) -> bool {
+    matches!(result, Err(Error::Tool(message)) if message.starts_with(REFUSED))
+}
+
+/// How a failed `tools/call` is reported. A JSON-RPC error with "method not found"
+/// or "invalid params" means the server could not route the call (an unknown tool,
+/// bad arguments), so nothing ran and the model can correct it. Anything else, a
+/// lost connection or an internal error, may have come after the tool started.
+fn call_error(err: rmcp::ServiceError) -> Error {
+    match &err {
+        rmcp::ServiceError::McpError(data)
+            if data.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND
+                || data.code == rmcp::model::ErrorCode::INVALID_PARAMS =>
+        {
+            Error::Tool(format!("{REFUSED}：{err}"))
+        }
+        _ => Error::Uncertain(format!("MCP 调用失败（不会自动重试）：{err}")),
     }
 }
 

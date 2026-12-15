@@ -67,6 +67,17 @@ pub const OVERLAY_SHELL_REFUSED: &str =
     "overlay sub-tasks cannot change files on disk; put steps that generate files after the merge";
 /// Appended to an overlay sub-task's shell results.
 const OVERLAY_SHELL_NOTE: &str = "[note: this ran in the main workspace, which does not have this sub-task's overlay changes; use read, grep or glob to see your own changes]";
+
+/// What the user is told happens to a question nobody answers (unattended session).
+const UNANSWERED_FALLBACK: &str = "让模型按它认为最合理的选项继续";
+
+/// What the model hears when nobody answered its question (and any after it).
+fn unanswered_question() -> String {
+    format!(
+        "(unanswered: nobody answered within {} minutes, the session runs unattended. Go on with the option you judge best, and list in your final summary the choices you made for the user.)",
+        crate::safety::unattended::ANSWER_TIMEOUT.as_secs() / 60
+    )
+}
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 pub(crate) const REMOTE_PATH_REFUSED: &str = "network (UNC) and device paths outside the workspace are not opened by file tools; use the shell (it asks for approval) if you need them";
 
@@ -1311,11 +1322,13 @@ impl LocalTools {
                     return Ok(failed("question must be nonempty and <= 4096 bytes".into()));
                 }
                 let content = input
-                    .ask_prompt(
+                    .ask_or_fallback(
                         crate::domain::Prompt::line(format!("{}\n> ", args.question)),
+                        UNANSWERED_FALLBACK.into(),
                         cancel,
                     )
-                    .await?;
+                    .await?
+                    .unwrap_or_else(unanswered_question);
                 Ok(ToolOutput {
                     content,
                     failed: false,
@@ -1338,7 +1351,14 @@ impl LocalTools {
                         .is_some()
                         .then_some("（上一题是你自己写的回答；这题不再适用可直接回车跳过）\n");
                     let prompt = args.structured_prompt(index, prefix);
-                    let raw = input.ask_prompt(prompt, cancel.clone()).await?;
+                    let Some(raw) = input
+                        .ask_or_fallback(prompt, UNANSWERED_FALLBACK.into(), cancel.clone())
+                        .await?
+                    else {
+                        // Nobody is there for this question or the ones after it.
+                        answers.push(format!("Q{}: {}", index + 1, unanswered_question()));
+                        break;
+                    };
                     answers.push(args.answer(index, &raw));
                     if own_words.is_none() && args.own_words(index, &raw) && index + 1 < args.len()
                     {
@@ -1942,7 +1962,7 @@ impl ToolExecutor for LocalTools {
             }
             let result = match call {
                 Call::Shell(args) => {
-                    let mut output = self.run_shell(args, cancel).await?;
+                    let mut output = shell_outcome(self.run_shell(args, cancel).await)?;
                     if self.overlay().is_some() {
                         output.content.push('\n');
                         output.content.push_str(OVERLAY_SHELL_NOTE);
@@ -1971,9 +1991,39 @@ impl ToolExecutor for LocalTools {
     }
 }
 
+/// A shell command that failed inside cove (its output could not be collected, say)
+/// goes to the model as a failed call, as other tools' errors do, instead of ending
+/// the task; it is told the command may have run.
+fn shell_outcome(result: Result<ToolOutput>) -> Result<ToolOutput> {
+    match result {
+        Ok(output) => Ok(output),
+        Err(err @ (Error::Cancelled | Error::Uncertain(_))) => Err(err),
+        Err(err) => Ok(failed(format!(
+            "{err}\n[note: the command may have run, but its result could not be collected; check whether it took effect before running it again]"
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shell_error_inside_cove_goes_to_the_model_as_a_failed_call() {
+        let output = shell_outcome(Err(Error::Tool("process output cleanup timed out".into())))
+            .expect("a failed call, not an error that ends the task");
+        assert!(output.failed);
+        assert!(output.content.contains("process output cleanup timed out"));
+        assert!(output.content.contains("may have run"));
+        assert!(matches!(
+            shell_outcome(Err(Error::Cancelled)),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            shell_outcome(Err(Error::Uncertain("journal".into()))),
+            Err(Error::Uncertain(_))
+        ));
+    }
 
     fn output(stderr: &str) -> process::CommandOutput {
         process::CommandOutput {
@@ -2046,6 +2096,85 @@ mod tests {
             Some("command not found")
         );
         assert_eq!(dialect_mismatch(&bash, &output("error: test failed")), None);
+    }
+
+    #[tokio::test]
+    async fn a_question_nobody_answers_lets_the_model_go_on_in_auto_and_waits_in_default() {
+        struct Allow;
+        impl Authorizer for Allow {
+            fn authorize(
+                &self,
+                _: Effect,
+                _: CancellationToken,
+            ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct Nobody;
+        impl UserInput for Nobody {
+            fn answer(
+                &self,
+                _: String,
+                cancel: CancellationToken,
+            ) -> futures_util::future::BoxFuture<'_, Result<String>> {
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Err(Error::Cancelled)
+                })
+            }
+        }
+        let short = std::time::Duration::from_millis(50);
+        let dir = tempfile::tempdir().unwrap();
+        let tools = |mode| {
+            let input = crate::safety::unattended::Unattended::new(
+                Arc::new(Nobody),
+                crate::safety::permission::fixed(mode),
+            )
+            .with_timeout(short);
+            LocalTools::new(dir.path().into(), Arc::new(Allow))
+                .unwrap()
+                .with_user_input(Some(Arc::new(input)))
+        };
+        let auto = tools(crate::safety::permission::Mode::Auto);
+        let questions = json!({"questions":[
+            {"question":"Which DB?","options":[{"label":"Postgres"},{"label":"SQLite"}]},
+            {"question":"Port?","options":[{"label":"80"},{"label":"8080"}]}
+        ]});
+        let out = auto
+            .execute(
+                "question".into(),
+                questions.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(!out.failed);
+        assert!(
+            out.content.starts_with("Q1: (unanswered"),
+            "{}",
+            out.content
+        );
+        assert!(
+            out.content.contains("list in your final summary"),
+            "{}",
+            out.content
+        );
+        let out = auto
+            .execute(
+                "ask_user".into(),
+                json!({"question":"Go on?"}),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert!(out.content.starts_with("(unanswered"), "{}", out.content);
+
+        let default = tools(crate::safety::permission::Mode::Default);
+        let waiting = default.execute("question".into(), questions, CancellationToken::new());
+        assert!(
+            tokio::time::timeout(short * 6, waiting).await.is_err(),
+            "default mode answered for the user"
+        );
     }
 
     #[test]

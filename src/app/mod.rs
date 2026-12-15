@@ -39,11 +39,27 @@ use crate::{
 };
 
 pub async fn run(settings: Settings) -> anyhow::Result<()> {
+    // The input reads the session's mode live (questions with a default stop waiting
+    // in auto/bypass); the permissions it reads are made with the input, so they are
+    // filled in below.
+    let session_permissions: Arc<std::sync::OnceLock<std::sync::Weak<Permissions>>> =
+        Default::default();
     let input: Option<Arc<dyn UserInput>> = if settings.interactive
         && std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal()
     {
-        Some(Arc::new(ConsoleInput))
+        let permissions = session_permissions.clone();
+        let started = settings.permission;
+        let mode: crate::safety::permission::ModeSource = Arc::new(move || {
+            permissions
+                .get()
+                .and_then(std::sync::Weak::upgrade)
+                .map_or(started, |permissions| permissions.chosen_mode())
+        });
+        Some(Arc::new(crate::safety::unattended::Unattended::new(
+            Arc::new(ConsoleInput),
+            mode,
+        )))
     } else {
         None
     };
@@ -97,6 +113,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         )
         .with_policies(store.root().join("policies.json"))?,
     );
+    let _ = session_permissions.set(Arc::downgrade(&permissions));
     let authorizer: Arc<dyn Authorizer> = Arc::new(crate::workflows::remote::RemoteAuthorizer {
         inner: permissions.clone(),
         hub: remote.clone(),
@@ -298,6 +315,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         workspace.clone(),
         store.clone(),
         project_context.clone(),
+        permissions.source(),
     )?;
     let agent_tools = Arc::new(WithSubAgent {
         inner: workflow_tools,
@@ -367,9 +385,9 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     .with_steer(remote.clone())
     .with_steer(Arc::new(crate::app::console::ConsoleSteer))
     .with_turn_hook(Arc::new(crate::app::console::GoalHook))
-    .with_turn_hook(Arc::new(crate::agents::background::NoticeHook {
-        hub: agents.clone(),
-    }))
+    .with_turn_hook(Arc::new(crate::agents::background::NoticeHook::new(
+        agents.clone(),
+    )))
     .with_turn_hook(Arc::new(crate::agents::overlay_plan::OverlayCleanup {
         hub: agents.clone(),
     }))
@@ -499,6 +517,9 @@ impl Application {
                     self.settings.cwd.clone(),
                     self.settings.data_dir.join("clipboard"),
                 )?;
+                if let Some(console) = crate::app::console::active() {
+                    console.set_permissions(self.permissions.clone());
+                }
             }
             let result = self.repl().await;
             crate::app::console::stop();
@@ -605,14 +626,26 @@ impl Application {
         // The last task or command ended without an error (not cancelled, failed or
         // stopped by a limit).
         let mut last_ended_cleanly = true;
+        // A task the model service kept failing is continued by cove after a pause
+        // (`resumes_after`): when, and how often in a row it did so.
+        let mut resume_at: Option<tokio::time::Instant> = None;
+        let mut resumed = 0u32;
         loop {
             crate::commands::agents::between_tasks(self).await?;
             self.apply_titles();
             // The task or a command may have switched the branch.
             self.show_place();
             let console = crate::app::console::active();
+            // `/mode <mode> save` typed during the task switched at once; it is saved now.
+            if let Some(mode) = console.and_then(|console| console.take_mode_save())
+                && let Err(err) = crate::commands::safety::save_permission_mode(self, mode).await
+            {
+                print_error(&err.to_string())?;
+            }
             // The line is cove's own: background results arrived while nobody typed.
             let mut automatic = false;
+            // cove continues the interrupted task by itself (`resume_at` came).
+            let mut resuming = false;
             // Steering the last task ended before taking runs as the next task.
             let line = if let Some(text) = console.and_then(|console| console.take_steer()) {
                 print_text("[steer] 任务已先结束，这条内容作为新消息发送\n", true)?;
@@ -620,11 +653,16 @@ impl Application {
             } else if let Some(text) = self.typed.take() {
                 text
             } else {
-                // A broken queue file must not end the session.
-                let typed = self.ask_preference().await.unwrap_or_else(|err| {
-                    let _ = print_error(&format!("[偏好] {err}"));
+                // A broken queue file must not end the session. No question while
+                // cove is about to continue a task by itself: nobody may be there.
+                let typed = if resume_at.is_some() {
                     None
-                });
+                } else {
+                    self.ask_preference().await.unwrap_or_else(|err| {
+                        let _ = print_error(&format!("[偏好] {err}"));
+                        None
+                    })
+                };
                 let read = match typed {
                     // Typed at the question: it is the next line.
                     Some(text) => Ok(Some(text)),
@@ -645,6 +683,20 @@ impl Application {
                                 biased;
                                 line = &mut read => break line,
                                 _ = std::future::ready(()), if first_pass => {}
+                                () = tokio::time::sleep_until(
+                                    resume_at.unwrap_or_else(tokio::time::Instant::now)
+                                ), if resume_at.is_some() => {
+                                    // Someone switched to a mode that expects them at the
+                                    // terminal meanwhile: they decide when to go on.
+                                    resume_at = None;
+                                    if crate::safety::unattended::unattended(
+                                        self.permissions.chosen_mode(),
+                                    ) {
+                                        // Giving up the read loses nothing: the line is empty.
+                                        resuming = true;
+                                        break Ok(Some(RESUMING_LINE.to_owned()));
+                                    }
+                                }
                                 _ = agents.background.notify.notified() => {
                                     crate::commands::agents::print_idle(&agents);
                                 }
@@ -666,6 +718,9 @@ impl Application {
                                             .set_hint("后台结果已到，会随你的下一条消息交给模型");
                                     }
                                 }
+                                // The interrupted task is about to be continued, and its
+                                // continuation takes the results along.
+                                Wake::Run if resume_at.is_some() => {}
                                 Wake::Run => {
                                     // Giving up the read loses nothing: the input line is empty.
                                     automatic = true;
@@ -685,6 +740,13 @@ impl Application {
             if line.is_empty() {
                 continue;
             }
+            // Whatever comes next, the planned continuation is used up or dropped:
+            // a line from the user replaces it.
+            resume_at = None;
+            // Only the user's own line starts the count of continuations afresh.
+            if !resuming && !automatic {
+                resumed = 0;
+            }
             if automatic {
                 automatic_runs += 1;
                 print_text(
@@ -702,6 +764,8 @@ impl Application {
             if let Some(console) = console {
                 let shown_task = if automatic {
                     "处理后台结果"
+                } else if resuming {
+                    "自动继续中断的任务"
                 } else {
                     line
                 };
@@ -720,6 +784,9 @@ impl Application {
             );
             let result = if automatic {
                 self.execute(Some(line.into())).await.map(|_| false)
+            } else if resuming {
+                print_text("\n[自动继续] 继续被中断的任务\n", true)?;
+                self.execute(None).await.map(|_| false)
             } else if line == "/" {
                 // A bare `/` asks for the command list.
                 self.command("/help").await
@@ -730,7 +797,7 @@ impl Application {
             } else {
                 self.execute(Some(line.into())).await.map(|_| false)
             };
-            if !line.starts_with('/') && !automatic {
+            if !line.starts_with('/') && !automatic && !resuming {
                 // A task the user asked for ran: the next prompt may ask about a
                 // preference again.
                 self.sessions.preferences.task_done();
@@ -750,14 +817,30 @@ impl Application {
             last_ended_cleanly = result.is_ok();
             match result {
                 Ok(true) => break,
-                Ok(false) => {}
+                Ok(false) => resumed = 0,
                 // cove stopped the task: the closing line said why; only how to go on.
                 Err(Error::Stopped(stopped)) => {
                     print_text(&format!("{}\n", stopped.stop.hint()), true)?
                 }
                 Err(err) => {
                     self.record_failure("command", &err);
-                    print_error(&err.to_string())?
+                    print_error(&err.to_string())?;
+                    if resumes_after(
+                        &err,
+                        self.permissions.chosen_mode(),
+                        automatic_continue_enabled(),
+                        resumed,
+                    ) {
+                        resumed += 1;
+                        resume_at = Some(tokio::time::Instant::now() + RESUME_PAUSE);
+                        print_text(
+                            &format!(
+                                "[自动继续] 模型服务一直不可用，任务已中断；{}后自动继续（第 {resumed}/{RESUMES_AFTER_OUTAGE} 次；输入任何内容即取消，设置 COVE_AUTO_CONTINUE=0 可关闭）\n",
+                                crate::safety::unattended::wait_words(RESUME_PAUSE)
+                            ),
+                            true,
+                        )?;
+                    }
                 }
             }
         }
@@ -772,9 +855,36 @@ const AUTOMATIC_PROMPT: &str = "[cove: background work this session started fini
 /// Tasks cove starts by itself in a row, with no line from the user in between.
 const AUTOMATIC_RUNS: u32 = 3;
 
+/// The line the REPL reads when cove continues an interrupted task by itself; never
+/// shown or run as typed (see `resuming`).
+const RESUMING_LINE: &str = "/continue";
+
 /// `COVE_AUTO_CONTINUE=0` keeps background results for the user's next line.
 fn automatic_continue_enabled() -> bool {
     std::env::var("COVE_AUTO_CONTINUE").map_or(true, |value| value.trim() != "0")
+}
+
+/// How many times in a row cove continues, by itself, a task the model service kept
+/// failing (the task's retry window ran out).
+const RESUMES_AFTER_OUTAGE: u32 = 2;
+
+/// How long cove waits before it continues such a task.
+const RESUME_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Whether cove continues, by itself, a task that ended on `err`: the model service
+/// was unavailable for the whole retry window, nobody is expected at the terminal
+/// (`mode`), `COVE_AUTO_CONTINUE` allows it, and it has not done so
+/// `RESUMES_AFTER_OUTAGE` times in a row already.
+fn resumes_after(
+    err: &Error,
+    mode: crate::safety::permission::Mode,
+    enabled: bool,
+    resumed: u32,
+) -> bool {
+    enabled
+        && resumed < RESUMES_AFTER_OUTAGE
+        && crate::safety::unattended::unattended(mode)
+        && crate::model::provider::transient(err)
 }
 
 /// Waits until the next background command ends; `false` when the commands are gone
@@ -1943,6 +2053,34 @@ async fn drive<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unattended_task_the_service_kept_failing_is_continued_and_at_most_twice() {
+        use crate::safety::permission::Mode;
+        let outage = Error::Provider("no response headers within the idle timeout".into());
+        assert!(resumes_after(&outage, Mode::Auto, true, 0));
+        assert!(resumes_after(&outage, Mode::Bypass, true, 1));
+        // Twice in a row at most.
+        assert!(!resumes_after(
+            &outage,
+            Mode::Auto,
+            true,
+            RESUMES_AFTER_OUTAGE
+        ));
+        // COVE_AUTO_CONTINUE=0.
+        assert!(!resumes_after(&outage, Mode::Auto, false, 0));
+        // Someone is expected at the terminal.
+        assert!(!resumes_after(&outage, Mode::Default, true, 0));
+        assert!(!resumes_after(&outage, Mode::Plan, true, 0));
+        // A lasting error or a cancellation is not an outage.
+        assert!(!resumes_after(
+            &Error::Provider("HTTP 401 Unauthorized".into()),
+            Mode::Auto,
+            true,
+            0
+        ));
+        assert!(!resumes_after(&Error::Cancelled, Mode::Auto, true, 0));
+    }
 
     #[tokio::test]
     async fn only_a_set_deadline_stops_a_task() {

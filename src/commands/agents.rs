@@ -140,6 +140,7 @@ pub(crate) fn hub(
     workspace: Arc<Workspace>,
     store: Store,
     project_context: String,
+    mode: crate::safety::permission::ModeSource,
 ) -> Result<Arc<AgentHub>> {
     let file = &settings.file;
     let types = TypeRegistry::from_config(file)?;
@@ -260,7 +261,7 @@ pub(crate) fn hub(
             inner: authorizer,
             lock: tokio::sync::Mutex::new(()),
         }),
-        permission: settings.permission,
+        permission: mode,
         interactive: input.is_some(),
         input,
     })
@@ -306,20 +307,39 @@ pub(crate) fn print_idle(hub: &AgentHub) {
 pub(crate) async fn between_tasks(app: &mut Application) -> Result<()> {
     absorb(app)?;
     print_notices(&app.agents);
-    for approval in app.agents.approvals.take_all() {
-        let approved = match &app.input {
-            Some(input) => input
-                .ask_prompt(
-                    crate::domain::Prompt::confirm(
-                        format!("[{}] 批准 {}？[y/N] ", approval.agent, approval.description),
-                        &['y'],
-                    ),
-                    CancellationToken::new(),
-                )
-                .await
-                .is_ok_and(|answer| answer.trim().eq_ignore_ascii_case("y")),
-            None => false,
+    for mut approval in app.agents.approvals.take_all() {
+        // Refused meanwhile, while earlier ones were asked (nobody took it up in time
+        // in an unattended session), or its agent ended.
+        if approval.abandoned() {
+            continue;
+        }
+        let Some(input) = &app.input else {
+            approval.answer(false);
+            continue;
         };
+        let asking = CancellationToken::new();
+        let answer = input.ask_or_fallback(
+            crate::domain::Prompt::confirm(
+                format!("[{}] 批准 {}？[y/N] ", approval.agent, approval.description),
+                &['y'],
+            ),
+            "按拒绝处理".into(),
+            asking.clone(),
+        );
+        tokio::pin!(answer);
+        let answer = tokio::select! {
+            answer = &mut answer => answer,
+            // The agent stopped waiting first: the question is withdrawn rather than
+            // taking an answer nobody would receive.
+            () = approval.given_up() => {
+                asking.cancel();
+                let _ = answer.await;
+                continue;
+            }
+        };
+        let approved = answer.is_ok_and(|answer| {
+            answer.is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"))
+        });
         approval.answer(approved);
     }
     Ok(())

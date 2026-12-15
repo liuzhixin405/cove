@@ -954,7 +954,7 @@ async fn changes_impact_lists_the_untested_callers_of_a_commit() {
 }
 
 #[tokio::test]
-async fn the_end_of_a_task_shows_the_impact_and_hands_untested_callers_back_once() {
+async fn the_end_of_a_task_hands_untested_callers_back_once_without_showing_the_impact() {
     let repo = pricing_repo();
     let data = tempfile::tempdir().unwrap();
     let (url, requests) = mock_server(Arc::new(|body: &Value| {
@@ -975,14 +975,8 @@ async fn the_end_of_a_task_shows_the_impact_and_hands_untested_callers_back_once
     command.args(["-p", "add a currency to price()"]);
     let (ok, stdout, stderr) = run(command).await;
     assert!(ok, "{stdout}\n{stderr}");
-    assert!(
-        stderr.contains("[影响] 改了 1 个符号，其他文件里有 1 处使用"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("format_invoice()  没有测试引用"),
-        "{stderr}"
-    );
+    // The list is for the model and the review; the user asks for it with /impact.
+    assert!(!stderr.contains("[影响]"), "{stderr}");
     let requests = requests.lock().unwrap();
     let handed: Vec<&Value> = requests
         .iter()

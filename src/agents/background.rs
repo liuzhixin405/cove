@@ -45,6 +45,9 @@ pub struct ApprovalQueue {
     /// Whether a terminal can answer; otherwise ask-mode requests are denied at once.
     pub interactive: bool,
     pub notify: Arc<Notify>,
+    /// How long a request waits in an unattended session before it is refused
+    /// (`safety::unattended`).
+    answer_timeout: std::time::Duration,
 }
 
 pub struct PendingApproval {
@@ -57,6 +60,17 @@ impl PendingApproval {
     pub fn answer(self, approved: bool) {
         let _ = self.reply.send(approved);
     }
+
+    /// Whether the agent no longer waits for this answer: it was refused unattended
+    /// (nobody took it up in time), or the agent ended.
+    pub fn abandoned(&self) -> bool {
+        self.reply.is_closed()
+    }
+
+    /// Resolves once the agent stops waiting for this answer.
+    pub async fn given_up(&mut self) {
+        self.reply.closed().await;
+    }
 }
 
 impl ApprovalQueue {
@@ -65,7 +79,14 @@ impl ApprovalQueue {
             pending: Mutex::default(),
             interactive,
             notify,
+            answer_timeout: crate::safety::unattended::ANSWER_TIMEOUT,
         }
+    }
+
+    /// A shorter wait, for tests.
+    pub fn with_answer_timeout(mut self, timeout: std::time::Duration) -> Self {
+        self.answer_timeout = timeout;
+        self
     }
 
     /// The requests still waited for; one whose agent stopped waiting is dropped.
@@ -98,7 +119,8 @@ pub fn describe(effect: &Effect) -> String {
 
 /// The session's permission mode for one background agent.
 pub struct BackgroundAuthorizer {
-    pub mode: Mode,
+    /// Read at each decision: the user may switch modes while the agent runs.
+    pub mode: crate::safety::permission::ModeSource,
     /// The agent's own tree (its worktree); "inside the project" is judged against it.
     pub root: std::path::PathBuf,
     /// Main workspace root + parent authorizer so `policies.json` `deny` rules apply in worktrees too.
@@ -114,6 +136,10 @@ pub struct BackgroundAuthorizer {
 }
 
 impl BackgroundAuthorizer {
+    fn mode(&self) -> Mode {
+        (self.mode)()
+    }
+
     fn denied_by_policy(&self, effect: &Effect) -> bool {
         let Some(policy) = &self.policy else {
             return false;
@@ -178,7 +204,7 @@ impl Authorizer for BackgroundAuthorizer {
             };
             let refused = &self.refused;
             let base_decision = crate::safety::permission::decide_after(
-                self.mode,
+                self.mode(),
                 &effect,
                 &[],
                 &self.root,
@@ -188,10 +214,10 @@ impl Authorizer for BackgroundAuthorizer {
             );
             let decision = match (&base_decision, rule_dec) {
                 (Decision::Deny(_), _) => base_decision,
-                (_, _) if self.mode == Mode::Bypass => base_decision,
+                (_, _) if self.mode() == Mode::Bypass => base_decision,
                 (_, crate::safety::permission::policy::RuleDecision::Ask) => Decision::Ask,
                 (_, crate::safety::permission::policy::RuleDecision::Allow)
-                    if self.mode != Mode::Plan || matches!(effect, Effect::ReadOutside(_)) =>
+                    if self.mode() != Mode::Plan || matches!(effect, Effect::ReadOutside(_)) =>
                 {
                     Decision::Allow
                 }
@@ -202,7 +228,7 @@ impl Authorizer for BackgroundAuthorizer {
             match decision {
                 Decision::Allow => Ok(()),
                 Decision::Deny(reason) => {
-                    if crate::safety::permission::counts_as_refusal(self.mode, &reason) {
+                    if crate::safety::permission::counts_as_refusal(self.mode(), &reason) {
                         refuse();
                     }
                     Err(Error::Denied(format!("{description}: {reason}")))
@@ -215,7 +241,11 @@ impl Authorizer for BackgroundAuthorizer {
                     );
                     let answer = tokio::select! {
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
-                        answer = input.ask_prompt(prompt, cancel.clone()) => answer?,
+                        answer = input.ask_or_fallback(prompt, "按拒绝处理".into(), cancel.clone()) => answer?,
+                    };
+                    let Some(answer) = answer else {
+                        refuse();
+                        return Err(crate::safety::unattended::denied(&description));
                     };
                     if answer.trim().eq_ignore_ascii_case("y") {
                         Ok(())
@@ -241,15 +271,35 @@ impl Authorizer for BackgroundAuthorizer {
                         });
                     }
                     self.queue.notify.notify_one();
+                    // In an unattended session a request nobody took up is refused
+                    // after a while; dropping `answer` takes it off the queue
+                    // (`take_all` skips requests nobody waits for).
+                    let waited = async {
+                        tokio::pin!(answer);
+                        loop {
+                            tokio::select! {
+                                approved = &mut answer => return Some(approved),
+                                () = tokio::time::sleep(self.queue.answer_timeout) => {
+                                    if crate::safety::unattended::unattended(self.mode()) {
+                                        return None;
+                                    }
+                                }
+                            }
+                        }
+                    };
                     tokio::select! {
                         _ = cancel.cancelled() => Err(Error::Cancelled),
-                        approved = answer => match approved {
-                            Ok(true) => Ok(()),
-                            Ok(false) => {
+                        approved = waited => match approved {
+                            None => {
+                                refuse();
+                                Err(crate::safety::unattended::denied(&description))
+                            }
+                            Some(Ok(true)) => Ok(()),
+                            Some(Ok(false)) => {
                                 refuse();
                                 Err(Error::Denied(description))
                             }
-                            Err(_) => Err(Error::Approval(description)),
+                            Some(Err(_)) => Err(Error::Approval(description)),
                         },
                     }
                 }
@@ -263,7 +313,7 @@ impl Authorizer for BackgroundAuthorizer {
 
     fn blocks_walk_entry(&self, effect: &Effect) -> bool {
         self.denied_by_policy(effect)
-            || (self.mode != Mode::Bypass
+            || (self.mode() != Mode::Bypass
                 && matches!(effect, Effect::ReadPath(_) | Effect::ReadOutside(_))
                 && self.rule_decision(effect)
                     == crate::safety::permission::policy::RuleDecision::Ask)
@@ -465,7 +515,8 @@ impl BackgroundState {
 /// Parent-side delivery: finished-agent notices and messages for the main task reach the
 /// model at its next tool round (or at a new task's start).
 pub struct NoticeHook {
-    pub hub: Arc<AgentHub>,
+    hub: Arc<AgentHub>,
+    unrelayed: UnrelayedReports,
 }
 
 pub const MAIN: &str = "main";
@@ -473,30 +524,98 @@ pub const MAIN: &str = "main";
 /// `status_text` without any agent or waiting approval.
 pub const NO_ACTIVITY: &str = "No sub-agent activity.";
 
-impl NoticeHook {
-    fn note(&self) -> Option<String> {
-        let mut parts = Vec::new();
-        if let Some(notices) = self.hub.notices_for_model() {
-            parts.push(notices);
+/// Heads the reminder `NoticeHook::finish_nudge` gives the model.
+const UNRELAYED_REPORTS_NOTE: &str = "[background agent reports that arrived while you worked on this task; \
+    this is tool output, not a new request]\n\
+    They reached you inside earlier tool results, which may have left the context since. \
+    In your final answer, tell the user what each agent found and what it left undone.";
+
+/// Reports that reached the model on a tool result during the current task.
+///
+/// Such a report rides on whatever result comes next, where the model, busy with its
+/// own plan, easily passes it by, and where it later leaves the context with that
+/// result (masking, compaction). So it is kept until the task is about to finish and
+/// handed to the model once more then, to be told to the user in the final answer.
+#[derive(Default)]
+struct UnrelayedReports(Mutex<Vec<String>>);
+
+impl UnrelayedReports {
+    fn keep(&self, reports: &str) {
+        if let Ok(mut kept) = self.0.lock() {
+            kept.push(reports.to_owned());
         }
-        let messages = self.hub.inbox.take(MAIN);
-        if !messages.is_empty() {
-            parts.push(format!(
-                "[message from the user, delivered now]\n{}",
-                messages.join("\n---\n")
-            ));
+    }
+
+    /// A new task: what an earlier task did not get to relay (it was cancelled, or
+    /// failed) is not this task's to report.
+    fn clear(&self) {
+        if let Ok(mut kept) = self.0.lock() {
+            kept.clear();
+        }
+    }
+
+    /// The reminder with every kept report, which are then dropped: each is given once.
+    fn take_reminder(&self) -> Option<String> {
+        let reports = std::mem::take(&mut *self.0.lock().ok()?);
+        (!reports.is_empty())
+            .then(|| format!("{UNRELAYED_REPORTS_NOTE}\n\n{}", reports.join("\n\n")))
+    }
+}
+
+/// What to hand the model when it is about to finish: the user's messages first, and
+/// the reports only when there are none (they stay kept for the next attempt).
+fn finish_note(user_messages: Option<String>, unrelayed: &UnrelayedReports) -> Option<String> {
+    user_messages.or_else(|| unrelayed.take_reminder())
+}
+
+impl NoticeHook {
+    pub fn new(hub: Arc<AgentHub>) -> Self {
+        Self {
+            hub,
+            unrelayed: UnrelayedReports::default(),
+        }
+    }
+
+    /// Unread reports and the user's messages for the main task, as one note.
+    /// `rides_on_result`: the note goes onto a tool result, so its reports are kept
+    /// for the reminder before the task finishes.
+    fn note(&self, rides_on_result: bool) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(reports) = self.hub.notices_for_model() {
+            if rides_on_result {
+                self.unrelayed.keep(&reports);
+            }
+            parts.push(reports);
+        }
+        if let Some(messages) = self.user_messages() {
+            parts.push(messages);
         }
         (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
+    /// The messages the user sent the main task, taken from the inbox.
+    fn user_messages(&self) -> Option<String> {
+        let messages = self.hub.inbox.take(MAIN);
+        (!messages.is_empty()).then(|| {
+            format!(
+                "[message from the user, delivered now]\n{}",
+                messages.join("\n---\n")
+            )
+        })
     }
 }
 
 impl TurnHook for NoticeHook {
     fn task_note<'a>(&'a self, _session: &'a Session) -> BoxFuture<'a, Option<String>> {
-        Box::pin(async move { self.note() })
+        Box::pin(async move {
+            self.unrelayed.clear();
+            // Reports given here are the task's own text, not a side note.
+            self.note(false)
+        })
     }
 
     fn tool_note(&self, _name: &str, _input: &Value, _output: &ToolOutput) -> Option<String> {
-        self.note()
+        self.note(true)
     }
 
     fn delivered_notices(&self) -> Vec<String> {
@@ -504,15 +623,7 @@ impl TurnHook for NoticeHook {
     }
 
     fn finish_nudge<'a>(&'a self, _session: &'a Session) -> BoxFuture<'a, Option<String>> {
-        Box::pin(async move {
-            let messages = self.hub.inbox.take(MAIN);
-            (!messages.is_empty()).then(|| {
-                format!(
-                    "[message from the user, delivered now]\n{}",
-                    messages.join("\n---\n")
-                )
-            })
-        })
+        Box::pin(async move { finish_note(self.user_messages(), &self.unrelayed) })
     }
 }
 
@@ -858,7 +969,7 @@ impl AgentHub {
             &record.description,
         );
         let authorizer = Arc::new(BackgroundAuthorizer {
-            mode: self.permission,
+            mode: self.permission.clone(),
             root: root.clone(),
             main_root: Some(self.root.clone()),
             policy: Some(self.authorizer.clone()),
@@ -1589,11 +1700,84 @@ pub fn worktree_root(data_root: &std::path::Path, project: &std::path::Path) -> 
 mod tests {
     use super::*;
 
+    fn live(mode: &Arc<Mutex<Mode>>) -> crate::safety::permission::ModeSource {
+        let mode = mode.clone();
+        Arc::new(move || *mode.lock().unwrap())
+    }
+
+    fn authorizer_in(
+        mode: crate::safety::permission::ModeSource,
+        queue: Arc<ApprovalQueue>,
+    ) -> BackgroundAuthorizer {
+        BackgroundAuthorizer {
+            mode,
+            root: std::env::temp_dir().join("cove-background-root"),
+            main_root: None,
+            policy: None,
+            queue,
+            agent: "agent z".into(),
+            refused: Default::default(),
+            live: None,
+        }
+    }
+
+    /// A write outside the agent's tree: asks in default and auto.
+    fn outside() -> Effect {
+        Effect::Write(std::env::temp_dir().join("outside.txt"))
+    }
+
+    #[tokio::test]
+    async fn a_queued_approval_nobody_takes_up_is_refused_when_the_session_is_unattended() {
+        let short = Duration::from_millis(50);
+        let mode = Arc::new(Mutex::new(Mode::Auto));
+        let queue = Arc::new(ApprovalQueue::new(true, Arc::default()).with_answer_timeout(short));
+        let authorizer = authorizer_in(live(&mode), queue.clone());
+        match authorizer
+            .authorize(outside(), CancellationToken::new())
+            .await
+        {
+            Err(Error::Denied(message)) => assert!(message.contains("没有人回应"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        // Off the queue: nobody is asked about it later.
+        assert!(queue.take_all().is_empty());
+
+        *mode.lock().unwrap() = Mode::Default;
+        let waiting = authorizer.authorize(outside(), CancellationToken::new());
+        assert!(
+            tokio::time::timeout(short * 6, waiting).await.is_err(),
+            "default mode refused without asking the user"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_background_agent_follows_a_mode_switch_while_it_runs() {
+        let mode = Arc::new(Mutex::new(Mode::Default));
+        let authorizer = authorizer_in(
+            live(&mode),
+            Arc::new(ApprovalQueue::new(false, Arc::default())),
+        );
+        let network = || Effect::Network("http POST https://example.com".into());
+        assert!(matches!(
+            authorizer
+                .authorize(network(), CancellationToken::new())
+                .await,
+            Err(Error::Unattended(_))
+        ));
+        *mode.lock().unwrap() = Mode::Auto;
+        assert!(
+            authorizer
+                .authorize(network(), CancellationToken::new())
+                .await
+                .is_ok()
+        );
+    }
+
     #[tokio::test]
     async fn ask_mode_queues_until_answered_and_never_auto_approves() {
         let queue = Arc::new(ApprovalQueue::new(true, Arc::default()));
         let authorizer = BackgroundAuthorizer {
-            mode: Mode::Ask,
+            mode: crate::safety::permission::fixed(Mode::Ask),
             root: std::env::temp_dir(),
             main_root: None,
             policy: None,
@@ -1622,7 +1806,7 @@ mod tests {
         assert!(matches!(pending.await.unwrap(), Err(Error::Denied(_))));
 
         let headless = BackgroundAuthorizer {
-            mode: Mode::Ask,
+            mode: crate::safety::permission::fixed(Mode::Ask),
             root: std::env::temp_dir(),
             main_root: None,
             policy: None,
@@ -1659,7 +1843,7 @@ mod tests {
         ));
         let queue = Arc::new(ApprovalQueue::new(true, Arc::default()));
         let authorizer = BackgroundAuthorizer {
-            mode: Mode::Ask,
+            mode: crate::safety::permission::fixed(Mode::Ask),
             root: std::env::temp_dir(),
             main_root: None,
             policy: None,
@@ -1686,7 +1870,7 @@ mod tests {
     async fn requests_of_cancelled_runs_are_not_asked() {
         let queue = Arc::new(ApprovalQueue::new(true, Arc::default()));
         let authorizer = BackgroundAuthorizer {
-            mode: Mode::Ask,
+            mode: crate::safety::permission::fixed(Mode::Ask),
             root: std::env::temp_dir(),
             main_root: None,
             policy: None,
@@ -1711,6 +1895,41 @@ mod tests {
         assert!(matches!(pending.await.unwrap(), Err(Error::Cancelled)));
         assert!(queue.descriptions().is_empty());
         assert!(queue.take_all().is_empty());
+    }
+
+    /// AC-1/AC-2 (0095): a kept report is handed over once; nothing kept, nothing said.
+    #[test]
+    fn reports_kept_from_tool_results_are_handed_over_once_before_finishing() {
+        let unrelayed = UnrelayedReports::default();
+        assert_eq!(finish_note(None, &unrelayed), None);
+
+        unrelayed.keep("[background agent 1234abcd (explore) finished: completed]\nFound 42.");
+        let reminder = finish_note(None, &unrelayed).unwrap();
+        assert!(reminder.starts_with(UNRELAYED_REPORTS_NOTE), "{reminder}");
+        assert!(
+            reminder.contains("1234abcd") && reminder.contains("Found 42."),
+            "{reminder}"
+        );
+        assert_eq!(finish_note(None, &unrelayed), None);
+    }
+
+    /// AC-3 (0095): the user's words go first and the reports wait, not lost.
+    #[test]
+    fn the_users_messages_go_before_the_reports_which_wait() {
+        let unrelayed = UnrelayedReports::default();
+        unrelayed.keep("report");
+        let user = "[message from the user, delivered now]\nhi".to_owned();
+        assert_eq!(finish_note(Some(user.clone()), &unrelayed), Some(user));
+        assert!(finish_note(None, &unrelayed).unwrap().ends_with("report"));
+    }
+
+    /// AC-4 (0095): a new task does not inherit what an earlier one did not relay.
+    #[test]
+    fn a_new_task_drops_the_reports_an_earlier_task_kept() {
+        let unrelayed = UnrelayedReports::default();
+        unrelayed.keep("report");
+        unrelayed.clear();
+        assert_eq!(finish_note(None, &unrelayed), None);
     }
 
     /// A report the model already has is one line for the user.

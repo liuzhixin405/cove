@@ -7,7 +7,7 @@ pub(crate) mod agents;
 pub(crate) mod extensions;
 pub(crate) mod model;
 mod project;
-mod safety;
+pub(crate) mod safety;
 pub(crate) mod sessions;
 pub(crate) mod workflows;
 

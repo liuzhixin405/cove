@@ -303,6 +303,12 @@ pub fn choice(answer: &str) -> Decision {
     }
 }
 
+/// The decision for the confirmation's answer. Nobody answered in an unattended
+/// session (`None`): as without a terminal there, auto and bypass run the plan.
+fn answered(answer: Option<String>) -> Decision {
+    answer.map_or(Decision::Run, |answer| choice(&answer))
+}
+
 /// Asks the user when a terminal is there; without one, `auto` (and `bypass`, which
 /// allows everything `auto` does) runs the plan and other modes fall back to `main`.
 pub async fn decide(
@@ -320,18 +326,19 @@ pub async fn decide(
                 hub.settings.prices,
             );
             let answer = input
-                .ask_prompt(
+                .ask_or_fallback(
                     crate::domain::Prompt::confirm(question, &['1', '2', '3']),
+                    "按并行计划运行".into(),
                     cancel,
                 )
                 .await?;
-            Ok(choice(&answer))
+            Ok(answered(answer))
         }
-        None if matches!(hub.permission, Mode::Auto | Mode::Bypass) => Ok(Decision::Run),
+        None if matches!((hub.permission)(), Mode::Auto | Mode::Bypass) => Ok(Decision::Run),
         None => Ok(Decision::Main(format!(
             "isolation=\"overlay\" needs the user's confirmation, and without a terminal only the auto permission mode runs it without one (this run: {}); \
              the plan ran with isolation=\"main\" instead",
-            hub.permission.name()
+            (hub.permission)().name()
         ))),
     }
 }
@@ -1319,6 +1326,14 @@ mod tests {
 
     fn writes(entries: &[&str]) -> WriteSet {
         WriteSet::parse(&entries.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>()).unwrap()
+    }
+
+    #[test]
+    fn an_unanswered_confirmation_runs_the_plan_and_answers_keep_their_meaning() {
+        assert!(matches!(answered(None), Decision::Run));
+        assert!(matches!(answered(Some("1".into())), Decision::Run));
+        assert!(matches!(answered(Some("2".into())), Decision::Main(_)));
+        assert!(matches!(answered(Some("3".into())), Decision::Cancel));
     }
 
     #[tokio::test]

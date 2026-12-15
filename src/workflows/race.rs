@@ -349,7 +349,7 @@ async fn candidate(
             prompt: lane.prompt.clone(),
             model: Some(lane.model.clone()),
             authorizer: Some(Arc::new(BackgroundAuthorizer {
-                mode: lane_mode(access.mode),
+                mode: crate::safety::permission::fixed(lane_mode(access.mode)),
                 root: tree.clone(),
                 main_root: Some(hub.root.clone()),
                 policy: Some(hub.authorizer.clone()),

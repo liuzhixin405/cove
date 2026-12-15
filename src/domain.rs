@@ -327,6 +327,20 @@ pub trait UserInput: Send + Sync {
     }
 
     fn answer(&self, prompt: String, cancel: CancellationToken) -> BoxFuture<'_, Result<String>>;
+
+    /// Asks a question that has a default: `fallback` says what happens when nobody
+    /// answers. `Ok(None)` means nobody did while the session ran unattended
+    /// (`safety::unattended`); this plain version always waits for the answer.
+    fn ask_or_fallback(
+        &self,
+        prompt: Prompt,
+        fallback: String,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<Option<String>>> {
+        let _ = fallback;
+        let answer = self.ask_prompt(prompt, cancel);
+        Box::pin(async move { answer.await.map(Some) })
+    }
 }
 
 /// Shared signal allowing `Ctrl+S` in the console to skip end-of-turn checks (`verifier`

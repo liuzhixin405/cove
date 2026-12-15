@@ -5,4 +5,5 @@ pub mod impact;
 pub mod permission;
 pub mod protected;
 pub mod secrets;
+pub mod unattended;
 pub mod verify;

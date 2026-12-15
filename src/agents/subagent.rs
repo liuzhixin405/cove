@@ -1090,8 +1090,9 @@ pub struct HubParts {
     pub workspace: Arc<Workspace>,
     pub store: Store,
     pub authorizer: Arc<dyn Authorizer>,
-    /// Permission mode for background agents (their ask-mode approvals are queued).
-    pub permission: crate::safety::permission::Mode,
+    /// Permission mode for background agents (their ask-mode approvals are queued),
+    /// read live: `/mode` and Shift+Tab change it while they run.
+    pub permission: crate::safety::permission::ModeSource,
     /// Whether a terminal can answer queued background approvals.
     pub interactive: bool,
     /// The terminal, for questions such as the overlay plan confirmation.
@@ -1110,7 +1111,8 @@ pub struct AgentHub {
     pub workspace: Arc<Workspace>,
     pub store: Store,
     pub authorizer: Arc<dyn Authorizer>,
-    pub permission: crate::safety::permission::Mode,
+    /// The session's permission mode, read live (see `HubParts::permission`).
+    pub permission: crate::safety::permission::ModeSource,
     pub approvals: Arc<crate::agents::background::ApprovalQueue>,
     pub activity: Arc<ActivityBoard>,
     pub inbox: Arc<Inbox>,

@@ -33,6 +33,13 @@ fn status(status: u16, body: &str) -> Reply {
     }
 }
 
+/// The server reads the request and closes the connection without answering.
+const RESET: u16 = 0;
+
+fn reset() -> Reply {
+    status(RESET, "")
+}
+
 struct Seen {
     headers: String,
     body: Value,
@@ -80,6 +87,10 @@ async fn mock_server(replies: Vec<Reply>) -> (String, tokio::task::JoinHandle<Ve
                 headers,
                 body: serde_json::from_slice(&request[body_start..body_start + length]).unwrap(),
             });
+            if reply.status == RESET {
+                drop(socket);
+                continue;
+            }
             let content_type = if reply.status == 200 {
                 "text/event-stream"
             } else {
@@ -785,7 +796,40 @@ async fn a_reply_stream_cut_off_midway_is_requested_again() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("whole answer"), "{stdout}");
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("自动重试 1/3"), "{stderr}");
+    assert!(
+        stderr.contains("模型服务暂时不可用") && stderr.contains("第 1 次重试"),
+        "{stderr}"
+    );
+    assert_eq!(server.await.unwrap().len(), 2);
+}
+
+/// A connection the server closes without a reply fails at once and was never
+/// retried: the task ended on the first network blip (2026-12-14 trace).
+#[tokio::test]
+async fn a_reset_connection_is_requested_again() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (url, server) = mock_server(vec![reset(), text("whole answer")]).await;
+    let mut command = cove(root.path(), data.path());
+    command
+        .args([
+            "--provider",
+            "openai",
+            "--model",
+            "mock-model",
+            "--base-url",
+            &url,
+        ])
+        .env("COVE_API_KEY", "k");
+    let output = run(command, Some("hello\n/exit\n")).await;
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("whole answer"), "{stdout}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("模型服务暂时不可用") && stderr.contains("第 1 次重试"),
+        "{stderr}"
+    );
     assert_eq!(server.await.unwrap().len(), 2);
 }
 

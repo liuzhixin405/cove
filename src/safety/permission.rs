@@ -99,6 +99,16 @@ impl Effect {
     }
 }
 
+/// Reads the permission mode the user has chosen now, for parts that live longer than
+/// one choice (background agents, the terminal's input): `/mode` and Shift+Tab change
+/// it while they run.
+pub type ModeSource = Arc<dyn Fn() -> Mode + Send + Sync>;
+
+/// A mode that never changes, for tests and runs without a session.
+pub fn fixed(mode: Mode) -> ModeSource {
+    Arc::new(move || mode)
+}
+
 pub trait Authorizer: Send + Sync {
     fn authorize(&self, effect: Effect, cancel: CancellationToken) -> BoxFuture<'_, Result<()>>;
 
@@ -513,6 +523,28 @@ impl Permissions {
         self.state.read().map_or(Mode::Plan, |state| state.mode)
     }
 
+    /// The mode the user chose: under a plan mode the model or a workflow entered,
+    /// the mode it returns to.
+    pub fn chosen_mode(&self) -> Mode {
+        self.state
+            .read()
+            .map_or(Mode::Plan, |state| match state.plan {
+                Some((origin, previous)) if origin != PlanOrigin::User => previous,
+                _ => state.mode,
+            })
+    }
+
+    /// `chosen_mode`, read live.
+    pub fn source(self: &Arc<Self>) -> ModeSource {
+        let permissions = Arc::downgrade(self);
+        let last = self.chosen_mode();
+        Arc::new(move || {
+            permissions
+                .upgrade()
+                .map_or(last, |permissions| permissions.chosen_mode())
+        })
+    }
+
     pub fn plan_origin(&self) -> Option<PlanOrigin> {
         self.state
             .read()
@@ -522,6 +554,21 @@ impl Permissions {
 
     pub fn interactive(&self) -> bool {
         self.input.is_some()
+    }
+
+    /// The user's choice made while a task may be in a plan the model or a workflow
+    /// entered (Shift+Tab, `/mode` typed during a task): that plan keeps going, and
+    /// `mode` is what it returns to. Otherwise the same as `set_mode`.
+    pub fn set_chosen_mode(&self, mode: Mode) {
+        if mode != Mode::Plan
+            && let Ok(mut state) = self.state.write()
+            && let Some((origin, previous)) = &mut state.plan
+            && *origin != PlanOrigin::User
+        {
+            *previous = mode;
+            return;
+        }
+        self.set_mode(mode);
     }
 
     /// The user's choice; replaces any plan mode the model or workflow entered.
@@ -694,12 +741,16 @@ impl Permissions {
                 option_items.clone(),
             );
             let answer = input
-                .ask_prompt(prompt, cancel.clone())
+                .ask_or_fallback(prompt, "按拒绝处理".into(), cancel.clone())
                 .await
                 .map_err(|err| match unattended(err, &description) {
                     Error::Unattended(reason) => self.refuse_unattended(reason),
                     other => other,
                 })?;
+            let Some(answer) = answer else {
+                self.note_refusal();
+                return Err(crate::safety::unattended::denied(&description));
+            };
             if !full && answer.trim().eq_ignore_ascii_case("v") {
                 full = true;
                 continue;
@@ -1208,16 +1259,20 @@ impl Authorizer for LocalAuthorizer {
                 return Err(Error::Unattended(description));
             };
             let answer = input
-                .ask_prompt(
+                .ask_or_fallback(
                     crate::domain::Prompt::approval(
                         format!("需要批准\n{description}\n是否允许？[y/N] "),
                         vec!['y'],
                         Vec::new(),
                     ),
+                    "按拒绝处理".into(),
                     cancel,
                 )
                 .await
                 .map_err(|err| unattended(err, &description))?;
+            let Some(answer) = answer else {
+                return Err(crate::safety::unattended::denied(&description));
+            };
             match reply(&answer) {
                 Reply::Yes => Ok(()),
                 Reply::No(Some(reason)) => {
@@ -1249,6 +1304,47 @@ mod tests {
     }
 
     struct Answers(std::sync::Mutex<Vec<String>>, std::sync::Mutex<Vec<String>>);
+
+    /// Never answers, like a terminal nobody is at.
+    struct Nobody;
+
+    impl UserInput for Nobody {
+        fn answer(
+            &self,
+            _: String,
+            cancel: CancellationToken,
+        ) -> futures_util::future::BoxFuture<'_, Result<String>> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(Error::Cancelled)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_approval_nobody_answers_is_refused_in_auto_and_awaited_in_default() {
+        let short = std::time::Duration::from_millis(50);
+        let permissions = |mode: Mode| {
+            let input = crate::safety::unattended::Unattended::new(Arc::new(Nobody), fixed(mode))
+                .with_timeout(short);
+            Permissions::new(mode, "/p".into(), vec!["/p".into()], Some(Arc::new(input)))
+        };
+        let outside = || Effect::Write("/q/a.txt".into());
+        let auto = permissions(Mode::Auto);
+        match auto.authorize(outside(), CancellationToken::new()).await {
+            Err(Error::Denied(message)) => assert!(message.contains("没有人回应"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        // Refused like a "no": scripts the task writes next ask too.
+        assert!(auto.refused());
+
+        let default = permissions(Mode::Default);
+        let waiting = default.authorize(outside(), CancellationToken::new());
+        assert!(
+            tokio::time::timeout(short * 6, waiting).await.is_err(),
+            "default mode stopped waiting for the user"
+        );
+    }
 
     impl UserInput for Answers {
         fn answer(

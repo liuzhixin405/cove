@@ -642,7 +642,13 @@ fn mcp(
                 command,
                 args,
                 env: Vec::new(),
-                tools: vec!["echo".into(), "fail".into(), "slow".into()],
+                tools: vec![
+                    "echo".into(),
+                    "fail".into(),
+                    "slow".into(),
+                    "unknown".into(),
+                    "broken".into(),
+                ],
                 timeout_seconds,
                 ..ServerConfig::default()
             },
@@ -666,6 +672,8 @@ for line in sys.stdin:
         continue
     method, params = req["method"], req.get("params", {})
     if method == "initialize":
+        with open("mcp-inits.txt","a") as f:
+            f.write("init\n")
         result = {"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name":"fixture", "version":"1"}}
     elif method == "tools/list":
         result = {"tools":[{"name":"echo", "description":"echo", "inputSchema":{"type":"object","properties":{"value":{"type":"string"}}}}]}
@@ -675,6 +683,11 @@ for line in sys.stdin:
         name = params["name"]
         with open("mcp-calls.txt","a") as f:
             f.write(name + "\n")
+        if name in ("unknown", "broken"):
+            code = -32602 if name == "unknown" else -32603
+            error = {"code": code, "message": "Unknown tool: " + name}
+            print(json.dumps({"jsonrpc":"2.0","id":req["id"],"error":error}), flush=True)
+            continue
         if name == "fail":
             sys.exit(2)
         if name == "slow":
@@ -814,6 +827,78 @@ async fn mcp_disconnect_is_not_replayed_and_next_operation_can_reconnect() {
             .collect::<Vec<_>>(),
         vec!["fail", "echo"]
     );
+}
+
+#[tokio::test]
+async fn an_mcp_server_that_fails_to_start_is_an_ordinary_failure() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    // Reads the initialize request and exits without answering.
+    let mcp = mcp(
+        root.path(),
+        &store,
+        python(),
+        vec!["-c".into(), "import sys; sys.stdin.readline()".into()],
+        Mode::Auto,
+        10,
+    );
+    match mcp.execute(call("echo"), CancellationToken::new()).await {
+        Err(cove::domain::Error::Tool(message)) => {
+            assert!(message.contains("MCP initialize"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_mcp_call_the_server_refused_or_that_timed_out_does_not_end_the_task() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let script = mcp_fixture(root.path());
+    let mcp = mcp(
+        root.path(),
+        &store,
+        python(),
+        vec!["-u".into(), script.to_string_lossy().into()],
+        Mode::Auto,
+        5,
+    );
+    // The server could not route it: nothing ran, so it is an ordinary failure.
+    match mcp.execute(call("unknown"), CancellationToken::new()).await {
+        Err(cove::domain::Error::Tool(message)) => {
+            assert!(message.contains("Unknown tool: unknown"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    // ...and the connection stays: the next call reaches the same server process.
+    assert!(
+        !mcp.execute(call("echo"), CancellationToken::new())
+            .await
+            .unwrap()
+            .failed
+    );
+    let initializations = || {
+        std::fs::read_to_string(root.path().join("mcp-inits.txt"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(initializations(), 1);
+    // An internal error may have come after the tool started.
+    assert!(matches!(
+        mcp.execute(call("broken"), CancellationToken::new()).await,
+        Err(cove::domain::Error::Uncertain(_))
+    ));
+    // A timeout goes to the model, which is told to check before trying again.
+    match mcp.execute(call("slow"), CancellationToken::new()).await {
+        Err(cove::domain::Error::Tool(message)) => {
+            assert!(message.contains("远端可能已经执行"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    mcp.close(None, None).await.unwrap();
 }
 
 #[tokio::test]

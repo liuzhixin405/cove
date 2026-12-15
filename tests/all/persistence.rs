@@ -85,7 +85,7 @@ fn setup(root: &std::path::Path, store: &Store) -> (Arc<Workspace>, Arc<LocalToo
     (workspace, tools)
 }
 
-fn agent(provider: Arc<Fake>, tools: Arc<LocalTools>, max_turns: u32) -> Agent {
+fn agent(provider: Arc<dyn Provider>, tools: Arc<LocalTools>, max_turns: u32) -> Agent {
     Agent::new(
         provider,
         tools,
@@ -803,11 +803,13 @@ async fn million_window_compaction_preserves_history_on_truncation_and_persists_
             .iter()
             .any(|block| matches!(block, Block::ToolResult { id, .. } if id == "read"))
     }));
+    // Only the compaction that replaced the messages archived them; the failed one
+    // left them as they were (checked above).
     assert_eq!(
         std::fs::read_dir(data.path().join("archives"))
             .unwrap()
             .count(),
-        2
+        1
     );
 }
 
@@ -1210,6 +1212,84 @@ async fn automatic_compaction_uses_the_same_meter_and_then_continues() {
             .flat_map(|message| &message.blocks)
             .any(|block| matches!(block, Block::Text(text) if text.contains("new requirement")))
     );
+}
+
+/// Fails its first `failures` requests the way a reset connection does, then answers
+/// like `Fake`.
+struct Flaky {
+    failures: Mutex<u32>,
+    inner: Arc<Fake>,
+}
+
+impl Provider for Flaky {
+    fn stream(
+        &self,
+        request: ModelRequest,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ModelResponse>> {
+        {
+            let mut failures = self.failures.lock().unwrap();
+            if *failures > 0 {
+                *failures -= 1;
+                return Box::pin(async {
+                    Err(Error::Provider(
+                        "HTTP request failed (check endpoint, proxy, certificates and connectivity)"
+                            .into(),
+                    ))
+                });
+            }
+        }
+        self.inner.stream(request, events, cancel)
+    }
+}
+
+#[tokio::test]
+async fn automatic_compaction_the_service_failed_to_answer_is_sent_again() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let (_, tools) = setup(root.path(), &store);
+    let mut session = session(root.path());
+    long_history(&mut session);
+    let inner = Fake::new(vec![
+        response(vec![Block::Text("Older inspection summary.".into())]),
+        response(vec![Block::Text("New task completed.".into())]),
+    ]);
+    let provider = Arc::new(Flaky {
+        failures: Mutex::new(1),
+        inner: inner.clone(),
+    });
+    let agent = agent(provider, tools, 3).with_context_limit(16384).unwrap();
+    let (tx, notices) = notices();
+    let report = agent
+        .run_in(
+            &mut session,
+            Some("new requirement".into()),
+            &store,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let notices = notices.await.unwrap();
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("模型服务暂时不可用") && text.contains("第 1 次重试")),
+        "{notices:?}"
+    );
+    assert_eq!(session.compactions, 1);
+    // The summary request sent again archives the messages once, when it replaces them.
+    assert_eq!(
+        std::fs::read_dir(data.path().join("archives"))
+            .unwrap()
+            .count(),
+        1
+    );
+    // Every request sent is counted, the failed one too.
+    assert_eq!(report.model_calls, 3);
+    assert_eq!(inner.requests.lock().unwrap().len(), 2);
 }
 
 /// A reply that leaves the token estimate uncalibrated, with `cache_read` tokens

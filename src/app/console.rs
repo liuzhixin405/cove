@@ -562,6 +562,20 @@ impl Console {
         state.redraw();
     }
 
+    /// The session's permissions, whose mode the project row shows and Shift+Tab
+    /// switches.
+    pub fn set_permissions(&self, permissions: Arc<crate::safety::permission::Permissions>) {
+        let mut state = self.lock();
+        state.permissions = Some(permissions);
+        state.redraw();
+    }
+
+    /// The permission mode a `/mode <mode> save` typed during a task asked to write
+    /// to the configuration; taken once.
+    pub fn take_mode_save(&self) -> Option<crate::safety::permission::Mode> {
+        self.lock().mode_to_save.take()
+    }
+
     /// Whether colors are used (`NO_COLOR` unset).
     pub fn color(&self) -> bool {
         !*NO_COLOR
@@ -992,6 +1006,12 @@ struct State {
     /// title: the directory name with the branch (`cove (main)`), and the full path.
     place: String,
     place_path: String,
+    /// The session's permissions: the project row shows their mode, and Shift+Tab or
+    /// `/mode` typed during a task switch it at once.
+    permissions: Option<Arc<crate::safety::permission::Permissions>>,
+    /// `/mode <mode> save` typed during a task: switched at once, written to the
+    /// configuration between tasks (`Console::take_mode_save`).
+    mode_to_save: Option<crate::safety::permission::Mode>,
     /// The reader holds the alternate screen; output waits in `deferred` meanwhile.
     alternate: bool,
     deferred: String,
@@ -1070,6 +1090,8 @@ impl State {
             window_text: String::new(),
             place: String::new(),
             place_path: String::new(),
+            permissions: None,
+            mode_to_save: None,
             alternate: false,
             deferred: String::new(),
             resizing: None,
@@ -1555,6 +1577,16 @@ impl State {
                 }
             }
             KeyCode::Tab => self.complete(),
+            // Shift+Tab: default → auto → bypass → default (plan: `/mode plan`).
+            KeyCode::BackTab if self.permissions.is_some() => {
+                let current = self
+                    .permissions
+                    .as_ref()
+                    .map(|permissions| permissions.chosen_mode());
+                if let Some(current) = current {
+                    self.switch_mode(next_mode(current));
+                }
+            }
             KeyCode::Backspace => {
                 self.editor.backspace();
                 self.edited();
@@ -1730,6 +1762,22 @@ impl State {
                     "  ↳ 将在工具结束或本轮回复完成时自动送入（! 开头可优先插话）"
                 };
                 self.notice(&format!("{echo}{}\n", self.style("2", how)));
+            }
+            return Action::None;
+        }
+        // A permission mode typed during a task applies to it at once; saving it to
+        // the configuration waits in the queue like any command.
+        if self.busy
+            && let Some((mode, save)) = Self::mode_line(&line)
+            && self.permissions.is_some()
+        {
+            self.switch_mode(mode);
+            if save {
+                // Only the saving waits: replaying the line after the task would
+                // switch back to this mode over any later switch.
+                self.mode_to_save = Some(mode);
+                let echo = self.user_echo(&line, "33", "  [任务结束后写入配置]");
+                self.notice(&echo);
             }
             return Action::None;
         }
@@ -2054,7 +2102,7 @@ impl State {
         let columns = self.columns();
         let mut screen = Screen::new(columns);
         if let Some(place) = self.place_row() {
-            screen.text(&self.style("2", crate::text::fit_width(&place, columns - 1)));
+            screen.text(&self.styled_place_row(&place, columns - 1));
             screen.newline();
         }
         if let Some(status) = self.status() {
@@ -2192,18 +2240,82 @@ impl State {
             && self.steer.is_empty()
     }
 
-    /// The row naming the project, above the status row: `  cove (main) · D:\github\cove`.
-    /// The name comes first so that a narrow terminal cuts the path, not the name.
+    /// The row naming the project, above the status row:
+    /// `  cove (main) · auto 模式：…（Shift+Tab 切换） · D:\github\cove`.
+    /// The name and the mode come first so that a narrow terminal cuts the path.
     fn place_row(&self) -> Option<String> {
         if self.place.is_empty() {
             return None;
         }
-        let place = crate::text::visible_row(&self.place);
-        Some(if self.place_path.is_empty() {
-            format!("  {place}")
+        let mut row = format!("  {}", crate::text::visible_row(&self.place));
+        if let Some(label) = self.mode_label() {
+            row.push_str(" · ");
+            row.push_str(&label);
+        }
+        if !self.place_path.is_empty() {
+            row.push_str(" · ");
+            row.push_str(&crate::text::visible_row(&self.place_path));
+        }
+        Some(row)
+    }
+
+    /// The session's permission mode as the project row shows it.
+    fn mode_label(&self) -> Option<String> {
+        let permissions = self.permissions.as_ref()?;
+        Some(mode_label(permissions.mode(), permissions.chosen_mode()))
+    }
+
+    /// The project row fitted to `columns`, dim, with the mode in light yellow when
+    /// it was not cut.
+    fn styled_place_row(&self, row: &str, columns: usize) -> String {
+        let fitted = crate::text::fit_width(row, columns);
+        if let Some(label) = self.mode_label()
+            && let Some((before, after)) = fitted.split_once(label.as_str())
+        {
+            return format!(
+                "{}{}{}",
+                self.style("2", before),
+                self.style(MODE_LABEL_COLOR, &label),
+                self.style("2", after)
+            );
+        }
+        self.style("2", fitted)
+    }
+
+    /// Switches the session's permission mode at once (Shift+Tab, or `/mode` typed
+    /// while a task runs), saying so.
+    fn switch_mode(&mut self, mode: crate::safety::permission::Mode) {
+        let Some(permissions) = &self.permissions else {
+            return;
+        };
+        permissions.set_chosen_mode(mode);
+        // A plan the model or a workflow entered goes on; the mode applies after it.
+        let when = if permissions.mode() == mode {
+            "立即生效"
         } else {
-            format!("  {place} · {}", crate::text::visible_row(&self.place_path))
-        })
+            "计划结束后生效"
+        };
+        let warning = if mode == crate::safety::permission::Mode::Bypass {
+            "；bypass 会放行所有写入、Shell 命令和网络请求，只拦截 deny 规则和灾难性命令"
+        } else {
+            ""
+        };
+        let line = format!("权限模式：{}（{when}{warning}）", mode.name());
+        let line = self.style("2", &line);
+        self.notice(&format!("{line}\n"));
+    }
+
+    /// `/mode <permission mode> [save]` typed while a task runs: the mode, and whether
+    /// the line asks to save it. Workflows (`review`, `once`, `direct`) are left to
+    /// the queue: they change the next task, not this one.
+    fn mode_line(line: &str) -> Option<(crate::safety::permission::Mode, bool)> {
+        match line.split_whitespace().collect::<Vec<_>>()[..] {
+            ["/mode", value] => Some((crate::safety::permission::Mode::parse(value)?, false)),
+            ["/mode", value, "save"] => {
+                Some((crate::safety::permission::Mode::parse(value)?, true))
+            }
+            _ => None,
+        }
     }
 
     fn status(&self) -> Option<String> {
@@ -2972,6 +3084,44 @@ fn keeps(line: &str) -> bool {
         && crate::safety::permission::safety::secrets(line).is_empty()
 }
 
+/// The color (SGR) the permission mode is drawn in on the project row: light yellow
+/// for every mode, so switching modes changes only the words, never the color.
+const MODE_LABEL_COLOR: &str = "93";
+
+/// The permission mode as the project row shows it (what it means for a task left
+/// alone, and how to switch).
+/// `chosen` is the mode a plan the model or a workflow entered returns to.
+fn mode_label(
+    mode: crate::safety::permission::Mode,
+    chosen: crate::safety::permission::Mode,
+) -> String {
+    use crate::safety::permission::Mode;
+    let meaning = match mode {
+        Mode::Plan if chosen != Mode::Plan => {
+            format!("只读，计划批准后回到 {}", chosen.name())
+        }
+        Mode::Default => "需批准时会停下等你".to_owned(),
+        Mode::Auto => format!(
+            "无人值守，{}没人回答按默认处理",
+            crate::safety::unattended::wait_words(crate::safety::unattended::ANSWER_TIMEOUT)
+        ),
+        Mode::Bypass => "全部放行".to_owned(),
+        Mode::Plan => "只读".to_owned(),
+    };
+    format!("{} 模式：{meaning}（Shift+Tab 切换）", mode.name())
+}
+
+/// The mode Shift+Tab switches to: default → auto → bypass → default. Plan mode is
+/// left with it too (to default); entering it takes `/mode plan`.
+fn next_mode(mode: crate::safety::permission::Mode) -> crate::safety::permission::Mode {
+    use crate::safety::permission::Mode;
+    match mode {
+        Mode::Default => Mode::Auto,
+        Mode::Auto => Mode::Bypass,
+        Mode::Bypass | Mode::Plan => Mode::Default,
+    }
+}
+
 /// The window title: `cove · <place> · <session title>`, either part left out
 /// while empty. Control characters are dropped (they would end the escape
 /// sequence early) and each part is cut to a length a tab still shows usefully.
@@ -3127,6 +3277,141 @@ mod tests {
         state.place.clear();
         state.draw();
         assert!(!state.pending.contains(" · x"));
+    }
+
+    fn with_permissions(
+        state: &mut State,
+        mode: crate::safety::permission::Mode,
+    ) -> Arc<crate::safety::permission::Permissions> {
+        let permissions = Arc::new(crate::safety::permission::Permissions::new(
+            mode,
+            "/p".into(),
+            vec!["/p".into()],
+            None,
+        ));
+        state.permissions = Some(permissions.clone());
+        permissions
+    }
+
+    /// The project row as drawn, without its colors.
+    fn drawn_place_row(state: &mut State) -> String {
+        state.pending.clear();
+        state.draw();
+        let row = state.pending.split("\r\n").next().unwrap().to_owned();
+        let mut plain = String::new();
+        let mut rest = row.as_str();
+        while let Some(start) = rest.find("\x1b[") {
+            plain.push_str(&rest[..start]);
+            let end = rest[start..]
+                .find('m')
+                .map_or(rest.len(), |m| start + m + 1);
+            rest = &rest[end..];
+        }
+        plain.push_str(rest);
+        plain
+    }
+
+    #[test]
+    fn the_project_row_shows_the_mode_before_the_path_in_every_mode() {
+        use crate::safety::permission::Mode;
+        let (mut state, _) = state();
+        state.running = true;
+        state.place = "cove (main)".into();
+        state.place_path = "D:\\github\\cove".into();
+        let permissions = with_permissions(&mut state, Mode::Default);
+        for (mode, says) in [
+            (
+                Mode::Default,
+                "default 模式：需批准时会停下等你（Shift+Tab 切换）",
+            ),
+            (
+                Mode::Auto,
+                "auto 模式：无人值守，10 分钟没人回答按默认处理（Shift+Tab 切换）",
+            ),
+            (Mode::Bypass, "bypass 模式：全部放行（Shift+Tab 切换）"),
+            (Mode::Plan, "plan 模式：只读（Shift+Tab 切换）"),
+        ] {
+            permissions.set_mode(mode);
+            let row = drawn_place_row(&mut state);
+            let expected = format!("cove (main) · {says} · D:\\github\\cove");
+            if crate::text::width(&expected) + 2 < state.columns() {
+                assert!(row.contains(&expected), "{row:?}");
+            } else {
+                assert!(row.contains(&format!("cove (main) · {says}")), "{row:?}");
+            }
+        }
+        // A long path is what gets cut; the mode stays whole and the row never wraps.
+        permissions.set_mode(Mode::Default);
+        state.place_path = "x".repeat(500);
+        let row = drawn_place_row(&mut state);
+        assert!(
+            row.contains("default 模式：需批准时会停下等你（Shift+Tab 切换）"),
+            "{row:?}"
+        );
+        assert!(crate::text::width(&row) < state.columns(), "{row:?}");
+    }
+
+    #[test]
+    fn shift_tab_cycles_default_auto_bypass_at_once() {
+        use crate::safety::permission::Mode;
+        let (mut state, mut lines) = state();
+        state.running = true;
+        state.busy = true;
+        state.place = "cove (main)".into();
+        let permissions = with_permissions(&mut state, Mode::Default);
+        for expected in [Mode::Auto, Mode::Bypass, Mode::Default] {
+            press(&mut state, KeyCode::BackTab, KeyModifiers::SHIFT);
+            assert_eq!(permissions.mode(), expected);
+            let row = drawn_place_row(&mut state);
+            assert!(
+                row.contains(&format!("{} 模式：", expected.name())),
+                "{row:?}"
+            );
+        }
+        // Plan mode is left to default; entering it takes /mode plan.
+        permissions.set_mode(Mode::Plan);
+        press(&mut state, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(permissions.mode(), Mode::Default);
+        // A plan the model entered keeps going: Shift+Tab changes what it returns to.
+        permissions.set_mode(Mode::Auto);
+        permissions.enter_plan(crate::safety::permission::PlanOrigin::Model);
+        press(&mut state, KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(permissions.mode(), Mode::Plan);
+        assert_eq!(permissions.chosen_mode(), Mode::Bypass);
+        let row = drawn_place_row(&mut state);
+        assert!(
+            row.contains("plan 模式：只读，计划批准后回到 bypass"),
+            "{row:?}"
+        );
+        // Nothing is queued: the switch is not a command for later.
+        assert!(lines.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_permission_mode_typed_during_a_task_applies_at_once() {
+        use crate::safety::permission::Mode;
+        let (mut state, mut lines) = state();
+        state.busy = true;
+        let permissions = with_permissions(&mut state, Mode::Default);
+        typed(&mut state, "/mode auto");
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(permissions.mode(), Mode::Auto);
+        assert!(lines.try_recv().is_err(), "a mode switch was queued");
+        // save: in force now, written to the configuration once the task ends (and
+        // the line is not replayed, which would undo a later switch).
+        typed(&mut state, "/mode bypass save");
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(permissions.mode(), Mode::Bypass);
+        assert!(lines.try_recv().is_err());
+        assert_eq!(state.mode_to_save.take(), Some(Mode::Bypass));
+        // A workflow changes the next task: it waits in the queue as before.
+        typed(&mut state, "/mode review");
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(permissions.mode(), Mode::Bypass);
+        assert_eq!(
+            lines.try_recv(),
+            Ok(Input::Line("/mode review".into(), Vec::new()))
+        );
     }
 
     #[test]

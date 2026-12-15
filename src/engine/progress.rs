@@ -72,6 +72,8 @@ pub struct Progress {
     changed: Vec<String>,
     /// How often the user said something during this run.
     user_inputs: u32,
+    /// How often nobody answered the question about a stalled task (unattended).
+    unanswered_stalls: u32,
 }
 
 fn hash(value: impl Hash) -> u64 {
@@ -187,6 +189,7 @@ impl Progress {
             errors: HashMap::new(),
             changed: Vec::new(),
             user_inputs: 0,
+            unanswered_stalls: 0,
         }
     }
 
@@ -327,6 +330,18 @@ impl Progress {
     /// How often the user said something during this run.
     pub fn user_inputs(&self) -> u32 {
         self.user_inputs
+    }
+
+    /// Nobody answered the question about the stall; how often that has happened in
+    /// this run, this time included.
+    pub fn stall_unanswered(&mut self) -> u32 {
+        self.unanswered_stalls = self.unanswered_stalls.saturating_add(1);
+        self.unanswered_stalls
+    }
+
+    /// Whether a stall question already went unanswered in this run.
+    pub fn stalls_went_unanswered(&self) -> bool {
+        self.unanswered_stalls > 0
     }
 
     /// The task changed models (the fast model escalated to the main one): the new

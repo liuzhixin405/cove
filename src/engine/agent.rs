@@ -32,8 +32,28 @@ use crate::{
 const VERIFY_ROUNDS: u32 = 3;
 /// Read-only tool calls of one batch that run at the same time.
 const CONCURRENT_TOOLS: usize = 8;
-/// Cut-off reply streams asked for again (after 2s, 4s, 8s) before the task fails.
-const STREAM_RETRIES: u32 = 3;
+/// How long model requests that fail transiently (`provider::transient`) are sent
+/// again, waiting 2 s, 4 s ... up to a minute in between, before the task fails.
+const RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// What the user sees while a failed model request waits to be sent again.
+fn retry_notice(
+    err: &Error,
+    attempt: u32,
+    wait: std::time::Duration,
+    waited: std::time::Duration,
+) -> String {
+    let minutes = |duration: std::time::Duration| {
+        let seconds = duration.as_secs();
+        format!("{} 分 {} 秒", seconds / 60, seconds % 60)
+    };
+    format!(
+        "模型服务暂时不可用（{err}），没有执行任何工具；{} 秒后第 {attempt} 次重试（已持续 {}，最多 {} 分钟；Esc 取消）",
+        wait.as_secs(),
+        minutes(waited),
+        RETRY_WINDOW.as_secs() / 60
+    )
+}
 /// Input tokens from which every model call is markedly slower; automatic compaction
 /// starts here at the latest.
 pub const SLOW_TOKENS: usize = 400_000;
@@ -568,6 +588,18 @@ fn unattended_notice(reason: &str) -> Event {
     Event::Notice(format!(
         "未执行（没有终端可以询问）：{reason}。要放行这类操作，用 --permission bypass，或在 policies.json 加 allow 规则"
     ))
+}
+
+/// The error a failed model request ends with, given whether saving the session after
+/// it worked. A request that may succeed when sent again keeps its own error, so the
+/// task loop retries it (the next request saves the session first, and ends the task
+/// if saving still fails); any other failure reports both.
+fn failed_request(err: Error, saved: Result<()>) -> Error {
+    match saved {
+        Ok(()) => err,
+        Err(_) if crate::model::provider::transient(&err) => err,
+        Err(save) => Error::Session(format!("模型请求失败：{err}；无法保存费用：{save}")),
+    }
 }
 
 /// The question put to the user when a task stalls.
@@ -1289,6 +1321,11 @@ impl Agent {
         ) else {
             return;
         };
+        // The kept messages fit only as excerpts: a summary made ahead would be joined
+        // to them as they are (`apply_precompute`), too big to use.
+        if plan.excerpted {
+            return;
+        }
         let boundary = plan.boundary;
         // On the conversation's own model while its cache lives, else on the fast one.
         let (mode, request) = match self.continuation(session, boundary) {
@@ -1467,11 +1504,10 @@ impl Agent {
             self.context_limit(),
             self.raw_tokens(self.compaction_threshold() / 2),
         )?;
-        persistence.archive(session)?;
         emit(
             &events,
             &cancel,
-            Event::Notice("正在压缩上下文（计费一次模型请求；原始内容已归档）。".into()),
+            Event::Notice("正在压缩上下文（计费一次模型请求；压缩前的原始内容会归档）。".into()),
         )
         .await?;
         let max_output_tokens = self.limits.max_output_tokens.min(8192);
@@ -1554,6 +1590,9 @@ impl Agent {
                 "摘要（summary）没能安全缩小上下文，已保留原上下文；可输入 /new 开启新会话".into(),
             ));
         }
+        // Archived only now that a summary will replace the messages: a summary
+        // request that failed, and is sent again, leaves them as they were.
+        persistence.archive(session)?;
         let previous = std::mem::replace(&mut session.messages, messages.into());
         let kept = (session.system_context.clone(), session.system_told.clone());
         session.compactions += 1;
@@ -1701,12 +1740,7 @@ impl Agent {
                 session.accounting.cost = previous_cost;
                 Ok(response)
             }
-            Err(err) => {
-                persistence.save(session).map_err(|save| {
-                    Error::Session(format!("模型请求失败：{err}；无法保存费用：{save}"))
-                })?;
-                Err(err)
-            }
+            Err(err) => Err(failed_request(err, persistence.save(session))),
         }
     }
 
@@ -2335,7 +2369,7 @@ impl Agent {
         let mut system = self.system_prompt_for(session);
         let mut machine = crate::engine::turn_machine::TurnMachine::new(
             self.limits.max_turns,
-            STREAM_RETRIES,
+            RETRY_WINDOW,
             VERIFY_ROUNDS,
         );
         // After a failed end-of-task check: what could change its result, counted when
@@ -2348,7 +2382,7 @@ impl Agent {
             if machine.check_quota() == crate::engine::turn_machine::QuotaDecision::Exhausted {
                 if let Some(input) = &self.user_input {
                     let answer = input
-                        .ask_prompt(
+                        .ask_or_fallback(
                             crate::domain::Prompt::confirm(
                                 format!(
                                     "本轮已用 {} 次模型调用。再继续 {} 次？[y/N] ",
@@ -2356,10 +2390,12 @@ impl Agent {
                                 ),
                                 &['y'],
                             ),
+                            "停下并总结".into(),
                             cancel.clone(),
                         )
                         .await?;
-                    if answer.trim().eq_ignore_ascii_case("y") {
+                    // Nobody answered (unattended): the limit the user set stands.
+                    if answer.is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y")) {
                         machine.extend_quota();
                         continue;
                     }
@@ -2396,14 +2432,46 @@ impl Agent {
                 self.start_precompute(session);
             }
             if calibrated > self.compaction_threshold() {
-                self.compact_as(
-                    session,
-                    persistence,
-                    events.clone(),
-                    cancel.clone(),
-                    Trigger::Auto,
-                )
-                .await?;
+                let compacted = self
+                    .compact_as(
+                        session,
+                        persistence,
+                        events.clone(),
+                        cancel.clone(),
+                        Trigger::Auto,
+                    )
+                    .await;
+                if let Err(err) = compacted {
+                    // A summary request the service failed to answer is sent again
+                    // like any task call: the loop comes back here while the
+                    // conversation is still over the threshold.
+                    if !crate::model::provider::transient(&err) {
+                        return Err(err);
+                    }
+                    match machine.on_stream_error(false, true, std::time::Instant::now()) {
+                        crate::engine::turn_machine::StreamErrorDecision::RetryStream {
+                            attempt,
+                            wait,
+                            waited,
+                        } => {
+                            emit(
+                                &events,
+                                &cancel,
+                                Event::Notice(retry_notice(&err, attempt, wait, waited)),
+                            )
+                            .await?;
+                            tokio::select! {
+                                () = cancel.cancelled() => return Err(Error::Cancelled),
+                                () = tokio::time::sleep(wait) => {}
+                            }
+                            continue;
+                        }
+                        crate::engine::turn_machine::StreamErrorDecision::RecoverOverflow
+                        | crate::engine::turn_machine::StreamErrorDecision::Abort => {
+                            return Err(err);
+                        }
+                    }
+                }
                 system = self.system_prompt_for(session);
                 if machine.note_compaction()
                     == crate::engine::turn_machine::QuotaDecision::Exhausted
@@ -2479,54 +2547,50 @@ impl Agent {
                     }
                 }
             };
-            let response = match self.request_end(
-                session,
-                persistence,
-                started,
-                previous_cost,
-                result,
-            ) {
-                Ok(response) => {
-                    if response.usage_reported {
-                        self.calibrate(estimated_tokens, response.usage.input);
-                    }
-                    response
-                }
-                Err(err) => {
-                    match machine.on_stream_error(
-                        crate::model::provider::context_overflow(&err),
-                        crate::model::provider::interrupted_stream(&err),
-                    ) {
-                        crate::engine::turn_machine::StreamErrorDecision::RecoverOverflow => {
-                            self.recover_overflow(session, persistence, &events, &cancel, &err)
-                                .await
-                                .map_err(|_| err)?;
-                            system = self.system_prompt_for(session);
-                            continue;
+            let response =
+                match self.request_end(session, persistence, started, previous_cost, result) {
+                    Ok(response) => {
+                        if response.usage_reported {
+                            self.calibrate(estimated_tokens, response.usage.input);
                         }
-                        crate::engine::turn_machine::StreamErrorDecision::RetryStream {
-                            attempt,
-                        } => {
-                            emit(
-                                &events,
-                                &cancel,
-                                Event::Notice(format!(
-                                    "模型服务连接中途断开（{err}），没有执行任何工具；自动重试 {attempt}/{STREAM_RETRIES}"
-                                )),
-                            )
-                            .await?;
-                            tokio::select! {
-                                () = cancel.cancelled() => return Err(Error::Cancelled),
-                                () = tokio::time::sleep(std::time::Duration::from_secs(1 << attempt)) => {}
+                        response
+                    }
+                    Err(err) => {
+                        match machine.on_stream_error(
+                            crate::model::provider::context_overflow(&err),
+                            crate::model::provider::transient(&err),
+                            std::time::Instant::now(),
+                        ) {
+                            crate::engine::turn_machine::StreamErrorDecision::RecoverOverflow => {
+                                self.recover_overflow(session, persistence, &events, &cancel, &err)
+                                    .await
+                                    .map_err(|_| err)?;
+                                system = self.system_prompt_for(session);
+                                continue;
                             }
-                            continue;
-                        }
-                        crate::engine::turn_machine::StreamErrorDecision::Abort => {
-                            return Err(err);
+                            crate::engine::turn_machine::StreamErrorDecision::RetryStream {
+                                attempt,
+                                wait,
+                                waited,
+                            } => {
+                                emit(
+                                    &events,
+                                    &cancel,
+                                    Event::Notice(retry_notice(&err, attempt, wait, waited)),
+                                )
+                                .await?;
+                                tokio::select! {
+                                    () = cancel.cancelled() => return Err(Error::Cancelled),
+                                    () = tokio::time::sleep(wait) => {}
+                                }
+                                continue;
+                            }
+                            crate::engine::turn_machine::StreamErrorDecision::Abort => {
+                                return Err(err);
+                            }
                         }
                     }
-                }
-            };
+                };
             report.model_calls += 1;
             report.usage.input = report.usage.input.saturating_add(response.usage.input);
             report.usage.output = report.usage.output.saturating_add(response.usage.output);
@@ -3117,13 +3181,48 @@ impl Agent {
                 let Some(input) = &self.user_input else {
                     return Ok(true);
                 };
+                // Unattended, nobody may answer: once the task tries another way, the
+                // next time it stops with a summary rather than going round unwatched.
+                let fallback = if progress.stalls_went_unanswered() {
+                    "停下并总结"
+                } else {
+                    "换个思路再试（再没人回答就停下并总结）"
+                };
                 let answer = input
-                    .ask_prompt(
+                    .ask_or_fallback(
                         crate::domain::Prompt::line(stall_question(progress)),
+                        fallback.into(),
                         cancel.clone(),
                     )
                     .await?;
-                match stall_choice(&answer) {
+                let choice = match answer {
+                    Some(answer) => stall_choice(&answer),
+                    None => {
+                        let first = progress.stall_unanswered() == 1;
+                        emit(
+                            events,
+                            cancel,
+                            Event::Notice(format!(
+                                "[没有进展] {}没有人回答，{}",
+                                crate::safety::unattended::wait_words(
+                                    crate::safety::unattended::ANSWER_TIMEOUT
+                                ),
+                                if first {
+                                    "按“换个思路再试”继续"
+                                } else {
+                                    "停下并总结"
+                                }
+                            )),
+                        )
+                        .await?;
+                        if first {
+                            StallChoice::Retry
+                        } else {
+                            StallChoice::Stop
+                        }
+                    }
+                };
+                match choice {
                     StallChoice::Stop => return Ok(true),
                     StallChoice::Retry => {
                         let note = retry_note(progress);
@@ -3329,6 +3428,29 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_save_does_not_hide_a_request_error_worth_retrying() {
+        let disk = || Err(Error::Io(std::io::Error::other("disk full")));
+        let reset = || Error::Provider("HTTP request failed (check endpoint)".into());
+        // Kept as it was: the task loop sends the request again.
+        let kept = failed_request(reset(), disk());
+        assert!(crate::model::provider::transient(&kept), "{kept}");
+        // A lasting failure reports both.
+        match failed_request(Error::Provider("HTTP 401 Unauthorized".into()), disk()) {
+            Error::Session(message) => {
+                assert!(
+                    message.contains("401") && message.contains("disk full"),
+                    "{message}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            failed_request(reset(), Ok(())),
+            Error::Provider(_)
+        ));
+    }
 
     /// Answers every request with `reply` and counts the requests.
     struct Counting {

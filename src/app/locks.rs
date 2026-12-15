@@ -165,7 +165,12 @@ impl LockWait for ToolLocks {
                     ("2".to_owned(), "继续等待 (w)".to_owned()),
                 ],
             );
-            let Ok(answer) = input.ask_prompt(prompt, cancel.clone()).await else {
+            let Ok(Some(answer)) = input
+                .ask_or_fallback(prompt, "继续等待".into(), cancel.clone())
+                .await
+            else {
+                // Cancelled, or nobody answered (unattended): keep waiting, and let other
+                // questions have the terminal.
                 return;
             };
             if !matches!(

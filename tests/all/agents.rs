@@ -560,6 +560,8 @@ async fn background_agent_interrupt_restart_resume_notify_and_merge() {
     );
 }
 
+/// The report rides on the parent's next tool result; before the parent finishes, it
+/// gets the report once more to tell the user (0095 AC-1), and only once.
 #[tokio::test]
 async fn a_finished_background_agent_notifies_the_parent_at_its_next_tool_round() {
     let root = repo();
@@ -576,6 +578,7 @@ async fn a_finished_background_agent_notifies_the_parent_at_its_next_tool_round(
                 )),
                 Some(tool("wait", "shell", json!({"command":wait}))),
                 Some(text("Got the report.")),
+                Some(text("The background agent found only README.md.")),
             ],
         ),
         ("bg", vec![Some(text("Only README.md exists."))]),
@@ -584,14 +587,20 @@ async fn a_finished_background_agent_notifies_the_parent_at_its_next_tool_round(
     let (ok, _, stderr) =
         run(cli(root.path(), data.path(), &server.url).args(["-p", "explore in background"])).await;
     assert!(ok, "{stderr}");
-    let after_wait = server.requests("parent")[2].to_string();
+    let parent = server.requests("parent");
+    let after_wait = parent[2].to_string();
     assert!(after_wait.contains("(explore) finished"), "{after_wait}");
     assert!(
         after_wait.contains("Only README.md exists."),
         "{after_wait}"
     );
+    const REMINDER: &str = "arrived while you worked on this task";
+    assert!(!after_wait.contains(REMINDER), "{after_wait}");
+    let reminder = parent[3].to_string();
+    assert!(reminder.contains(REMINDER), "{reminder}");
+    assert_eq!(parent.len(), 4, "reminded once");
     // Parent and background calls are both in the session total.
-    assert!(stderr.contains("模型调用 4 次"), "{stderr}");
+    assert!(stderr.contains("模型调用 5 次"), "{stderr}");
 }
 
 #[tokio::test]

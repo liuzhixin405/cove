@@ -1814,6 +1814,129 @@ async fn a_stalled_task_asks_and_each_choice_does_what_it_says() {
     );
 }
 
+/// A terminal nobody is at, in an auto session, giving up after a short wait.
+fn nobody_in_auto() -> Arc<dyn cove::domain::UserInput> {
+    struct Nobody;
+    impl cove::domain::UserInput for Nobody {
+        fn answer(&self, _: String, cancel: CancellationToken) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async move {
+                cancel.cancelled().await;
+                Err(Error::Cancelled)
+            })
+        }
+    }
+    Arc::new(
+        cove::safety::unattended::Unattended::new(
+            Arc::new(Nobody),
+            cove::safety::permission::fixed(Mode::Auto),
+        )
+        .with_timeout(Duration::from_millis(50)),
+    )
+}
+
+/// Runs `agent` on a fresh session; the result and the notices it gave.
+async fn run_collecting_notices(
+    agent: &Agent,
+    dir: &std::path::Path,
+) -> (Result<cove::engine::agent::TaskReport>, Vec<String>) {
+    let mut session = Session::new(dir.into(), "Openai".into(), "mock".into(), None);
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move {
+        let mut notices = Vec::new();
+        while let Some(event) = rx.recv().await {
+            if let Event::Notice(text) = event {
+                notices.push(text);
+            }
+        }
+        notices
+    });
+    let result = agent
+        .run_in(
+            &mut session,
+            Some("read missing.txt".into()),
+            &Ephemeral,
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+    (result, drain.await.unwrap())
+}
+
+#[tokio::test]
+async fn an_unattended_stall_tries_another_way_once_then_stops_with_a_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let failing = || {
+        response(vec![Block::ToolUse {
+            id: cove::session::new_id(),
+            name: "read".into(),
+            input: json!({"path":"missing.txt"}),
+            extra: None,
+        }])
+    };
+    // stall_rounds 2: round 1 is new, rounds 2-3 stall (nobody answers: another
+    // approach), rounds 4-5 stall again (nobody answers: stop), then the summary.
+    let mut responses: VecDeque<ModelResponse> = (0..5).map(|_| failing()).collect();
+    responses.push_back(response(vec![Block::Text("summary".into())]));
+    let provider = Arc::new(FakeProvider {
+        responses: Mutex::new(responses),
+        requests: Mutex::new(Vec::new()),
+    });
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(tools(dir.path(), Mode::Auto)),
+        Limits {
+            max_turns: 50,
+            ..limits()
+        },
+    )
+    .unwrap()
+    .with_stall_rounds(2)
+    .with_user_input(Some(nobody_in_auto()));
+    let (result, notices) = run_collecting_notices(&agent, dir.path()).await;
+    let Err(Error::Stopped(stopped)) = result else {
+        panic!("{result:?}");
+    };
+    assert_eq!(stopped.stop, cove::engine::agent::Stop::Stalled(2));
+    for said in ["没有人回答，按“换个思路再试”继续", "没有人回答，停下并总结"]
+    {
+        assert!(
+            notices.iter().any(|notice| notice.contains(said)),
+            "{said}: {notices:?}"
+        );
+    }
+    assert_eq!(provider.requests.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn an_unattended_call_limit_question_keeps_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider {
+        responses: Mutex::new(VecDeque::from([
+            response(vec![Block::ToolUse {
+                id: "call".into(),
+                name: "glob".into(),
+                input: json!({"pattern":"*"}),
+                extra: None,
+            }]),
+            response(vec![Block::Text("summary".into())]),
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let mut limits = limits();
+    limits.max_turns = 1;
+    let agent = Agent::new(provider, Arc::new(tools(dir.path(), Mode::Auto)), limits)
+        .unwrap()
+        .with_user_input(Some(nobody_in_auto()));
+    let (result, _) = run_collecting_notices(&agent, dir.path()).await;
+    assert!(
+        matches!(
+            &result,
+            Err(Error::Stopped(stopped)) if stopped.stop == cove::engine::agent::Stop::Limit(1)
+        ),
+        "{result:?}"
+    );
+}
+
 /// A shell command for the platform's routed shell: PowerShell syntax on Windows.
 fn platform(windows: &str, unix: &str) -> String {
     if cfg!(windows) { windows } else { unix }.to_owned()

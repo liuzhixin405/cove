@@ -854,16 +854,6 @@ impl Caller {
 }
 
 impl Impact {
-    /// At least one changed symbol is used in another file.
-    pub fn has_callers(&self) -> bool {
-        !self.callers.is_empty()
-    }
-
-    /// A removed symbol or a changed signature among the changed symbols.
-    pub fn risky(&self) -> bool {
-        self.symbols.iter().any(|symbol| symbol.change.risky())
-    }
-
     /// Callers of removed or re-signed symbols that no test refers to and that the
     /// change itself did not touch: what goes to the model.
     pub fn exposed(&self) -> Vec<&Caller> {

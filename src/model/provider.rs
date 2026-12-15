@@ -25,6 +25,10 @@ const BODY_CAP: usize = 4 * 1024 * 1024;
 const RETRIES: u32 = 3;
 /// Thinking models can be silent for minutes before the first token.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+/// A model served on this machine answers only after it has read the whole prompt,
+/// which at a few hundred tokens a second, or queued behind other requests, can take
+/// longer than `IDLE_TIMEOUT`.
+const LOCAL_HEADER_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Reads a response body with a hard cap, so a misbehaving endpoint cannot make us
 /// buffer an unbounded body on paths outside the bounded streaming reader.
@@ -113,7 +117,7 @@ pub fn http_status(err: &Error) -> Option<u16> {
 }
 
 /// The reply stream broke off before it finished; nothing from it was used.
-pub fn interrupted_stream(err: &Error) -> bool {
+fn interrupted_stream(err: &Error) -> bool {
     let Error::Provider(message) = err else {
         return false;
     };
@@ -126,6 +130,47 @@ pub fn interrupted_stream(err: &Error) -> bool {
     ]
     .iter()
     .any(|sign| message.starts_with(sign))
+}
+
+/// Bedrock stream exceptions that say the service could not answer this time, as
+/// opposed to `validationException` and other faults of the request itself.
+const BEDROCK_TRANSIENT_EXCEPTIONS: [&str; 5] = [
+    "internalServerException",
+    "modelStreamErrorException",
+    "modelTimeoutException",
+    "serviceUnavailableException",
+    "throttlingException",
+];
+
+/// Whether the request failed for a reason that may be gone when it is sent again:
+/// the connection, the server's load, or a reply that broke off. A model request
+/// changes nothing outside, and its tool calls run only from a complete reply, so
+/// sending it again costs at most one more request.
+pub fn transient(err: &Error) -> bool {
+    if interrupted_stream(err) {
+        return true;
+    }
+    if matches!(http_status(err), Some(429 | 500..=599)) {
+        return true;
+    }
+    let Error::Provider(message) = err else {
+        return false;
+    };
+    let failed_in_transit = [
+        "HTTP request failed",
+        "no response headers within the idle timeout",
+        "invalid tool index",
+        "invalid block index",
+        "missing or unsupported stop reason",
+    ]
+    .iter()
+    .any(|sign| message.starts_with(sign));
+    let bedrock_unavailable = message.strip_prefix("Bedrock ").is_some_and(|rest| {
+        BEDROCK_TRANSIENT_EXCEPTIONS
+            .iter()
+            .any(|kind| rest.starts_with(&format!("{kind}:")))
+    });
+    failed_in_transit || bedrock_unavailable
 }
 
 /// Whether `model` accepts the one-hour prompt cache (`ttl: "1h"`): Claude Opus 4.5,
@@ -499,6 +544,8 @@ pub struct HttpProvider {
     keys: KeyPool,
     options: ProviderOptions,
     limits: Arc<RateLimits>,
+    /// How long `send` waits for the response headers.
+    header_timeout: Duration,
 }
 
 pub fn supports_reported_cost(base_url: &str) -> bool {
@@ -607,6 +654,11 @@ impl HttpProvider {
             keys,
             options,
             limits: Arc::new(RateLimits::default()),
+            header_timeout: if loopback {
+                LOCAL_HEADER_TIMEOUT
+            } else {
+                IDLE_TIMEOUT
+            },
         })
     }
 
@@ -1000,7 +1052,7 @@ impl Provider for HttpProvider {
                 let sent = match tokio::select! {
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
                     response = tokio::time::timeout(
-                        IDLE_TIMEOUT,
+                        self.header_timeout,
                         self.client.post(&endpoint).header(header, value).json(&body).send(),
                     ) => response,
                 } {
@@ -1065,8 +1117,10 @@ impl Provider for HttpProvider {
                         }
                         (server_wait, format!("HTTP {status}"))
                     }
-                    // Only a failed connection is retried; a request that may have been
-                    // received is never sent twice.
+                    // Here only a failed connection is retried, at once. Other failures
+                    // in transit go back to the caller: the task loop sends the request
+                    // again after a pause (`transient`), as a model request changes
+                    // nothing outside.
                     Err(err) if err.is_connect() && attempt < RETRIES => {
                         (None, "连接失败".to_owned())
                     }
@@ -1661,6 +1715,61 @@ fn block_index(value: &Value) -> Result<u64> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn transient_errors_are_the_ones_a_resend_may_cure() {
+        let provider = |message: &str| Error::Provider(message.into());
+        for message in [
+            "HTTP request failed (check endpoint, proxy, certificates and connectivity)",
+            "no response headers within the idle timeout",
+            "invalid tool index",
+            "invalid block index",
+            "missing or unsupported stop reason",
+            "HTTP 429 Too Many Requests after 3 retries: slow down",
+            "HTTP 503 Service Unavailable after 3 retries",
+            "HTTP 529 X: overloaded",
+            "Bedrock internalServerException: The system encountered an unexpected error",
+            "Bedrock throttlingException: slow down",
+            "stream disconnected; partial output is not a completed response",
+            "stream idle timeout; result may be incomplete",
+        ] {
+            assert!(transient(&provider(message)), "{message}");
+        }
+        for message in [
+            "HTTP 400 Bad Request: The provided model identifier is invalid.",
+            "HTTP 400 Bad Request: This model's maximum context length is 20000 tokens.",
+            "HTTP 401 Unauthorized",
+            "HTTP 404 Not Found",
+            "Bedrock validationException: bad input",
+            "Bedrock internalServerExceptionally: not a known kind",
+            "invalid API root URL",
+        ] {
+            assert!(!transient(&provider(message)), "{message}");
+        }
+        assert!(!transient(&Error::Cancelled));
+        assert!(!transient(&Error::Tool("HTTP request failed".into())));
+    }
+
+    #[test]
+    fn a_model_on_this_machine_gets_longer_for_its_response_headers() {
+        let timeout = |base_url: &str| {
+            HttpProvider::new(Protocol::Openai, base_url, "m".into(), "k")
+                .unwrap()
+                .header_timeout
+        };
+        for local in [
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:8080/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            assert_eq!(timeout(local), LOCAL_HEADER_TIMEOUT, "{local}");
+        }
+        for remote in [
+            "https://api.anthropic.com/v1",
+            "https://192.168.1.5:8080/v1",
+        ] {
+            assert_eq!(timeout(remote), IDLE_TIMEOUT, "{remote}");
+        }
+    }
     #[test]
     fn one_hour_cache_only_for_models_that_take_it() {
         for model in [

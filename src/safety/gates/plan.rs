@@ -240,9 +240,26 @@ impl Workflow {
             list("决策", &args.decisions),
             list("检查", &args.checks)
         );
-        let answer = input
-            .ask_prompt(crate::domain::Prompt::line(question), cancel)
-            .await?;
+        // A plan the model chose to make waits for the user only while someone is
+        // there: unattended (auto/bypass), nobody answering approves it. A workflow's
+        // plan (review/once) is the user's own request to see it first, and waits.
+        let answer = if origin == PlanOrigin::Model {
+            input
+                .ask_or_fallback(
+                    crate::domain::Prompt::line(question),
+                    "按批准处理，退出计划模式继续".into(),
+                    cancel,
+                )
+                .await?
+        } else {
+            Some(
+                input
+                    .ask_prompt(crate::domain::Prompt::line(question), cancel)
+                    .await?,
+            )
+        };
+        let unanswered = answer.is_none();
+        let answer = answer.unwrap_or_else(|| "y".into());
         let (session_id, request) = self
             .state
             .lock()
@@ -285,11 +302,20 @@ impl Workflow {
             if let Ok(mut state) = self.state.lock() {
                 state.active = false;
             }
-            plan.decision = "approved".into();
+            plan.decision = if unanswered {
+                "approved (nobody answered, unattended)".into()
+            } else {
+                "approved".into()
+            };
             self.save(&plan);
+            let who = if unanswered {
+                "Nobody answered (the session runs unattended), so the plan counts as approved"
+            } else {
+                "The user approved the plan"
+            };
             return Ok(tool_output(
                 format!(
-                    "The user approved the plan; permission mode is now {}. Implement it, then run the checks you listed.",
+                    "{who}; permission mode is now {}. Implement it, then run the checks you listed.",
                     restored.name()
                 ),
                 false,
@@ -531,6 +557,59 @@ mod tests {
         assert!(out.content.contains("approved"), "{}", out.content);
         assert_eq!(workflow.permissions.mode(), Mode::Auto);
         assert_eq!(workflow.last_plan().unwrap().decision, "approved");
+    }
+
+    #[tokio::test]
+    async fn a_plan_the_model_made_goes_ahead_when_nobody_answers_but_a_workflow_plan_waits() {
+        struct Nobody;
+        impl UserInput for Nobody {
+            fn answer(
+                &self,
+                _: String,
+                cancel: CancellationToken,
+            ) -> BoxFuture<'_, Result<String>> {
+                Box::pin(async move {
+                    cancel.cancelled().await;
+                    Err(crate::domain::Error::Cancelled)
+                })
+            }
+        }
+        let short = std::time::Duration::from_millis(50);
+        let (_dir, workflow, tools) = setup(Answer("unused", None));
+        let nobody = crate::safety::unattended::Unattended::new(
+            Arc::new(Nobody),
+            workflow.permissions.source(),
+        )
+        .with_timeout(short);
+        let tools = WithPlanTools {
+            input: Some(Arc::new(nobody)),
+            ..tools
+        };
+        let run =
+            |name: &str, input: Value| tools.execute(name.into(), input, CancellationToken::new());
+        run("plan_mode", json!({"reason":"big change"}))
+            .await
+            .unwrap();
+        let out = run("exit_plan_mode", json!({"summary":"do it"}))
+            .await
+            .unwrap();
+        assert!(out.content.contains("Nobody answered"), "{}", out.content);
+        assert_eq!(workflow.permissions.mode(), Mode::Auto);
+        assert!(
+            workflow
+                .last_plan()
+                .unwrap()
+                .decision
+                .starts_with("approved")
+        );
+
+        workflow.permissions.enter_plan(PlanOrigin::Workflow);
+        let waiting = run("exit_plan_mode", json!({"summary":"do it"}));
+        assert!(
+            tokio::time::timeout(short * 6, waiting).await.is_err(),
+            "a workflow plan went ahead without the user"
+        );
+        assert_eq!(workflow.permissions.mode(), Mode::Plan);
     }
 
     #[tokio::test]
