@@ -1057,6 +1057,9 @@ pub struct SubAgentSettings {
     pub max_turns: u32,
     /// Rounds without progress that stop a sub-agent (`stall_rounds`; 0 = off).
     pub stall_rounds: u32,
+    /// Whether sub-agents may write compaction summaries ahead in the background
+    /// (`Settings::compact_ahead`).
+    pub compact_ahead: bool,
     pub max_output_tokens: u32,
     pub prices: Option<(f64, f64)>,
     pub context_tokens: usize,
@@ -1347,6 +1350,7 @@ impl AgentHub {
         .with_model(model)
         .with_pricing(pricing(catalog))
         .with_stall_rounds(self.settings.stall_rounds)
+        .with_compact_ahead(self.settings.compact_ahead)
         .with_context_tokens(context_tokens)?
         .with_project_context(self.settings.project_context.clone())
         .with_instructions(Some(instructions))

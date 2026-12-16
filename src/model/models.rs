@@ -166,9 +166,14 @@ pub fn max_output_tokens(model: &str, window: usize) -> u32 {
         .map_or(reserve, |(_, cap)| reserve.min(*cap))
 }
 
-/// Context budget: at most 85% of the window, leaving room for the reply and a safety margin.
+/// Context budget: at most 85% of the window, leaving room for the reply and a safety
+/// margin. The margin is a sixteenth of the window, at most 8000 tokens: the estimate is
+/// calibrated on every reply, and a server that still refuses the prompt as too long
+/// is answered with a compaction. On a 64k window the eighth this used to be cost 4000
+/// of the about 25k left for the conversation, which was compacted every ten minutes
+/// (0097).
 pub fn context_budget(window: usize, max_output: u32) -> usize {
-    let margin = (window / 8).clamp(1024, 8000);
+    let margin = (window / 16).clamp(1024, 8000);
     let room = window.saturating_sub(max_output as usize + margin);
     (window * 85 / 100).min(room).max(4096)
 }
@@ -377,7 +382,11 @@ mod tests {
     #[test]
     fn budget_leaves_room_for_the_reply() {
         let budget = context_budget(32_000, 8000);
-        assert!(budget + 8000 + 4000 <= 32_000, "{budget}");
+        assert!(budget + 8000 + 2000 <= 32_000, "{budget}");
+        // A 64k local window: 16384 for the reply, 4096 margin (0097).
+        assert_eq!(context_budget(65_536, 16_384), 45_056);
+        // From 128k on the margin is the 8000 it always was.
+        assert_eq!(context_budget(128_000, 32_000), 88_000);
         assert_eq!(context_budget(1_000_000, 64_000), 850_000);
         assert_eq!(context_budget(10_000_000, 64_000), 8_500_000);
     }

@@ -2002,65 +2002,8 @@ pub fn line_group(command: &str, dialect: Dialect) -> Option<&'static Group> {
         .then_some(group)
 }
 
-/// The paths of a line that only deletes files named literally:
-/// POSIX `rm`/`unlink`, PowerShell `Remove-Item`/`del`/`rm`, joined by `&&` or `;`, and
-/// possibly read-only commands around them (`rm a && ls`). `None` for anything else:
-/// recursion, other options, globs, variables, `~`, command substitution, redirects, a
-/// pipe into the deletion, a change of directory, or any command that is not read-only.
-pub fn deletes(command: &str, dialect: Dialect) -> Option<Vec<String>> {
-    if safety::catastrophic(command).is_some() {
-        return None;
-    }
-    let line = shell::parse(command, dialect);
-    if !line.opaque.is_empty() || !line.substitutions.is_empty() || line.pipelines.is_empty() {
-        return None;
-    }
-    let mut paths = Vec::new();
-    for pipeline in &line.pipelines {
-        if pipeline.iter().all(|simple| inert(simple, dialect)) {
-            continue;
-        }
-        let [simple] = pipeline.as_slice() else {
-            return None;
-        };
-        if !simple.redirects.is_empty() || !simple.heredocs.is_empty() {
-            return None;
-        }
-        let (program, args) = simple.words.split_first()?;
-        if program.dynamic || program.glob || program.block {
-            return None;
-        }
-        let name = shell::program_name(&program.text);
-        let found = match dialect {
-            Dialect::Posix => posix_deletes(&name, args)?,
-            Dialect::PowerShell => powershell_deletes(&name, args)?,
-            Dialect::Cmd => return None,
-        };
-        paths.extend(found);
-    }
-    (!paths.is_empty()).then_some(paths)
-}
-
-/// A read-only command that leaves the directory alone, so the deletions next to it
-/// still resolve their paths against the work tree.
-fn inert(simple: &Simple, dialect: Dialect) -> bool {
-    let moves = simple.words.first().is_none_or(|program| {
-        matches!(
-            shell::program_name(&program.text).as_str(),
-            "cd" | "pushd"
-                | "popd"
-                | "chdir"
-                | "set-location"
-                | "sl"
-                | "push-location"
-                | "pop-location"
-        )
-    });
-    !moves && classify_simple(simple, dialect) == Category::Safe && !fetches(simple)
-}
-
 /// Whether some command of the line deletes files (`rm`, `unlink`, `Remove-Item` and its
-/// aliases, `git rm`): for the hint that a plain `rm` may run without approval.
+/// aliases, `git rm`): an overlay sub-task may not run it.
 pub fn deletes_files(command: &str, dialect: Dialect) -> bool {
     shell::parse(command, dialect).commands().any(|simple| {
         let words = simple.argv();
@@ -2087,60 +2030,6 @@ fn literal_path(word: &Word) -> Option<String> {
         ])
         && !text.chars().any(char::is_control);
     plain.then(|| text.to_owned())
-}
-
-fn posix_deletes(name: &str, args: &[Word]) -> Option<Vec<String>> {
-    let unlink = match name {
-        "rm" => false,
-        "unlink" => true,
-        _ => return None,
-    };
-    let mut paths = Vec::new();
-    let mut options = true;
-    for word in args {
-        if options && word.text == "--" {
-            options = false;
-            continue;
-        }
-        if options && word.text.starts_with('-') && word.text != "-" {
-            if word.text == "-f" && !unlink {
-                continue;
-            }
-            return None;
-        }
-        paths.push(literal_path(word)?);
-    }
-    if paths.is_empty() || (unlink && paths.len() != 1) {
-        return None;
-    }
-    Some(paths)
-}
-
-fn powershell_deletes(name: &str, args: &[Word]) -> Option<Vec<String>> {
-    if !matches!(name, "remove-item" | "del" | "rm") {
-        return None;
-    }
-    let mut path = None;
-    let mut iter = args.iter();
-    while let Some(word) = iter.next() {
-        // A quoted `'-x'` is an argument, not a parameter.
-        let parameter = word.text.starts_with('-') && !word.quoted;
-        let value = if parameter {
-            let flag = word.text.to_ascii_lowercase();
-            match flag.as_str() {
-                "-force" => continue,
-                "-literalpath" | "-path" => iter.next()?,
-                _ => return None,
-            }
-        } else {
-            word
-        };
-        // Remove-Item takes one positional path; a second one would bind elsewhere.
-        if path.replace(literal_path(value)?).is_some() {
-            return None;
-        }
-    }
-    path.map(|path| vec![path])
 }
 
 /// The files a line runs as code, as written: the script of an
@@ -3060,85 +2949,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn deletions_of_literal_files_are_recognized() {
-        let posix = |command| deletes(command, Dialect::Posix);
-        let ps = |command| deletes(command, Dialect::PowerShell);
-        let list = |paths: &[&str]| Some(paths.iter().map(|p| (*p).to_owned()).collect());
-        assert_eq!(posix("rm a.txt"), list(&["a.txt"]));
-        assert_eq!(posix("rm -f a b"), list(&["a", "b"]));
-        assert_eq!(posix("rm -- -x"), list(&["-x"]));
-        assert_eq!(posix("unlink config/old.ini"), list(&["config/old.ini"]));
-        assert_eq!(
-            posix("rm 'my file.txt' && rm b.txt; rm -f c"),
-            list(&["my file.txt", "b.txt", "c"])
-        );
-        assert_eq!(ps("Remove-Item -LiteralPath a.txt"), list(&["a.txt"]));
-        assert_eq!(ps("Remove-Item -Path 'a b.txt' -Force"), list(&["a b.txt"]));
-        assert_eq!(ps("del a.txt"), list(&["a.txt"]));
-        assert_eq!(ps("rm a.txt; del b.txt"), list(&["a.txt", "b.txt"]));
-        // Read-only commands around the deletion change nothing.
-        assert_eq!(
-            posix("rm config/old.ini && ls config"),
-            list(&["config/old.ini"])
-        );
-        assert_eq!(posix("ls; rm a && git status --short"), list(&["a"]));
-        assert_eq!(ps("Remove-Item a.txt; Get-ChildItem"), list(&["a.txt"]));
+    fn deleting_commands_are_found() {
         assert!(deletes_files("git rm a && git status", Dialect::Posix));
         assert!(deletes_files("ls && rm -rf x", Dialect::Posix));
+        assert!(deletes_files("Remove-Item a.txt", Dialect::PowerShell));
         assert!(!deletes_files("git status && ls", Dialect::Posix));
-        for command in [
-            "rm -rf build",
-            "rm -r build",
-            "rm -R build",
-            "rm --recursive build",
-            "rm -fr build",
-            "rm -i a",
-            "rm *.log",
-            "rm 'a*.log'",
-            "rm a?.log",
-            "rm $F",
-            "rm \"$F\"",
-            "rm ~/a",
-            "rm a && curl x",
-            "ls",
-            "cd sub && rm a",
-            "rm a; cd ..",
-            "rm a && echo x > log",
-            "rm a && python x.py",
-            "cat list | rm a",
-            "rm a | cat",
-            "rm a > log",
-            "rm $(cat list)",
-            "rm `cat list`",
-            "rm",
-            "rm -f",
-            "unlink a b",
-            "find . -delete",
-            "xargs rm < list",
-            "git rm a",
-            "sudo rm a",
-            "X=1 rm a",
-            "rmdir d",
-            "Remove-Item a",
-        ] {
-            assert_eq!(posix(command), None, "{command}");
-        }
-        for command in [
-            "Remove-Item -Recurse x",
-            "Remove-Item x -Recurse -Force",
-            "Remove-Item *.log",
-            "Remove-Item $f",
-            "Remove-Item a.txt, b.txt",
-            "Remove-Item a.txt b.txt",
-            "Remove-Item -Path",
-            "Remove-Item ~/a",
-            "Get-ChildItem x | Remove-Item",
-            "Set-Location sub; rm a",
-            "ri a",
-        ] {
-            assert_eq!(ps(command), None, "{command}");
-        }
-        assert_eq!(deletes("del a.txt", Dialect::Cmd), None);
     }
 
     fn posix(command: &str) -> Category {

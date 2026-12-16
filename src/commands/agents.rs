@@ -238,6 +238,7 @@ pub(crate) fn hub(
         settings: SubAgentSettings {
             max_turns: settings.subagent_max_turns,
             stall_rounds: settings.stall_rounds,
+            compact_ahead: settings.compact_ahead(),
             max_output_tokens: settings.max_output_tokens,
             prices: settings.prices,
             context_tokens: settings.context_tokens,
@@ -319,9 +320,10 @@ pub(crate) async fn between_tasks(app: &mut Application) -> Result<()> {
         };
         let asking = CancellationToken::new();
         let answer = input.ask_or_fallback(
-            crate::domain::Prompt::confirm(
+            crate::domain::Prompt::approval(
                 format!("[{}] 批准 {}？[y/N] ", approval.agent, approval.description),
-                &['y'],
+                vec!['y'],
+                Vec::new(),
             ),
             "按拒绝处理".into(),
             asking.clone(),

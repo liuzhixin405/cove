@@ -11,6 +11,7 @@ pub mod nudge;
 pub mod plan;
 pub mod review;
 pub mod review_command;
+pub mod review_diff;
 pub mod tasks;
 
 use std::{
@@ -799,6 +800,9 @@ impl Assembly {
             prices: settings.prices,
             context_tokens: settings.context_tokens,
             project_context: parts.project_context.clone(),
+            time_limit: review::REVIEW_TIME_LIMIT,
+            heartbeat: review::REVIEW_HEARTBEAT,
+            compact_ahead: settings.compact_ahead(),
         };
         let review_config = review_command::ReviewConfig::from_json(&settings.file);
         let instructions = review_config

@@ -969,17 +969,31 @@ impl Provider for Summarizer {
 async fn the_summary_written_ahead_is_used_when_the_threshold_is_reached() {
     use cove::engine::agent::CompactMode;
     assert_eq!(
-        summary_written_ahead(false).await,
+        summary_written_ahead(false, true).await,
         [CompactMode::Standalone]
     );
     // A task request sent just now: the summary continues on its cache.
     assert_eq!(
-        summary_written_ahead(true).await,
+        summary_written_ahead(true, true).await,
         [CompactMode::Continuation]
     );
 }
 
-async fn summary_written_ahead(cached: bool) -> Vec<cove::engine::agent::CompactMode> {
+#[tokio::test]
+async fn without_compacting_ahead_the_summary_is_written_once_at_the_threshold() {
+    // A local server (0100): nothing is written in the background; the one summary
+    // comes at the threshold, right after a task request, so on its cache.
+    use cove::engine::agent::CompactMode;
+    assert_eq!(
+        summary_written_ahead(false, false).await,
+        [CompactMode::Continuation]
+    );
+}
+
+async fn summary_written_ahead(
+    cached: bool,
+    compact_ahead: bool,
+) -> Vec<cove::engine::agent::CompactMode> {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let store = Store::open(data.path()).unwrap();
@@ -1033,7 +1047,8 @@ async fn summary_written_ahead(cached: bool) -> Vec<cove::engine::agent::Compact
     )
     .unwrap()
     .with_context_tokens(budget)
-    .unwrap();
+    .unwrap()
+    .with_compact_ahead(compact_ahead);
     let (tx, mut rx) = mpsc::channel(256);
     let notices = tokio::spawn(async move {
         let mut notices = Vec::new();
@@ -1058,8 +1073,9 @@ async fn summary_written_ahead(cached: bool) -> Vec<cove::engine::agent::Compact
     let summaries = provider.summaries.lock().unwrap().clone();
     assert_eq!(summaries.len(), 1, "no second summary");
     assert_eq!(session.compactions, 1);
-    assert!(
+    assert_eq!(
         notices.iter().any(|text| text.contains("提前在后台")),
+        compact_ahead,
         "{notices:?}"
     );
     // The last request carries the summary and, verbatim, what came after it.
@@ -1527,6 +1543,69 @@ async fn automatic_compaction_continues_and_retries_standalone_once_when_that_fa
     assert_eq!(compaction_mode(&requests[3]), None);
     let text = serde_json::to_string(&requests[3].messages).unwrap();
     assert!(text.contains("Standalone summary") && text.contains("another task"));
+}
+
+/// 0097: a thinking model spent the summary's 8192 tokens on thinking and the task
+/// stopped overnight; an automatic compaction asks again with the task's output cap.
+#[tokio::test]
+async fn automatic_compaction_retries_a_truncated_summary_with_the_task_output_cap() {
+    use cove::engine::agent::{CompactMode, compaction_mode};
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let (_, tools) = setup(root.path(), &store);
+    let mut session = session(root.path());
+    long_history(&mut session);
+    let mut truncated = cached(vec![Block::Text("partial summary".into())], 0);
+    truncated.complete = false;
+    let provider = Fake::new(vec![
+        cached(vec![Block::Text("Task finished".into())], 0),
+        // The continuation answers with a tool call: no summary.
+        cached(
+            vec![Block::ToolUse {
+                id: "x1".into(),
+                name: "read".into(),
+                input: json!({"path":"file"}),
+                extra: None,
+            }],
+            9_000,
+        ),
+        truncated,
+        cached(vec![Block::Text("Wider summary".into())], 0),
+        cached(vec![Block::Text("Second task finished".into())], 0),
+    ]);
+    let mut agent = agent(provider.clone(), tools, 5);
+    agent.limits_mut().max_output_tokens = 16_384;
+    after_a_task(&agent, &mut session, &store).await;
+    let tokens = cove::engine::context::tokens(&session.messages) + 10;
+    agent.set_context_tokens(tokens + 400).unwrap();
+    let (tx, notices) = notices();
+    agent
+        .run_in(
+            &mut session,
+            Some("another task".into()),
+            &store,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let notices = notices.await.unwrap();
+    assert_eq!(session.compactions, 1);
+    assert!(
+        notices
+            .iter()
+            .any(|text| text.contains("改用任务的输出上限 16384 tokens 重试一次")),
+        "{notices:?}"
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert_eq!(compaction_mode(&requests[2]), Some(CompactMode::Standalone));
+    assert_eq!(requests[2].max_output_tokens, 8192);
+    assert_eq!(compaction_mode(&requests[3]), Some(CompactMode::Standalone));
+    assert_eq!(requests[3].max_output_tokens, 16_384);
+    let text = serde_json::to_string(&requests[4].messages).unwrap();
+    assert!(text.contains("Wider summary") && text.contains("another task"));
 }
 
 #[test]

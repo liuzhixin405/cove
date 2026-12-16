@@ -849,6 +849,58 @@ async fn startup_and_continue_choose_the_latest_task_after_multiple_restarts() {
     assert!(!messages.contains("older detailed task"), "{messages}");
 }
 
+/// 0097: a task stopped because its conversation could no longer be compacted; `/new`
+/// then "继续" led back to it and failed the same way, over and over.
+#[tokio::test]
+async fn a_new_session_does_not_go_back_to_a_task_that_cannot_be_compacted() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (url, first) =
+        mock_server(vec![openai(json!({"content":"stuck work done"}), "stop")]).await;
+    repl(
+        cli(root.path(), data.path(), &url),
+        "optimize the game\n/exit\n",
+    )
+    .await;
+    first.await.unwrap();
+    let store = cove::session::Store::open(data.path()).unwrap();
+    let (sessions, _) = store.list_lenient();
+    let stuck = sessions
+        .iter()
+        .find(|session| session.display_title() == "optimize the game")
+        .unwrap();
+    let path = data
+        .path()
+        .join("sessions")
+        .join(format!("{}.json", stuck.id));
+    let mut snapshot: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    snapshot["state"] =
+        json!({"Interrupted": "已达上限：最近一轮对话太大，无法压缩；请输入 /new 开启新会话"});
+    std::fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+    // "继续" explains and sends nothing.
+    let (url, none) = mock_server(Vec::new()).await;
+    let (stdout, _) = repl(cli(root.path(), data.path(), &url), "继续\n/exit\n").await;
+    assert!(
+        stdout.contains("因上下文无法压缩而中断，回到它会同样失败") && stdout.contains("/resume 1"),
+        "{stdout}"
+    );
+    assert!(none.await.unwrap().is_empty());
+
+    // The retyped request starts over in the new session.
+    let (url, fresh) = mock_server(vec![openai(json!({"content":"fresh start"}), "stop")]).await;
+    let (stdout, _) = repl(
+        cli(root.path(), data.path(), &url),
+        "optimize the game\n/exit\n",
+    )
+    .await;
+    assert!(stdout.contains("在这个新会话里从头开始"), "{stdout}");
+    let requests = fresh.await.unwrap();
+    let messages = requests[0]["messages"].to_string();
+    assert!(messages.contains("optimize the game"), "{messages}");
+    assert!(!messages.contains("stuck work done"), "{messages}");
+}
+
 #[tokio::test]
 async fn startup_shows_the_latest_task_in_a_multi_task_session() {
     let root = tempfile::tempdir().unwrap();

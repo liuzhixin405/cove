@@ -1015,9 +1015,9 @@ mod tests {
     }
 
     #[test]
-    fn review_scripts_need_approval_in_auto_mode() {
-        // Why trusted review commands run without asking: auto mode would refuse them
-        // with nobody to ask (`-p`), and the loop would never run.
+    fn review_scripts_are_not_auto_approvable() {
+        // Why trusted review commands run without asking: default mode would ask, and
+        // with nobody to ask (`-p`) refuse them, so the loop would never run.
         use crate::safety::permission::classify::auto_approvable;
         for command in [
             "bash eng/ai-review-local.sh --uncommitted",

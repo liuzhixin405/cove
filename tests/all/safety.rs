@@ -142,7 +142,7 @@ async fn catastrophic_commands_are_refused_even_in_bypass_mode() {
 }
 
 #[tokio::test]
-async fn auto_mode_without_a_terminal_refuses_the_call_and_the_task_goes_on() {
+async fn default_mode_without_a_terminal_refuses_the_call_and_the_task_goes_on() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let (url, server) = mock_server(vec![
@@ -151,7 +151,7 @@ async fn auto_mode_without_a_terminal_refuses_the_call_and_the_task_goes_on() {
         text("Wrote a.txt; creating b.txt needs your approval, run: echo x > b.txt"),
     ])
     .await;
-    let output = cli(root.path(), data.path(), &url, "auto")
+    let output = cli(root.path(), data.path(), &url, "default")
         .args(["-p", "write"])
         .launch()
         .await
@@ -207,7 +207,7 @@ async fn after_a_refusal_a_script_the_task_wrote_is_not_run_either() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let (url, server) = mock_server(sequence(false)).await;
-    let output = cli(root.path(), data.path(), &url, "auto")
+    let output = cli(root.path(), data.path(), &url, "default")
         .args(["-p", "run a script"])
         .launch()
         .await
@@ -224,7 +224,7 @@ async fn after_a_refusal_a_script_the_task_wrote_is_not_run_either() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let (url, server) = mock_server(sequence(true)).await;
-    let output = cli(root.path(), data.path(), &url, "auto")
+    let output = cli(root.path(), data.path(), &url, "default")
         .args(["-p", "install pytest"])
         .launch()
         .await
@@ -252,25 +252,18 @@ async fn after_a_refusal_a_script_the_task_wrote_is_not_run_either() {
 }
 
 #[tokio::test]
-async fn inline_code_runs_in_auto_until_something_is_refused() {
+async fn inline_code_runs_in_auto_and_asks_in_default() {
     // `python -c` runs like a script the task wrote.
     let inline = format!(r#"{} -c "open('ran.txt', 'w').write('ran')""#, python());
-    let sequence = |refuse_first: bool| {
-        let mut responses = Vec::new();
-        if refuse_first {
-            responses.push(tool(
-                "pip",
-                "shell",
-                json!({"command":"python -m pip install cove-0043-no-such-package"}),
-            ));
-        }
-        responses.push(tool("run", "shell", json!({"command":inline})));
-        responses.push(text("Done."));
-        responses
+    let sequence = || {
+        vec![
+            tool("run", "shell", json!({"command":inline})),
+            text("Done."),
+        ]
     };
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let (url, server) = mock_server(sequence(false)).await;
+    let (url, server) = mock_server(sequence()).await;
     let output = cli(root.path(), data.path(), &url, "auto")
         .args(["-p", "check a value"])
         .launch()
@@ -281,25 +274,25 @@ async fn inline_code_runs_in_auto_until_something_is_refused() {
     assert_eq!(requests.len(), 2, "{stderr}");
     assert!(root.path().join("ran.txt").exists(), "{stderr}");
     assert!(!stderr.contains("未执行"), "{stderr}");
+    // The task's first message told the model nobody will answer (0099).
+    assert!(requests[0].to_string().contains("[auto mode]"));
 
+    // Default asks first; with no terminal to ask, the code does not run.
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let (url, server) = mock_server(sequence(true)).await;
-    let output = cli(root.path(), data.path(), &url, "auto")
-        .args(["-p", "install a package"])
+    let (url, server) = mock_server(sequence()).await;
+    let output = cli(root.path(), data.path(), &url, "default")
+        .args(["-p", "check a value"])
         .launch()
         .await
         .unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
     let requests = server.await.unwrap();
-    assert_eq!(requests.len(), 3, "{stderr}");
-    // After the install was refused, the inline code is refused too and does not run.
+    assert_eq!(requests.len(), 2, "{stderr}");
     assert!(!root.path().join("ran.txt").exists(), "{stderr}");
-    let refused = tool_result(&requests[2]);
-    assert!(
-        refused.contains("nobody can be asked") && refused.contains("内联代码绕过"),
-        "{refused}"
-    );
+    let refused = tool_result(&requests[1]);
+    assert!(refused.contains("nobody can be asked"), "{refused}");
+    assert!(!requests[0].to_string().contains("[auto mode]"));
 }
 
 #[tokio::test]

@@ -122,7 +122,16 @@ impl WithCommitGate {
         }
         let Ok(diff) = git(
             &self.root,
-            &["diff", "--cached", "--no-color", "--no-ext-diff"],
+            &[
+                "diff",
+                "--cached",
+                "--no-color",
+                "--no-ext-diff",
+                // The review splits the diff by its `a/`, `b/` headers: the user's
+                // `diff.noprefix`, `diff.mnemonicPrefix` and the like must not change them.
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+            ],
         )
         .await
         else {
@@ -134,7 +143,9 @@ impl WithCommitGate {
         }
         self.say(&format!("[提交前审查] 正在{}…", review.describe()))
             .await;
-        let (verdict, advisory) = review.review_detailed(&request, &diff, cancel).await;
+        let (verdict, advisory) = review
+            .review_detailed(&request, &diff, self.progress.as_deref(), cancel)
+            .await;
         match &verdict {
             Verdict::Skipped(reason) => {
                 self.say(&format!("[提交前审查] 没有完成，已跳过：{reason}"))
@@ -682,6 +693,9 @@ mod tests {
                         prices: None,
                         context_tokens: 100_000,
                         project_context: None,
+                        time_limit: crate::safety::gates::review::REVIEW_TIME_LIMIT,
+                        heartbeat: crate::safety::gates::review::REVIEW_HEARTBEAT,
+                        compact_ahead: true,
                     },
                     ledger: Default::default(),
                     rules: None,
@@ -934,25 +948,106 @@ mod tests {
         provider: Arc<dyn crate::domain::Provider>,
         tools: Arc<dyn ToolExecutor>,
     ) -> Arc<CommitReview> {
-        use crate::safety::gates::review::{ReviewSettings, Reviewer};
+        builtin_review_with(provider, tools, review_settings())
+    }
+
+    fn review_settings() -> crate::safety::gates::review::ReviewSettings {
+        crate::safety::gates::review::ReviewSettings {
+            max_turns: 3,
+            max_output_tokens: 1000,
+            prices: None,
+            context_tokens: 100_000,
+            project_context: None,
+            time_limit: crate::safety::gates::review::REVIEW_TIME_LIMIT,
+            heartbeat: crate::safety::gates::review::REVIEW_HEARTBEAT,
+            compact_ahead: true,
+        }
+    }
+
+    fn builtin_review_with(
+        provider: Arc<dyn crate::domain::Provider>,
+        tools: Arc<dyn ToolExecutor>,
+        settings: crate::safety::gates::review::ReviewSettings,
+    ) -> Arc<CommitReview> {
+        use crate::safety::gates::review::Reviewer;
         Arc::new(CommitReview::Builtin {
             mode: crate::safety::gates::Switch::On,
             block: crate::safety::gates::review_command::Severity::High,
             reviewer: Reviewer {
                 provider,
                 tools,
-                settings: ReviewSettings {
-                    max_turns: 3,
-                    max_output_tokens: 1000,
-                    prices: None,
-                    context_tokens: 100_000,
-                    project_context: None,
-                },
+                settings,
                 ledger: Default::default(),
                 rules: None,
                 instructions: None,
             },
         })
+    }
+
+    #[tokio::test]
+    async fn a_review_past_its_time_limit_is_stopped_and_the_commit_goes_through() {
+        let (_dir, root) = staged_repo();
+        let tools: Arc<dyn ToolExecutor> =
+            Arc::new(crate::tools::LocalTools::new(root.clone(), bypass()).unwrap());
+        std::fs::create_dir_all(root.join(".local")).unwrap();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hanging = Arc::new(Hanging {
+            started: root.join(".local/review.started"),
+            cancelled: cancelled.clone(),
+        });
+        let settings = crate::safety::gates::review::ReviewSettings {
+            time_limit: Duration::from_secs(1),
+            heartbeat: Duration::from_millis(300),
+            ..review_settings()
+        };
+        let progress = Arc::new(Progress::default());
+        let (lines, mut receiver) = tokio::sync::mpsc::channel(64);
+        progress.attach(Some(lines));
+        let gate = WithCommitGate::new(
+            tools.clone(),
+            None,
+            Some(builtin_review_with(hanging, tools.clone(), settings)),
+            root.clone(),
+        )
+        .with_progress(progress.clone());
+        let committed =
+            tokio::time::timeout(Duration::from_secs(60), shell(&gate, "git commit -m x"))
+                .await
+                .expect("the time limit stops the review");
+        progress.attach(None);
+        drop(gate);
+        let mut shown = Vec::new();
+        while let Some(event) = receiver.recv().await {
+            if let crate::domain::Event::Notice(line) | crate::domain::Event::Output { line, .. } =
+                event
+            {
+                shown.push(line);
+            }
+        }
+        assert!(
+            !committed.content.contains("[pre-commit gate]"),
+            "{}",
+            committed.content
+        );
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            shown
+                .iter()
+                .any(|line| line.starts_with("[提交前审查] 仍在审查：已 0 秒，0 次模型调用")),
+            "{shown:?}"
+        );
+        assert!(
+            shown.iter().any(
+                |line| line == "[提交前审查] 没有完成，已跳过：审查超过 1 秒仍没有结论，已停止"
+            ),
+            "{shown:?}"
+        );
+        let log = std::process::Command::new("git")
+            .args(["log", "--oneline"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&log.stdout).lines().count(), 1);
     }
 
     #[tokio::test]

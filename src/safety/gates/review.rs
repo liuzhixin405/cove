@@ -17,10 +17,12 @@ use std::{
     collections::BTreeSet,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::Duration,
 };
 
 use futures_util::future::BoxFuture;
 use serde_json::Value;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -28,8 +30,8 @@ use super::{
     review_command::{self, CommandReview, Finding, Point, Severity},
 };
 use crate::{
-    domain::{Progress, Provider, Result},
-    engine::agent::{Agent, Ledger, Limits},
+    domain::{Event, Progress, Provider, Result},
+    engine::agent::{Agent, Ledger, Limits, TaskReport},
     engine::turn::TurnHook,
     session::Session,
     session::workspace::Workspace,
@@ -47,6 +49,9 @@ pub const MAX_INSTRUCTIONS: usize = 16 * 1024;
 /// Model calls a built-in review may make.
 pub const MAX_TURNS: u32 = 60;
 
+/// The prefix of the pre-commit review's lines.
+pub const COMMIT_LABEL: &str = "[提交前审查]";
+
 const CRITERIA: &str = "Look for real defects: wrong logic, unhandled errors or edge cases, callers or tests the change breaks, security problems. \
 The project's instruction files (\"Project instructions\" in your system prompt) are this repository's rules: a change that breaks one of them is a finding even when it looks like style; quote the rule it breaks. \
 Do not comment on style or naming that no project rule covers. \
@@ -62,7 +67,22 @@ pub struct ReviewSettings {
     pub prices: Option<(f64, f64)>,
     pub context_tokens: usize,
     pub project_context: Option<String>,
+    /// How long a review may run before it is stopped and skipped
+    /// ([`REVIEW_TIME_LIMIT`]).
+    pub time_limit: Duration,
+    /// How often a running review says it is still at work ([`REVIEW_HEARTBEAT`]).
+    pub heartbeat: Duration,
+    /// Whether the reviewer may write its compaction summary in the background
+    /// (`Agent::with_compact_ahead`).
+    pub compact_ahead: bool,
 }
+
+/// How long a built-in review may run: as long as a review command may by default
+/// (`review_timeout_seconds`). A small local model can go round reading and
+/// compacting for hours without a verdict (0100).
+pub const REVIEW_TIME_LIMIT: Duration = Duration::from_secs(review_command::DEFAULT_TIMEOUT);
+/// How often a running built-in review shows a line, so a long one does not look hung.
+pub const REVIEW_HEARTBEAT: Duration = Duration::from_secs(120);
 
 /// The read-only sub-agent that reviews a diff.
 pub struct Reviewer {
@@ -160,7 +180,16 @@ impl Reviewer {
         Some((crate::paths::display(path), text))
     }
 
-    pub async fn review(&self, task: String, cancel: CancellationToken) -> Verdict {
+    /// Reviews with the read-only sub-agent. `progress` gets a line every
+    /// `heartbeat` starting with `label`; a review past `time_limit` is cancelled,
+    /// awaited (its spend is still counted) and skipped.
+    pub async fn review(
+        &self,
+        task: String,
+        progress: Option<&Progress>,
+        label: &str,
+        cancel: CancellationToken,
+    ) -> Verdict {
         let agent = Agent::new(
             self.provider.clone(),
             self.tools.clone(),
@@ -178,14 +207,22 @@ impl Reviewer {
         let agent = agent
             .with_project_context(self.settings.project_context.clone())
             .with_instructions(Some("You are a read-only code reviewer. You cannot edit files or run commands. Report only real findings, with file and line.".into()))
-            .with_long_cache(false);
+            .with_long_cache(false)
+            .with_compact_ahead(self.settings.compact_ahead);
         let task = with_rules(task, self.rules.as_ref().and_then(|rules| rules.current()));
         let task = match self.instructions() {
             Some((name, text)) => with_instructions(task, &name, Some(&text)),
             None => task,
         };
-        let (result, spent, text) = agent.run_detached(task, cancel).await;
-        self.ledger.record(&spent);
+        let (result, timed_out, text) = self
+            .run_watched(&agent, task, progress, label, cancel)
+            .await;
+        if timed_out {
+            return Verdict::Skipped(format!(
+                "审查超过 {}仍没有结论，已停止",
+                duration_text(self.settings.time_limit)
+            ));
+        }
         if let Err(err) = result {
             return Verdict::Skipped(format!("审查子 Agent 没有完成：{err}"));
         }
@@ -196,6 +233,85 @@ impl Reviewer {
             Verdict::Issues(builtin_findings(text))
         }
     }
+
+    /// Runs the review agent under the time limit, showing a line every heartbeat.
+    /// Returns its result, whether the time limit stopped it, and its final text;
+    /// its spend is recorded either way.
+    async fn run_watched(
+        &self,
+        agent: &Agent,
+        task: String,
+        progress: Option<&Progress>,
+        label: &str,
+        cancel: CancellationToken,
+    ) -> (Result<TaskReport>, bool, String) {
+        let run_cancel = cancel.child_token();
+        let (events, mut receiver) = mpsc::channel(64);
+        let run = agent.run_detached_events(task, run_cancel.clone(), events);
+        tokio::pin!(run);
+        let started = tokio::time::Instant::now();
+        let deadline = tokio::time::sleep(self.settings.time_limit);
+        tokio::pin!(deadline);
+        let mut heartbeat =
+            tokio::time::interval_at(started + self.settings.heartbeat, self.settings.heartbeat);
+        let mut model_calls = 0_u32;
+        let mut latest_tool: Option<String> = None;
+        let mut timed_out = false;
+        let (result, spent, text) = loop {
+            tokio::select! {
+                finished = &mut run => break finished,
+                Some(event) = receiver.recv() => match event {
+                    Event::Usage { .. } => model_calls += 1,
+                    Event::ToolStarted { name, input } => {
+                        let argument = crate::engine::progress::main_argument(&input);
+                        latest_tool = Some(format!("{name} {}", crate::text::short(&argument, 60)));
+                    }
+                    _ => {}
+                },
+                _ = heartbeat.tick() => {
+                    if let Some(progress) = progress {
+                        // A notice: shown even when live tool output is off.
+                        progress.notice(still_reviewing(label, started.elapsed(), model_calls, latest_tool.as_deref())).await;
+                    }
+                }
+                () = &mut deadline, if !timed_out => {
+                    // Cancelled, then awaited: a dropped run would spend unrecorded.
+                    timed_out = true;
+                    run_cancel.cancel();
+                }
+            }
+        };
+        self.ledger.record(&spent);
+        // The user's cancel is not the time limit, even when both came.
+        (result, timed_out && !cancel.is_cancelled(), text)
+    }
+}
+
+/// A duration for the user: whole minutes from a minute on, else seconds.
+fn duration_text(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 60 {
+        format!("{} 分钟", seconds / 60)
+    } else {
+        format!("{seconds} 秒")
+    }
+}
+
+/// The heartbeat line of a running built-in review.
+fn still_reviewing(
+    label: &str,
+    elapsed: Duration,
+    model_calls: u32,
+    latest_tool: Option<&str>,
+) -> String {
+    let mut line = format!(
+        "{label} 仍在审查：已 {}，{model_calls} 次模型调用",
+        duration_text(elapsed)
+    );
+    if let Some(tool) = latest_tool {
+        line.push_str(&format!("，最近 {}", crate::text::visible(tool)));
+    }
+    line
 }
 
 /// The review before a commit, shared by the pre-commit gate and `/commit`.
@@ -214,7 +330,7 @@ impl CommitReview {
     /// Whether this staged diff is reviewed.
     pub fn wanted(&self, diff: &str) -> bool {
         match self {
-            Self::Builtin { mode, .. } => wanted(*mode, changed_lines(diff)),
+            Self::Builtin { mode, .. } => wanted(*mode, reviewed_lines(diff)),
             Self::Project(_) => changed_lines(diff) > 0,
         }
     }
@@ -246,8 +362,17 @@ impl CommitReview {
     }
 
     /// The verdict on the staged change; `Issues` holds only what blocks the commit.
-    pub async fn review(&self, request: &str, diff: &str, cancel: CancellationToken) -> Verdict {
-        self.review_detailed(request, diff, cancel).await.0
+    /// `progress` gets the built-in review's heartbeat lines.
+    pub async fn review(
+        &self,
+        request: &str,
+        diff: &str,
+        progress: Option<&Progress>,
+        cancel: CancellationToken,
+    ) -> Verdict {
+        self.review_detailed(request, diff, progress, cancel)
+            .await
+            .0
     }
 
     /// Like [`Self::review`], additionally returning the count of non-blocking advisory findings.
@@ -255,12 +380,16 @@ impl CommitReview {
         &self,
         request: &str,
         diff: &str,
+        progress: Option<&Progress>,
         cancel: CancellationToken,
     ) -> (Verdict, usize) {
         match self {
             Self::Builtin {
                 block, reviewer, ..
-            } => match reviewer.review(commit_task(request, diff), cancel).await {
+            } => match reviewer
+                .review(commit_task(request, diff), progress, COMMIT_LABEL, cancel)
+                .await
+            {
                 Verdict::Issues(findings) => {
                     let total = findings.len();
                     let blocking: Vec<Finding> = findings
@@ -353,12 +482,16 @@ pub fn changed_lines(diff: &str) -> usize {
     count
 }
 
+/// Changed lines the built-in reviewer reads: those outside third-party, generated
+/// and binary files (`review_diff`).
+pub fn reviewed_lines(diff: &str) -> usize {
+    changed_lines(&super::review_diff::reviewable(diff, usize::MAX).text)
+}
+
+/// The diff for the built-in reviewer: without third-party, generated and binary
+/// files, cut to [`MAX_DIFF`], with notes on what it leaves out.
 fn clipped_diff(diff: &str) -> String {
-    crate::text::clip(
-        diff,
-        MAX_DIFF,
-        "\n... [diff truncated; read the files for the rest]",
-    )
+    super::review_diff::reviewable(diff, MAX_DIFF).for_prompt()
 }
 
 /// Self-review of a task's diff; `callers` is the change impact's list.
@@ -660,7 +793,7 @@ impl DoneReview {
         let (verdict, max_rounds, block) = match &self.reviewer {
             DoneReviewer::Builtin { mode, reviewer } => {
                 let diff = self.workspace.diff()?;
-                let lines = changed_lines(&diff);
+                let lines = reviewed_lines(&diff);
                 if !wanted(*mode, lines) {
                     return Ok(ReviewStep::Quiet);
                 }
@@ -678,6 +811,8 @@ impl DoneReview {
                             &diff,
                             self.evidence.callers().as_deref(),
                         ) + &touched_checks(&touched),
+                        self.progress.as_deref(),
+                        label,
                         cancel.clone(),
                     )
                     .await;
@@ -866,6 +1001,45 @@ mod tests {
         assert!(!wanted(Switch::Auto, MIN_LINES - 1));
         assert!(wanted(Switch::Auto, MIN_LINES));
         assert!(!wanted(Switch::Off, 500));
+    }
+
+    #[test]
+    fn only_third_party_or_binary_changes_need_no_built_in_review() {
+        let vendored = format!(
+            "diff --git a/assets/vendor/x.js b/assets/vendor/x.js\n--- a/assets/vendor/x.js\n+++ b/assets/vendor/x.js\n@@ -0,0 +1,100 @@\n{}",
+            "+var x = 1;\n".repeat(100)
+        );
+        let binary = "diff --git a/m.glb b/m.glb\nnew file mode 100644\nBinary files /dev/null and b/m.glb differ\n";
+        assert_eq!(changed_lines(&vendored), 100);
+        assert_eq!(reviewed_lines(&format!("{vendored}{binary}")), 0);
+        assert!(!wanted(Switch::On, reviewed_lines(&vendored)));
+        let code = "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        assert_eq!(reviewed_lines(&format!("{vendored}{code}")), 2);
+        let prompt = commit_task("", &format!("{vendored}{code}"));
+        assert!(prompt.contains("+b"), "{prompt}");
+        assert!(!prompt.contains("var x = 1"), "{prompt}");
+        assert!(
+            prompt.contains("do not review or read them: assets/vendor/x.js"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_running_review_says_how_long_and_what_it_did_last() {
+        assert_eq!(
+            still_reviewing(
+                COMMIT_LABEL,
+                Duration::from_secs(185),
+                7,
+                Some("read js/world.js")
+            ),
+            "[提交前审查] 仍在审查：已 3 分钟，7 次模型调用，最近 read js/world.js"
+        );
+        assert_eq!(
+            still_reviewing("[自审]", Duration::from_secs(20), 1, None),
+            "[自审] 仍在审查：已 20 秒，1 次模型调用"
+        );
+        assert_eq!(duration_text(REVIEW_TIME_LIMIT), "15 分钟");
     }
 
     #[test]
@@ -1259,14 +1433,18 @@ mod tests {
         assert!(matches!(fx.step(&review).await, ReviewStep::Concluded(_)));
         assert!(project.passed_now());
         assert_eq!(
-            commit.review("", "+x", CancellationToken::new()).await,
+            commit
+                .review("", "+x", None, CancellationToken::new())
+                .await,
             Verdict::Passed
         );
         assert_eq!(fx.runs().len(), 1);
         // A different content runs it, at the commit point; only blocking findings block.
         fx.edit("x = 3\n");
         fx.output(HIGH_A);
-        let Verdict::Issues(findings) = commit.review("", "+x", CancellationToken::new()).await
+        let Verdict::Issues(findings) = commit
+            .review("", "+x", None, CancellationToken::new())
+            .await
         else {
             panic!("expected issues");
         };
@@ -1275,7 +1453,9 @@ mod tests {
         assert!(fx.runs()[1].starts_with("commit 1"), "{:?}", fx.runs());
         // A changed review command blocks the commit instead of skipping it.
         std::fs::write(fx.root.join("review.py"), "print('NO_ISSUES')\n").unwrap();
-        let Verdict::Issues(findings) = commit.review("", "+x", CancellationToken::new()).await
+        let Verdict::Issues(findings) = commit
+            .review("", "+x", None, CancellationToken::new())
+            .await
         else {
             panic!("expected issues");
         };

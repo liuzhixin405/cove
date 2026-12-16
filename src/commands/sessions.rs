@@ -426,6 +426,28 @@ pub(crate) async fn intercept(app: &mut Application, line: &str) -> Option<Resul
             .map(|(index, session)| (index + 1, session))
     };
     let (number, session) = target?;
+    // Its conversation can no longer be compacted: resuming it fails at once again,
+    // the way `/new` and "继续" once led back to the same error (0097). A retyped
+    // request starts over here; "继续" has nothing to start, so it only explains.
+    if let State::Interrupted(reason) = &session.state
+        && crate::engine::context::cannot_compact(reason)
+    {
+        let title = latest_task_title(&session);
+        if continuing {
+            return Some(
+                say(&format!(
+                    "[resume] 任务 #{number}（{title}）因上下文无法压缩而中断，回到它会同样失败，所以没有回去；请直接描述接着要做的事，在这个新会话里从头开始（确实要回去，输入 /resume {number}）\n"
+                ))
+                .map(|()| false),
+            );
+        }
+        return match say(&format!(
+            "[resume] 这个请求就是任务 #{number}，但它因上下文无法压缩而中断，回去会同样失败；在这个新会话里从头开始\n"
+        )) {
+            Ok(()) => None,
+            Err(err) => Some(Err(err)),
+        };
+    }
     let note = if continuing {
         format!(
             "[resume] 回到任务 #{number}：{}\n",

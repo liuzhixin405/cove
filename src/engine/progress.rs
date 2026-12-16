@@ -134,7 +134,7 @@ fn digest(content: &str) -> u64 {
 
 /// The argument that says what a call is about, as written (paths keep their digits:
 /// `shot1.png` and `shot2.png` are different reads); the whole input otherwise.
-fn main_argument(input: &Value) -> String {
+pub(crate) fn main_argument(input: &Value) -> String {
     [
         "command", "path", "pattern", "query", "url", "prompt", "task",
     ]

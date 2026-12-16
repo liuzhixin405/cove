@@ -1,10 +1,12 @@
 //! Questions nobody may be there to answer.
 //!
-//! In `auto` and `bypass` the user lets the task run on its own, so a question that
-//! has a sensible default (an approval, a stalled task, the model's own question)
-//! takes that default once it has waited `ANSWER_TIMEOUT`, instead of holding the task
-//! until someone comes back. `default` and `plan` keep waiting: there the user means
-//! to decide.
+//! In `auto` the user has left the task alone: a question with a sensible default (an
+//! approval, a stalled task, the model's own question) takes it at once, without being
+//! shown, and every new task tells the model not to ask (`AutoNote`). In `bypass` the
+//! user lets the task run on its own but may be around: the question is shown and
+//! takes its default once it has waited (`APPROVAL_TIMEOUT` for approvals,
+//! `ANSWER_TIMEOUT` for the rest). `default` and `plan` keep waiting: there the user
+//! means to decide.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,15 +14,64 @@ use std::time::Duration;
 use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use crate::domain::{Error, Prompt, Result, UserInput};
+use crate::domain::{Error, Prompt, PromptKind, Result, UserInput};
+use crate::engine::turn::TurnHook;
 use crate::safety::permission::{Mode, ModeSource};
+use crate::session::Session;
 
-/// How long an unattended session waits for an answer before taking the default.
+/// How long an unattended session waits for an answer to a question (the model's
+/// own, a stalled task, a plan) before taking the default. Long enough for a reply
+/// that takes some reading: in the trace a quarter of the answers to the model's
+/// questions came after 3 minutes (0098).
 pub const ANSWER_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// How long an unattended session waits for an approval before refusing it. Shorter
+/// than `ANSWER_TIMEOUT`: refusing is the safe default, and the model goes on another
+/// way, so a long wait only holds the task (0098).
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(3 * 60);
+
+/// How long an unattended session waits for an answer to `kind` of prompt.
+fn timeout_for(kind: PromptKind) -> Duration {
+    match kind {
+        PromptKind::Approval => APPROVAL_TIMEOUT,
+        PromptKind::Line | PromptKind::Confirm => ANSWER_TIMEOUT,
+    }
+}
 
 /// Whether the mode means nobody needs to be at the terminal.
 pub fn unattended(mode: Mode) -> bool {
     matches!(mode, Mode::Auto | Mode::Bypass)
+}
+
+/// Whether the mode means nobody is at the terminal at all: every question with a
+/// default takes it at once, without being shown.
+pub fn asks_nobody(mode: Mode) -> bool {
+    mode == Mode::Auto
+}
+
+/// What a new task in `auto` tells the model. It overrides instructions and
+/// preferences that ask for a confirmation first: in a cove-lite task the model ended
+/// its turn on acceptance criteria to confirm and stood still until the user came back
+/// (0099).
+pub const AUTO_NOTE: &str = "[auto mode] The user has left this task to run on its own and will not answer: questions to the user (the question tool, a plan to approve) get no reply. Do not ask for confirmation, a choice or more information, and do not end your turn waiting for one, also where instructions or preferences say to confirm first. Choose the most reasonable option yourself, note the assumptions in the final summary, and keep going until the task is done. Approvals are not needed in this mode; what is still refused (blocked commands, deny rules) is refused for good: go another way.";
+
+/// Tells the model, at the start of each task the user left in `auto`, that nobody
+/// will answer it (`AUTO_NOTE`).
+pub struct AutoNote {
+    mode: ModeSource,
+}
+
+impl AutoNote {
+    pub fn new(mode: ModeSource) -> Self {
+        Self { mode }
+    }
+}
+
+impl TurnHook for AutoNote {
+    fn task_note<'a>(&'a self, _session: &'a Session) -> BoxFuture<'a, Option<String>> {
+        let note = asks_nobody((self.mode)()).then(|| AUTO_NOTE.to_owned());
+        Box::pin(async move { note })
+    }
 }
 
 /// The words for `timeout` in the notes: "10 分钟", or seconds below a minute.
@@ -37,7 +88,7 @@ pub fn wait_words(timeout: Duration) -> String {
 pub fn denied(description: &str) -> Error {
     Error::Denied(format!(
         "{description}；{}没有人回应，按拒绝处理。换一种不需要批准的做法继续；做不到的，在最后的总结里写明需要用户做什么",
-        wait_words(ANSWER_TIMEOUT)
+        wait_words(APPROVAL_TIMEOUT)
     ))
 }
 
@@ -51,12 +102,14 @@ fn with_fallback(text: &str, fallback: &str, timeout: Duration) -> String {
     }
 }
 
-/// The terminal's input, giving up on questions with a default when the session runs
-/// unattended (`unattended`) and nobody answered within `timeout`.
+/// The terminal's input, giving up on questions with a default: at once when nobody is
+/// there (`asks_nobody`), or when the session runs unattended (`unattended`) and nobody
+/// answered in time (`timeout_for`).
 pub struct Unattended {
     inner: Arc<dyn UserInput>,
     mode: ModeSource,
-    timeout: Duration,
+    /// One wait for every kind of prompt instead of `timeout_for`, for tests.
+    timeout_override: Option<Duration>,
 }
 
 impl Unattended {
@@ -64,13 +117,13 @@ impl Unattended {
         Self {
             inner,
             mode,
-            timeout: ANSWER_TIMEOUT,
+            timeout_override: None,
         }
     }
 
-    /// A shorter wait, for tests.
+    /// A shorter wait for every kind of prompt, for tests.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout_override = Some(timeout);
         self
     }
 }
@@ -95,8 +148,18 @@ impl UserInput for Unattended {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
+            if asks_nobody((self.mode)()) {
+                return if cancel.is_cancelled() {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(None)
+                };
+            }
+            let timeout = self
+                .timeout_override
+                .unwrap_or_else(|| timeout_for(prompt.kind));
             if unattended((self.mode)()) {
-                prompt.text = with_fallback(&prompt.text, &fallback, self.timeout);
+                prompt.text = with_fallback(&prompt.text, &fallback, timeout);
             }
             // Its own token, so that giving up withdraws the question from the
             // terminal the way a cancellation does.
@@ -113,7 +176,7 @@ impl UserInput for Unattended {
                         }
                         return answer.map(Some);
                     }
-                    () = tokio::time::sleep(self.timeout) => {
+                    () = tokio::time::sleep(timeout) => {
                         // The user may have switched modes while the question waited:
                         // only a session that is unattended now gives up.
                         if !unattended((self.mode)()) {
@@ -176,10 +239,64 @@ mod tests {
 
     const SHORT: Duration = Duration::from_millis(50);
 
+    #[test]
+    fn approvals_wait_three_minutes_and_other_questions_ten() {
+        assert_eq!(timeout_for(PromptKind::Approval), Duration::from_secs(180));
+        assert_eq!(timeout_for(PromptKind::Confirm), Duration::from_secs(600));
+        assert_eq!(timeout_for(PromptKind::Line), Duration::from_secs(600));
+        match denied("write x") {
+            Error::Denied(message) => assert!(message.contains("3 分钟没有人回应"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Answers at once; keeps the prompts it was shown.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    impl UserInput for Recorder {
+        fn answer(&self, prompt: String, _: CancellationToken) -> BoxFuture<'_, Result<String>> {
+            self.0.lock().unwrap().push(prompt);
+            Box::pin(async { Ok("y".to_owned()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unattended_session_names_the_wait_of_each_kind_of_prompt() {
+        let recorder = Arc::new(Recorder::default());
+        let mode = Arc::new(Mutex::new(Mode::Bypass));
+        let input = Unattended::new(recorder.clone(), source(&mode));
+        let approval =
+            Prompt::approval("需要批准\nwrite x\n是否允许？[y/N] ", vec!['y'], Vec::new());
+        input
+            .ask_or_fallback(approval, "按拒绝处理".into(), CancellationToken::new())
+            .await
+            .unwrap();
+        input
+            .ask_or_fallback(
+                Prompt::line("q"),
+                "让模型自行决定".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let shown = recorder.0.lock().unwrap().clone();
+        assert!(
+            shown[0].contains("（3 分钟内没有回答将按拒绝处理）"),
+            "{:?}",
+            shown[0]
+        );
+        assert!(
+            shown[1].contains("（10 分钟内没有回答将让模型自行决定）"),
+            "{:?}",
+            shown[1]
+        );
+    }
+
     #[tokio::test]
     async fn an_unattended_session_takes_the_default_when_nobody_answers() {
         let silent = Arc::new(Silent::default());
-        let mode = Arc::new(Mutex::new(Mode::Auto));
+        let mode = Arc::new(Mutex::new(Mode::Bypass));
         let input = Unattended::new(silent.clone(), source(&mode)).with_timeout(SHORT);
         let prompt = Prompt::approval("需要批准\nwrite x\n是否允许？[y/N] ", vec!['y'], Vec::new());
         let answer = input
@@ -193,13 +310,54 @@ mod tests {
             shown.ends_with("write x\n（0 秒内没有回答将按拒绝处理）\n是否允许？[y/N] "),
             "{shown:?}"
         );
+    }
 
-        *mode.lock().unwrap() = Mode::Bypass;
-        let answer = input
-            .ask_or_fallback(Prompt::line("q"), "x".into(), CancellationToken::new())
+    /// Auto: nobody is there, so the question is not even shown, and nothing waits.
+    #[tokio::test]
+    async fn auto_takes_the_default_at_once_without_showing_the_question() {
+        let recorder = Arc::new(Recorder::default());
+        let mode = Arc::new(Mutex::new(Mode::Auto));
+        // A wait far longer than the test may take: answering at once is the point.
+        let input = Unattended::new(recorder.clone(), source(&mode))
+            .with_timeout(Duration::from_secs(3600));
+        let approval =
+            Prompt::approval("需要批准\nwrite x\n是否允许？[y/N] ", vec!['y'], Vec::new());
+        for prompt in [approval, Prompt::line("q"), Prompt::confirm("ok?", &['y'])] {
+            let answer = tokio::time::timeout(
+                SHORT * 6,
+                input.ask_or_fallback(prompt, "x".into(), CancellationToken::new()),
+            )
             .await
+            .expect("auto waited for an answer")
             .unwrap();
-        assert_eq!(answer, None);
+            assert_eq!(answer, None);
+        }
+        assert!(recorder.0.lock().unwrap().is_empty());
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        assert!(matches!(
+            input
+                .ask_or_fallback(Prompt::line("q"), "x".into(), cancel)
+                .await,
+            Err(Error::Cancelled)
+        ));
+    }
+
+    #[tokio::test]
+    async fn only_auto_tells_the_model_nobody_will_answer() {
+        let session = Session::new(".".into(), "anthropic".into(), "m".into(), None);
+        for (mode, told) in [
+            (Mode::Auto, true),
+            (Mode::Bypass, false),
+            (Mode::Default, false),
+            (Mode::Plan, false),
+        ] {
+            let note = AutoNote::new(crate::safety::permission::fixed(mode))
+                .task_note(&session)
+                .await;
+            assert_eq!(note.is_some(), told, "{mode:?}");
+        }
+        assert!(AUTO_NOTE.contains("Do not ask for confirmation"));
     }
 
     #[tokio::test]
@@ -238,7 +396,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_answer_or_a_cancellation_comes_through_unchanged() {
-        let mode = Arc::new(Mutex::new(Mode::Auto));
+        let mode = Arc::new(Mutex::new(Mode::Bypass));
         let input = Unattended::new(Arc::new(Replies("y")), source(&mode)).with_timeout(SHORT);
         let answer = input
             .ask_or_fallback(Prompt::line("q"), "x".into(), CancellationToken::new())

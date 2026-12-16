@@ -348,6 +348,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     // must not move the task to another model or use up its one fallback.
     .with_bookkeeping_provider(metered(traced(router.background()), "session"))
     .with_stall_rounds(settings.stall_rounds)
+    .with_compact_ahead(settings.compact_ahead())
     .with_work_tree(sessions.snapshots.clone().map(
         |snapshots| -> Arc<dyn crate::engine::progress::WorkTree> {
             Arc::new(crate::session::snapshot::SnapshotTree(snapshots))
@@ -385,6 +386,9 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     .with_steer(remote.clone())
     .with_steer(Arc::new(crate::app::console::ConsoleSteer))
     .with_turn_hook(Arc::new(crate::app::console::GoalHook))
+    .with_turn_hook(Arc::new(crate::safety::unattended::AutoNote::new(
+        permissions.source(),
+    )))
     .with_turn_hook(Arc::new(crate::agents::background::NoticeHook::new(
         agents.clone(),
     )))

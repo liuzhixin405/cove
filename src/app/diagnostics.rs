@@ -286,7 +286,7 @@ pub const CODES: &[Code] = &[
         "E3002",
         "permission",
         "非交互模式无法询问授权",
-        "无人值守时用 --permission bypass，或在 policies.json 加 allow 规则；auto 仍会询问改文件、执行代码等命令",
+        "无人值守时用 --permission auto（全部放行，也不提问），或在 policies.json 加 allow 规则",
     ),
     code(
         "E3004",

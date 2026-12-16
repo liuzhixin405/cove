@@ -79,7 +79,7 @@ impl ApprovalQueue {
             pending: Mutex::default(),
             interactive,
             notify,
-            answer_timeout: crate::safety::unattended::ANSWER_TIMEOUT,
+            answer_timeout: crate::safety::unattended::APPROVAL_TIMEOUT,
         }
     }
 
@@ -214,7 +214,7 @@ impl Authorizer for BackgroundAuthorizer {
             );
             let decision = match (&base_decision, rule_dec) {
                 (Decision::Deny(_), _) => base_decision,
-                (_, _) if self.mode() == Mode::Bypass => base_decision,
+                (_, _) if self.mode().allows_everything() => base_decision,
                 (_, crate::safety::permission::policy::RuleDecision::Ask) => Decision::Ask,
                 (_, crate::safety::permission::policy::RuleDecision::Allow)
                     if self.mode() != Mode::Plan || matches!(effect, Effect::ReadOutside(_)) =>
@@ -235,9 +235,10 @@ impl Authorizer for BackgroundAuthorizer {
                 }
                 Decision::Ask if self.live.is_some() => {
                     let input = self.live.as_ref().expect("checked");
-                    let prompt = crate::domain::Prompt::confirm(
+                    let prompt = crate::domain::Prompt::approval(
                         format!("[{}] 批准 {description}？[y/N] ", self.agent),
-                        &['y'],
+                        vec!['y'],
+                        Vec::new(),
                     );
                     let answer = tokio::select! {
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
@@ -313,7 +314,7 @@ impl Authorizer for BackgroundAuthorizer {
 
     fn blocks_walk_entry(&self, effect: &Effect) -> bool {
         self.denied_by_policy(effect)
-            || (self.mode() != Mode::Bypass
+            || (!self.mode().allows_everything()
                 && matches!(effect, Effect::ReadPath(_) | Effect::ReadOutside(_))
                 && self.rule_decision(effect)
                     == crate::safety::permission::policy::RuleDecision::Ask)
@@ -1721,33 +1722,36 @@ mod tests {
         }
     }
 
-    /// A write outside the agent's tree: asks in default and auto.
+    /// A write outside the agent's tree: asks in default.
     fn outside() -> Effect {
         Effect::Write(std::env::temp_dir().join("outside.txt"))
     }
 
     #[tokio::test]
-    async fn a_queued_approval_nobody_takes_up_is_refused_when_the_session_is_unattended() {
+    async fn a_queued_approval_is_refused_once_the_session_turns_unattended() {
         let short = Duration::from_millis(50);
-        let mode = Arc::new(Mutex::new(Mode::Auto));
+        let mode = Arc::new(Mutex::new(Mode::Default));
         let queue = Arc::new(ApprovalQueue::new(true, Arc::default()).with_answer_timeout(short));
         let authorizer = authorizer_in(live(&mode), queue.clone());
-        match authorizer
-            .authorize(outside(), CancellationToken::new())
-            .await
-        {
+        let mut waiting = authorizer.authorize(outside(), CancellationToken::new());
+        assert!(
+            tokio::time::timeout(short * 6, &mut waiting).await.is_err(),
+            "default mode refused without asking the user"
+        );
+        *mode.lock().unwrap() = Mode::Bypass;
+        match waiting.await {
             Err(Error::Denied(message)) => assert!(message.contains("没有人回应"), "{message}"),
             other => panic!("{other:?}"),
         }
         // Off the queue: nobody is asked about it later.
         assert!(queue.take_all().is_empty());
-
-        *mode.lock().unwrap() = Mode::Default;
-        let waiting = authorizer.authorize(outside(), CancellationToken::new());
-        assert!(
-            tokio::time::timeout(short * 6, waiting).await.is_err(),
-            "default mode refused without asking the user"
-        );
+        // Auto asks nothing: the same write runs.
+        *mode.lock().unwrap() = Mode::Auto;
+        authorizer
+            .authorize(outside(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(queue.take_all().is_empty());
     }
 
     #[tokio::test]

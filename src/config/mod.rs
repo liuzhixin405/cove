@@ -826,6 +826,13 @@ impl Settings {
         })
     }
 
+    /// Whether compaction summaries may be written ahead in the background: not on a
+    /// local server, whose one GPU and shared KV cache make them queue with, or slow
+    /// down, the task's own requests (0100).
+    pub fn compact_ahead(&self) -> bool {
+        !crate::memory::extract::is_local(&self.base_url)
+    }
+
     /// True when the user pinned the context window via CLI or config (root or profile).
     pub fn window_configured(&self) -> bool {
         self.cli.context_window.is_some()

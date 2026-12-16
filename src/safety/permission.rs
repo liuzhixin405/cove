@@ -1,8 +1,8 @@
 //! Permission modes and the central authorizer.
 //!
 //! Order of a decision: catastrophic shell commands are blocked in every
-//! mode → deny rules → plan mode (only read-only effects) → bypass → allow/ask rules by
-//! priority → the mode's default. A headless "ask" is a denial with guidance.
+//! mode → deny rules → plan mode (only read-only effects) → bypass and auto → allow/ask
+//! rules by priority → the mode's default. A headless "ask" is a denial with guidance.
 
 pub mod classify;
 pub mod policy;
@@ -33,8 +33,8 @@ pub enum Mode {
     /// Read-only: file reading/search and read-only shell lines; everything else denied.
     #[value(alias = "readonly")]
     Plan,
-    /// Also allows the rest of the network, trusted extension processes, inline code and
-    /// deleting project files the snapshot before the call holds (`/undo` restores them).
+    /// For a task left alone: allows what `bypass` allows, and never asks the user
+    /// anything (every question takes its default at once, `safety::unattended`).
     Auto,
     /// Allows everything except deny rules and catastrophic commands; the default when
     /// neither `--permission` nor `permission_mode` is set.
@@ -65,6 +65,12 @@ impl Mode {
             "bypass" => Self::Bypass,
             _ => return None,
         })
+    }
+
+    /// Whether the mode allows every effect that no deny rule or block in every mode
+    /// stops, without asking: `bypass`, and `auto`, which also never asks anything else.
+    pub fn allows_everything(self) -> bool {
+        matches!(self, Self::Auto | Self::Bypass)
     }
 }
 
@@ -140,27 +146,6 @@ pub enum Decision {
 
 fn inside(roots: &[PathBuf], path: &Path) -> bool {
     roots.iter().any(|root| path.starts_with(root))
-}
-
-tokio::task_local! {
-    /// The shell command whose deletions the snapshot just taken before it can undo
-    ///; set by the snapshot wrapper around that one call.
-    static UNDOABLE: String;
-}
-
-/// Runs `call` (the shell call of `command`) knowing that every file `command` deletes
-/// is in the snapshot taken right before it, so `auto` lets the deletion run.
-pub async fn undoable<F: std::future::Future>(command: String, call: F) -> F::Output {
-    UNDOABLE.scope(command, call).await
-}
-
-/// Added to a refused deletion in `auto` without a terminal: which deletions run anyway.
-const UNDOABLE_HINT: &str = "auto 模式下只有这种删除不需要批准：用 rm（PowerShell 为 Remove-Item）删除写成字面路径的项目文件，不带 -r、通配符和变量，不用 git rm，不和会改东西的命令连用，并且文件在回滚点里（被 Git 忽略的文件、目录不在其中），删后可用 /undo 恢复";
-
-fn deletion_undoable(command: &str) -> bool {
-    UNDOABLE
-        .try_with(|undoable| undoable == command)
-        .unwrap_or(false)
 }
 
 /// The files the current task's file tools changed, and where the shell call being
@@ -327,18 +312,12 @@ fn runs_written(command: &str, dialect: Dialect) -> bool {
 pub const SCRIPT_HINT: &str = "本任务里已有操作被拒绝，运行本任务新建或修改的脚本、python -c 这类内联代码同样需要批准，不要用脚本绕过，也不要用内联代码绕过";
 
 /// Why a call the mode would allow asks: `refused` (something this task was refused)
-/// and it runs a script the task's file tools wrote, or, in
-/// `auto`, code written out on the line.
+/// and, in `default`, it runs a script the task's file tools wrote.
 fn script_after_refusal(mode: Mode, effect: &Effect, refused: bool, dialect: Dialect) -> bool {
     let Effect::Shell(command) = effect else {
         return false;
     };
-    refused
-        && match mode {
-            Mode::Default => runs_written(command, dialect),
-            Mode::Auto => runs_written(command, dialect) || risk::inline_only(command, dialect),
-            Mode::Plan | Mode::Bypass => false,
-        }
+    refused && mode == Mode::Default && runs_written(command, dialect)
 }
 
 /// Why plan mode refuses everything but reads; the only denial that is not a refusal.
@@ -359,45 +338,22 @@ pub fn mode_default(
     dialect: Dialect,
 ) -> Decision {
     match (mode, effect) {
-        (_, Effect::Read | Effect::ReadPath(_)) | (Mode::Bypass, _) => Decision::Allow,
+        (_, Effect::Read | Effect::ReadPath(_)) => Decision::Allow,
+        (mode, _) if mode.allows_everything() => Decision::Allow,
         (Mode::Plan, Effect::ReadOutside(_)) => Decision::Ask,
         (Mode::Plan, Effect::Shell(command)) if classify::read_only(command, dialect) => {
             Decision::Allow
         }
         (Mode::Plan, _) => Decision::Deny(PLAN_READS_ONLY.into()),
-        (Mode::Auto, Effect::Shell(command)) if classify::auto_approvable(command, dialect) => {
-            Decision::Allow
-        }
-        // Deleting files the snapshot before this call holds: `/undo` brings them back.
-        (Mode::Auto, Effect::Shell(command))
-            if deletion_undoable(command) && classify::deletes(command, dialect).is_some() =>
-        {
-            Decision::Allow
-        }
-        // Code written out on the line runs like a script would; after a refusal
-        // `script_after_refusal` asks first.
-        (Mode::Auto, Effect::Shell(command)) if risk::inline_only(command, dialect) => {
-            Decision::Allow
-        }
         // Only lines that change files, remote state or the system, or run code that
         // cannot be read first, ask; everything else runs.
-        (Mode::Default | Mode::Auto, Effect::Shell(command))
-            if risk::reasons(command, dialect).is_empty() =>
-        {
+        (Mode::Default, Effect::Shell(command)) if risk::reasons(command, dialect).is_empty() => {
             Decision::Allow
         }
         // Copilot-style default: editing inside the project needs no approval.
-        (Mode::Default | Mode::Auto, Effect::Write(path))
-            if roots.is_none_or(|roots| inside(roots, path)) =>
-        {
+        (Mode::Default, Effect::Write(path)) if roots.is_none_or(|roots| inside(roots, path)) => {
             Decision::Allow
         }
-        (Mode::Default | Mode::Auto, Effect::Network(request))
-            if request.starts_with("browser_upload") =>
-        {
-            Decision::Ask
-        }
-        (Mode::Auto, Effect::Network(_) | Effect::Process(_)) => Decision::Allow,
         (Mode::Default, Effect::Network(request)) if reads_web(request) => Decision::Allow,
         _ => Decision::Ask,
     }
@@ -449,7 +405,7 @@ fn dialect_of(effect: &Effect) -> Dialect {
 }
 
 impl Permissions {
-    /// `project` scopes remembered rules; `roots` are where `default`/`auto` allow writes.
+    /// `project` scopes remembered rules; `roots` are where `default` allows writes.
     pub fn new(
         mode: Mode,
         project: PathBuf,
@@ -682,15 +638,7 @@ impl Permissions {
             }
         }
         let Some(input) = &self.input else {
-            return Err(self.refuse_unattended(match &effect {
-                Effect::Shell(command)
-                    if self.mode() == Mode::Auto
-                        && classify::deletes_files(command, dialect_of(&effect)) =>
-                {
-                    format!("{description}；{UNDOABLE_HINT}")
-                }
-                _ => description,
-            }));
+            return Err(self.refuse_unattended(description));
         };
         // Choices in the manner of Claude Code and Codex: once, this session, always in
         // this project (naming what the rule will cover), or no with a reason.
@@ -919,7 +867,7 @@ pub fn decide_after(
     if policy::deny(rules, effect, project, dialect) {
         return Decision::Deny("denied by policy rule".into());
     }
-    if mode == Mode::Bypass {
+    if mode.allows_everything() {
         return mode_default(mode, effect, roots, dialect);
     }
     if mode == Mode::Plan {
@@ -1024,7 +972,7 @@ impl Authorizer for Permissions {
 
     fn blocks_walk_entry(&self, effect: &Effect) -> bool {
         self.is_denied(effect)
-            || (self.mode() != Mode::Bypass
+            || (!self.mode().allows_everything()
                 && matches!(effect, Effect::ReadPath(_) | Effect::ReadOutside(_))
                 && self.policy_rule_decision(effect) == policy::RuleDecision::Ask)
     }
@@ -1322,7 +1270,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_approval_nobody_answers_is_refused_in_auto_and_awaited_in_default() {
+    async fn auto_allows_what_default_asks_and_default_waits_for_the_answer() {
         let short = std::time::Duration::from_millis(50);
         let permissions = |mode: Mode| {
             let input = crate::safety::unattended::Unattended::new(Arc::new(Nobody), fixed(mode))
@@ -1331,12 +1279,10 @@ mod tests {
         };
         let outside = || Effect::Write("/q/a.txt".into());
         let auto = permissions(Mode::Auto);
-        match auto.authorize(outside(), CancellationToken::new()).await {
-            Err(Error::Denied(message)) => assert!(message.contains("没有人回应"), "{message}"),
-            other => panic!("{other:?}"),
-        }
-        // Refused like a "no": scripts the task writes next ask too.
-        assert!(auto.refused());
+        auto.authorize(outside(), CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(!auto.refused());
 
         let default = permissions(Mode::Default);
         let waiting = default.authorize(outside(), CancellationToken::new());
@@ -1539,15 +1485,67 @@ mod tests {
     }
 
     #[test]
-    fn uploading_files_to_a_page_asks_even_in_auto() {
+    fn uploading_files_to_a_page_asks_only_in_default() {
         let upload = || Effect::Network("browser_upload 上传 a.txt 到 https://example.com".into());
-        assert_eq!(decide_posix(Mode::Auto, upload()), Decision::Ask);
         assert_eq!(decide_posix(Mode::Default, upload()), Decision::Ask);
+        assert_eq!(decide_posix(Mode::Auto, upload()), Decision::Allow);
         assert_eq!(decide_posix(Mode::Bypass, upload()), Decision::Allow);
+    }
+
+    /// Auto lets a task left alone run everything bypass runs: the curl + node + rm line
+    /// that held a cove-lite task for an approval nobody gave (0099), writes outside
+    /// the project, reads outside it; blocks in every mode and deny rules still stop it,
+    /// and an ask rule asks nobody.
+    #[test]
+    fn auto_allows_what_bypass_allows() {
+        let shell = |c: &str| Effect::Shell(c.into());
+        let fetch_and_run = r#"curl -sL https://cdn.example.com/three.min.js -o three.min.js && node -e "require('./three.min.js')" && rm -f three.min.js"#;
+        for effect in [
+            shell(fetch_and_run),
+            shell("cargo install x"),
+            shell("git push origin main"),
+            Effect::Write("/etc/a".into()),
+            Effect::ReadOutside("/q/a.txt".into()),
+            Effect::Network("browser_upload 上传 a.txt 到 https://example.com".into()),
+            Effect::Process("mcp server x".into()),
+        ] {
+            assert_eq!(
+                decide_posix(Mode::Auto, effect.clone()),
+                decide_posix(Mode::Bypass, effect.clone()),
+                "{effect:?}"
+            );
+            assert_eq!(
+                decide_posix(Mode::Auto, effect.clone()),
+                Decision::Allow,
+                "{effect:?}"
+            );
+        }
         assert_eq!(
-            decide_posix(Mode::Auto, Effect::Network("browser click".into())),
-            Decision::Allow
+            decide_posix(Mode::Default, shell(fetch_and_run)),
+            Decision::Ask
         );
+        assert!(matches!(
+            decide_posix(Mode::Auto, shell("rm -rf ~")),
+            Decision::Deny(_)
+        ));
+        let rules: Vec<PolicyRule> = serde_json::from_value(serde_json::json!([
+            {"tool_pattern":"shell","action":"deny","command_prefix":"git push"},
+            {"tool_pattern":"shell","action":"ask","command_prefix":"rm"}
+        ]))
+        .unwrap();
+        let ruled = |c: &str| {
+            decide_after(
+                Mode::Auto,
+                &shell(c),
+                &rules,
+                Path::new("/p"),
+                None,
+                Dialect::Posix,
+                true,
+            )
+        };
+        assert!(matches!(ruled("git push"), Decision::Deny(_)));
+        assert_eq!(ruled("rm a.txt"), Decision::Allow);
     }
 
     #[test]
@@ -1579,7 +1577,7 @@ mod tests {
         );
         assert_eq!(
             decide_posix(Mode::Auto, shell("cargo install x")),
-            Decision::Ask
+            Decision::Allow
         );
         assert_eq!(
             decide_posix(Mode::Auto, Effect::Write("/p/a".into())),
@@ -1587,7 +1585,7 @@ mod tests {
         );
         assert_eq!(
             decide_posix(Mode::Auto, Effect::Write("/etc/a".into())),
-            Decision::Ask
+            Decision::Allow
         );
         // Default is the Copilot-style posture: project writes allowed, outside asks.
         assert_eq!(
@@ -1620,76 +1618,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_refused_deletion_in_auto_says_which_deletions_run() {
-        let unattended = |mode| async move {
-            let permissions = Permissions::new(mode, "/p".into(), vec!["/p".into()], None);
-            match permissions
-                .authorize(
-                    Effect::Shell("git rm config/a.ini".into()),
-                    CancellationToken::new(),
-                )
-                .await
-            {
-                Err(Error::Unattended(reason)) => reason,
-                other => panic!("{other:?}"),
-            }
-        };
-        assert!(unattended(Mode::Auto).await.contains("/undo"));
-        assert!(!unattended(Mode::Default).await.contains("/undo"));
-    }
-
-    #[tokio::test]
-    async fn auto_deletes_only_what_the_snapshot_before_the_call_holds() {
-        let shell = |c: &str| Effect::Shell(c.into());
-        // Without a snapshot vouching for this very call, a deletion asks.
-        assert_eq!(decide_posix(Mode::Auto, shell("rm a.txt")), Decision::Ask);
-        undoable("rm a.txt".into(), async {
-            assert_eq!(decide_posix(Mode::Auto, shell("rm a.txt")), Decision::Allow);
-            // Another command than the one the snapshot was taken for.
-            assert_eq!(decide_posix(Mode::Auto, shell("rm b.txt")), Decision::Ask);
-            assert_eq!(
-                decide_posix(Mode::Default, shell("rm a.txt")),
-                Decision::Ask
-            );
-            assert!(matches!(
-                decide_posix(Mode::Plan, shell("rm a.txt")),
-                Decision::Deny(_)
-            ));
-        })
-        .await;
-        // Only plain deletions: a vouched-for line that does more still asks.
-        undoable("rm a.txt && curl x".into(), async {
-            assert_eq!(
-                decide_posix(Mode::Auto, shell("rm a.txt && curl x")),
-                Decision::Ask
-            );
-        })
-        .await;
-        // An ask rule wins over the mode's default.
-        let rules: Vec<PolicyRule> = serde_json::from_value(serde_json::json!([
-            {"tool_pattern":"shell","action":"ask","command_prefix":"rm"}
-        ]))
-        .unwrap();
-        undoable("rm a.txt".into(), async {
-            assert_eq!(
-                decide(
-                    Mode::Auto,
-                    &shell("rm a.txt"),
-                    &rules,
-                    Path::new("/p"),
-                    Some(&[PathBuf::from("/p")]),
-                    Dialect::Posix,
-                ),
-                Decision::Ask
-            );
-        })
-        .await;
-    }
-
-    #[tokio::test]
     async fn after_a_refusal_scripts_the_task_wrote_ask_until_the_next_task() {
         let root = std::env::temp_dir().join("cove-0038");
-        let permissions = Permissions::new(Mode::Auto, root.clone(), vec![root.clone()], None);
+        let permissions = Permissions::new(Mode::Default, root.clone(), vec![root.clone()], None);
         let changed = [PathBuf::from("_install.py"), PathBuf::from("sub/gen.py")];
         let run = |command: &str| {
             let effect = Effect::Shell(command.into());
@@ -1811,8 +1742,8 @@ mod tests {
             {"tool_pattern":"shell","action":"allow","command_prefix":"python _install.py"}
         ]))
         .unwrap();
-        let ruled =
-            Permissions::new(Mode::Auto, root.clone(), vec![root.clone()], None).with_rules(rules);
+        let ruled = Permissions::new(Mode::Default, root.clone(), vec![root.clone()], None)
+            .with_rules(rules);
         ruled.note_refusal();
         let effect = Effect::Shell("python _install.py".into());
         assert_eq!(
@@ -1832,7 +1763,7 @@ mod tests {
         ));
         let root = std::env::temp_dir().join("cove-0038");
         let permissions = Permissions::new(
-            Mode::Auto,
+            Mode::Default,
             root.clone(),
             vec![root.clone()],
             Some(input.clone()),
@@ -1912,9 +1843,10 @@ mod tests {
         assert!(permissions.exit_plan(PlanOrigin::Model).is_err());
     }
 
-    /// Inline code is in the command line like a script's text.
+    /// Inline code is in the command line like a script's text: `default` asks before
+    /// running it, `auto` runs it, also after a refusal.
     #[test]
-    fn inline_code_runs_in_auto_until_something_is_refused() {
+    fn inline_code_asks_only_in_default() {
         let d = |mode, refused, command: &str, dialect| {
             decide_after(
                 mode,
@@ -1942,37 +1874,21 @@ mod tests {
             "deno eval 'console.log(1)'",
         ];
         for command in inline {
-            assert_eq!(
-                d(Mode::Auto, false, command, Dialect::Posix),
-                Decision::Allow,
-                "{command}"
-            );
-            // After a refusal it would be a way around it, like a script the task wrote.
-            assert_eq!(
-                d(Mode::Auto, true, command, Dialect::Posix),
-                Decision::Ask,
-                "{command}"
-            );
-            // `default` keeps asking.
+            for refused in [false, true] {
+                assert_eq!(
+                    d(Mode::Auto, refused, command, Dialect::Posix),
+                    Decision::Allow,
+                    "{command}"
+                );
+            }
             assert_eq!(
                 d(Mode::Default, false, command, Dialect::Posix),
                 Decision::Ask,
                 "{command}"
             );
         }
-        for command in [
-            r#"python -c "print(1)""#,
-            "python -c 'print(1)'",
-            "node -e 'console.log(1)'",
-        ] {
-            assert_eq!(
-                d(Mode::Auto, false, command, Dialect::PowerShell),
-                Decision::Allow,
-                "{command}"
-            );
-        }
-        // Still asking: other reasons on the line, code the shell builds or reads from
-        // elsewhere, in-place edits, shell code that changes things.
+        // Still asking in `default`: other reasons on the line, code the shell builds or
+        // reads from elsewhere, in-place edits, shell code that changes things.
         for command in [
             "python -c 'print(1)' > out.txt",
             "python -c 'print(1)' && git push",
@@ -1991,7 +1907,7 @@ mod tests {
         ] {
             // Ask, or Deny for code fetched from the network.
             assert_ne!(
-                d(Mode::Auto, false, command, Dialect::Posix),
+                d(Mode::Default, false, command, Dialect::Posix),
                 Decision::Allow,
                 "{command}"
             );
@@ -2008,7 +1924,7 @@ mod tests {
         // Shell code read from a here-document is judged like `bash -c`.
         assert_eq!(
             d(
-                Mode::Auto,
+                Mode::Default,
                 false,
                 "bash <<'EOF'\nls\ngit status\nEOF",
                 Dialect::Posix
@@ -2018,7 +1934,7 @@ mod tests {
         // A PowerShell here-string: the parser cannot read it yet, so it asks.
         assert_eq!(
             d(
-                Mode::Auto,
+                Mode::Default,
                 false,
                 "@'\nprint(1)\n'@ | python -",
                 Dialect::PowerShell

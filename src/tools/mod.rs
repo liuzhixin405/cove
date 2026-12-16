@@ -71,12 +71,10 @@ const OVERLAY_SHELL_NOTE: &str = "[note: this ran in the main workspace, which d
 /// What the user is told happens to a question nobody answers (unattended session).
 const UNANSWERED_FALLBACK: &str = "让模型按它认为最合理的选项继续";
 
-/// What the model hears when nobody answered its question (and any after it).
+/// What the model hears when nobody answered its question (and any after it): in
+/// `auto` at once, in `bypass` after `ANSWER_TIMEOUT`.
 fn unanswered_question() -> String {
-    format!(
-        "(unanswered: nobody answered within {} minutes, the session runs unattended. Go on with the option you judge best, and list in your final summary the choices you made for the user.)",
-        crate::safety::unattended::ANSWER_TIMEOUT.as_secs() / 60
-    )
+    "(unanswered: nobody is answering, the session runs unattended. Go on with the option you judge best, and list in your final summary the choices you made for the user.)".to_owned()
 }
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp"];
 pub(crate) const REMOTE_PATH_REFUSED: &str = "network (UNC) and device paths outside the workspace are not opened by file tools; use the shell (it asks for approval) if you need them";

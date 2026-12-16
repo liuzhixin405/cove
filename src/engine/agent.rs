@@ -769,6 +769,10 @@ pub struct Agent {
     model: Option<String>,
     output: Arc<OutputPolicy>,
     precompute: std::sync::Mutex<Option<Precompute>>,
+    /// Whether the compaction summary may be written in the background ahead of the
+    /// threshold. Off for a local server (0100): its one GPU and shared KV cache make
+    /// the summary queue with, or slow down, the task's own requests.
+    compact_ahead: bool,
     /// Loop requests keep their prompt cache an hour (see `ModelRequest::long_cache`).
     long_cache: bool,
     /// Rounds without progress that stall a task; 0 turns the check off.
@@ -830,6 +834,7 @@ impl Agent {
             pricing: None,
             model: None,
             precompute: std::sync::Mutex::new(None),
+            compact_ahead: true,
             long_cache: true,
             stall_rounds: crate::engine::progress::STALL_ROUNDS,
             work_tree: None,
@@ -860,6 +865,12 @@ impl Agent {
     /// the default five-minute cache is cheaper for them.
     pub fn with_long_cache(mut self, long_cache: bool) -> Self {
         self.long_cache = long_cache;
+        self
+    }
+
+    /// `false` compacts only at the threshold, never ahead in the background.
+    pub fn with_compact_ahead(mut self, compact_ahead: bool) -> Self {
+        self.compact_ahead = compact_ahead;
         self
     }
 
@@ -1301,6 +1312,9 @@ impl Agent {
     /// Starts writing the compaction summary in the background, unless one is already
     /// on its way for this session and compaction count.
     fn start_precompute(&self, session: &Session) {
+        if !self.compact_ahead {
+            return;
+        }
         let Ok(mut slot) = self.precompute.lock() else {
             return;
         };
@@ -1467,6 +1481,64 @@ impl Agent {
             .map(|summary| (summary, response.usage.cache_read)))
     }
 
+    /// The summary in a request of its own (`standalone_request`). An automatic
+    /// compaction whose summary was cut off at the summary's cap asks once more with
+    /// the task's whole output budget, which the context budget already leaves room
+    /// for: a thinking model may spend the smaller cap on thinking alone and the task
+    /// would stop with nobody there (0097). `/compact` reports the first failure.
+    /// A failure comes with the output cap it hit.
+    async fn standalone_summary(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        prompt: String,
+        trigger: Trigger,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) -> Result<std::result::Result<(String, u64), (crate::model::oneshot::Incomplete, u32)>> {
+        use crate::model::oneshot::Incomplete;
+        let request = self.standalone_request(prompt);
+        let summary_cap = request.max_output_tokens;
+        let first = self
+            .summarize(
+                session,
+                persistence,
+                request.clone(),
+                Purpose::Background,
+                events,
+                cancel,
+            )
+            .await?;
+        let task_cap = self.limits.max_output_tokens;
+        let retry_wider = matches!(first, Err(Incomplete::Truncated))
+            && trigger != Trigger::Manual
+            && task_cap > summary_cap;
+        if !retry_wider {
+            return Ok(first.map_err(|why| (why, summary_cap)));
+        }
+        emit(
+            events,
+            cancel,
+            Event::Notice(format!(
+                "压缩摘要在输出上限 {summary_cap} tokens 处被截断，改用任务的输出上限 {task_cap} tokens 重试一次。"
+            )),
+        )
+        .await?;
+        let mut wider = request;
+        wider.max_output_tokens = task_cap;
+        let second = self
+            .summarize(
+                session,
+                persistence,
+                wider,
+                Purpose::Background,
+                events,
+                cancel,
+            )
+            .await?;
+        Ok(second.map_err(|why| (why, task_cap)))
+    }
+
     /// `/compact`: a summary that fails is reported as it is, not retried.
     pub async fn compact(
         &self,
@@ -1510,12 +1582,12 @@ impl Agent {
             Event::Notice("正在压缩上下文（计费一次模型请求；压缩前的原始内容会归档）。".into()),
         )
         .await?;
-        let max_output_tokens = self.limits.max_output_tokens.min(8192);
-        let incomplete = |why| {
+        let summary_cap = self.limits.max_output_tokens.min(8192);
+        let incomplete = |why, cap: u32| {
             use crate::model::oneshot::Incomplete;
             Error::Provider(match why {
                 Incomplete::Truncated => format!(
-                    "压缩摘要被截断（输出上限 {max_output_tokens} tokens），已保留原上下文；检查 /config max_output_tokens，或缩小任务后输入 /compact 重试；中断任务可用 /continue"
+                    "压缩摘要被截断（输出上限 {cap} tokens），已保留原上下文；检查 /config max_output_tokens，或缩小任务后输入 /compact 重试；中断任务可用 /continue"
                 ),
                 Incomplete::ToolUse => "压缩模型意外返回工具调用，已保留原上下文；输入 /compact 重试，中断任务可用 /continue".into(),
                 Incomplete::Empty => "上下文摘要（summary）为空，已保留原上下文；输入 /compact 重试，中断任务可用 /continue".into(),
@@ -1543,7 +1615,7 @@ impl Agent {
                     Ok(Ok(done)) => Ok(done),
                     Err(Error::Cancelled) => return Err(Error::Cancelled),
                     Err(err) => Err((err.to_string(), err)),
-                    Ok(Err(why)) => Err((why.to_string(), incomplete(why))),
+                    Ok(Err(why)) => Err((why.to_string(), incomplete(why, summary_cap))),
                 };
                 match failed {
                     Ok(done) => done,
@@ -1556,31 +1628,24 @@ impl Agent {
                             )),
                         )
                         .await?;
-                        self.summarize(
+                        self.standalone_summary(
                             session,
                             persistence,
-                            self.standalone_request(plan.prompt),
-                            Purpose::Background,
+                            plan.prompt,
+                            trigger,
                             &events,
                             &cancel,
                         )
                         .await?
-                        .map_err(incomplete)?
+                        .map_err(|(why, cap)| incomplete(why, cap))?
                     }
                     Err((_, err)) => return Err(err),
                 }
             }
             None => self
-                .summarize(
-                    session,
-                    persistence,
-                    self.standalone_request(plan.prompt),
-                    Purpose::Background,
-                    &events,
-                    &cancel,
-                )
+                .standalone_summary(session, persistence, plan.prompt, trigger, &events, &cancel)
                 .await?
-                .map_err(incomplete)?,
+                .map_err(|(why, cap)| incomplete(why, cap))?,
         };
         let mut messages = context::assemble(summary, &session.current_request, plan.suffix);
         context::strip_old_thinking(&mut messages);
@@ -3203,10 +3268,7 @@ impl Agent {
                             events,
                             cancel,
                             Event::Notice(format!(
-                                "[没有进展] {}没有人回答，{}",
-                                crate::safety::unattended::wait_words(
-                                    crate::safety::unattended::ANSWER_TIMEOUT
-                                ),
+                                "[没有进展] 没有人回答，{}",
                                 if first {
                                     "按“换个思路再试”继续"
                                 } else {

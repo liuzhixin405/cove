@@ -748,7 +748,15 @@ async fn review_staged(
 ) -> Result<()> {
     use crate::safety::gates::review::Verdict;
     let diff = match git
-        .run(&["diff", "--cached", "--no-color", "--no-ext-diff"])
+        .run(&[
+            "diff",
+            "--cached",
+            "--no-color",
+            "--no-ext-diff",
+            // The review splits the diff by its `a/`, `b/` headers (see the commit gate).
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ])
         .await
     {
         Ok(diff) => diff,
@@ -773,10 +781,26 @@ async fn review_staged(
             }
         })
     };
+    // The built-in review's heartbeat lines, printed as they come.
+    let (lines, mut receiver) = tokio::sync::mpsc::channel(8);
+    let progress = crate::domain::Progress::default();
+    progress.attach(Some(lines));
+    let printer = tokio::spawn(async move {
+        while let Some(event) = receiver.recv().await {
+            if let crate::domain::Event::Notice(line) | crate::domain::Event::Output { line, .. } =
+                event
+            {
+                let _ = print_text(&format!("{line}\n"), true);
+            }
+        }
+    });
     let verdict = review
-        .review(&app.session.current_request, &diff, cancel)
+        .review(&app.session.current_request, &diff, Some(&progress), cancel)
         .await;
     watcher.abort();
+    // Detached, the printer ends once the lines sent so far are out.
+    progress.attach(None);
+    let _ = printer.await;
     match verdict {
         Verdict::Passed => {
             print_text("[提交前审查] 通过\n", true)?;

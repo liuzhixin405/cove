@@ -3101,11 +3101,8 @@ fn mode_label(
             format!("只读，计划批准后回到 {}", chosen.name())
         }
         Mode::Default => "需批准时会停下等你".to_owned(),
-        Mode::Auto => format!(
-            "无人值守，{}没人回答按默认处理",
-            crate::safety::unattended::wait_words(crate::safety::unattended::ANSWER_TIMEOUT)
-        ),
-        Mode::Bypass => "全部放行".to_owned(),
+        Mode::Auto => "无人值守，全部放行".to_owned(),
+        Mode::Bypass => "提问等待10分钟".to_owned(),
         Mode::Plan => "只读".to_owned(),
     };
     format!("{} 模式：{meaning}（Shift+Tab 切换）", mode.name())
@@ -3326,9 +3323,12 @@ mod tests {
             ),
             (
                 Mode::Auto,
-                "auto 模式：无人值守，10 分钟没人回答按默认处理（Shift+Tab 切换）",
+                "auto 模式：无人值守，全部放行（Shift+Tab 切换）",
             ),
-            (Mode::Bypass, "bypass 模式：全部放行（Shift+Tab 切换）"),
+            (
+                Mode::Bypass,
+                "bypass 模式：提问等待10分钟（Shift+Tab 切换）",
+            ),
             (Mode::Plan, "plan 模式：只读（Shift+Tab 切换）"),
         ] {
             permissions.set_mode(mode);
