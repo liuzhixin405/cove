@@ -142,6 +142,14 @@ const BEDROCK_TRANSIENT_EXCEPTIONS: [&str; 5] = [
     "throttlingException",
 ];
 
+const REFUSAL: &str = "模型拒绝了本次请求（stop_reason=refusal）";
+
+/// Whether the service's safety check refused the request (`stop_reason=refusal`).
+/// The same context is refused again on every resend, so it is never transient.
+pub fn refused(err: &Error) -> bool {
+    matches!(err, Error::Provider(message) if message.starts_with(REFUSAL))
+}
+
 /// Whether the request failed for a reason that may be gone when it is sent again:
 /// the connection, the server's load, or a reply that broke off. A model request
 /// changes nothing outside, and its tool calls run only from a complete reply, so
@@ -1583,9 +1591,7 @@ impl Collector {
                 ));
             }
             (Protocol::Anthropic, Some("refusal")) => {
-                return Err(Error::Provider(
-                    "模型拒绝了本次请求（stop_reason=refusal）".into(),
-                ));
+                return Err(Error::Provider(REFUSAL.into()));
             }
             (_, Some("length" | "max_tokens" | "pause_turn")) => false,
             (_, Some(other)) => {

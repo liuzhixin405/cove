@@ -28,6 +28,17 @@ impl Snapshot {
     }
 }
 
+/// What `FileTracker::check` says when it refuses; `rejected_before_writing` recognises
+/// the same two texts, so wording and recognition cannot drift apart.
+const NEVER_READ: &str = "exists and has not been read in this session";
+const CHANGED_SINCE_READ: &str = "has changed since you last read it";
+
+/// True when `content` is a `write` result produced by [`FileTracker::check`] refusing:
+/// the call changed nothing, so reading the file and writing again leaves no trace of it.
+pub fn rejected_before_writing(content: &str) -> bool {
+    content.contains(NEVER_READ) || content.contains(CHANGED_SINCE_READ)
+}
+
 /// Shared by every `LocalTools` view of one session (including read-only sub-agents).
 #[derive(Default)]
 pub struct FileTracker {
@@ -52,10 +63,10 @@ impl FileTracker {
             .copied();
         match known {
             None => Err(format!(
-                "{shown} exists and has not been read in this session; read it first so the change is based on its current content"
+                "{shown} {NEVER_READ}; read it first so the change is based on its current content"
             )),
             Some(snapshot) if snapshot != Snapshot::of(current) => Err(format!(
-                "{shown} has changed since you last read it (edited by the user or a command); read it again so those changes are not lost"
+                "{shown} {CHANGED_SINCE_READ} (edited by the user or a command); read it again so those changes are not lost"
             )),
             Some(_) => Ok(()),
         }
@@ -84,5 +95,20 @@ mod tests {
                 .unwrap_err()
                 .contains("changed")
         );
+    }
+
+    #[test]
+    fn both_refusals_are_recognised_and_other_failures_are_not() {
+        let tracker = FileTracker::default();
+        let path = Path::new("/w/a.txt");
+        let unread = tracker.check(path, "a.txt", b"x").unwrap_err();
+        tracker.record(path, b"x");
+        let changed = tracker.check(path, "a.txt", b"y").unwrap_err();
+        assert!(rejected_before_writing(&unread));
+        assert!(rejected_before_writing(&changed));
+        assert!(!rejected_before_writing(
+            "a.txt: permission denied (os error 5)"
+        ));
+        assert!(!rejected_before_writing("a.txt is too large to write"));
     }
 }

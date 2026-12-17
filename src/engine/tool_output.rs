@@ -33,6 +33,39 @@ const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const MASKED_PREFIX: &str = "[tool output masked:";
 const DEDUPED_PREFIX: &str = "[same content as the later result of call";
 
+const WITHDRAWN_PREFIX: &str = "[tool output withdrawn:";
+
+/// After the model service refused a request (`stop_reason=refusal`), replaces the
+/// latest batch of tool results not withdrawn yet with a note: the same context is
+/// refused again on every resend, and what the service objects to is almost always
+/// what a tool just returned (a captured agent request, a transcript; 0102).
+/// Each refusal withdraws one batch further back. Returns how many results were
+/// withdrawn; 0 when none is left, so only a new session helps.
+pub fn withdraw_latest(history: &mut History) -> usize {
+    let live = |block: &Block| matches!(block, Block::ToolResult { content, .. } if !content.starts_with(WITHDRAWN_PREFIX));
+    let messages: &[Message] = history;
+    let Some(index) = messages
+        .iter()
+        .rposition(|message| message.blocks.iter().any(live))
+    else {
+        return 0;
+    };
+    let messages = history.rewrite();
+    let mut withdrawn = 0;
+    for block in &mut messages[index].blocks {
+        if let Block::ToolResult { content, .. } = block
+            && !content.starts_with(WITHDRAWN_PREFIX)
+        {
+            *content = format!(
+                "{WITHDRAWN_PREFIX} the model service refused a request containing this result ({} bytes), so it was taken out of the conversation. If it is still needed, get it again in a narrower form: structure, field names, counts, lengths, not raw captured prompts or tool-call markup]",
+                content.len()
+            );
+            withdrawn += 1;
+        }
+    }
+    withdrawn
+}
+
 pub struct OutputPolicy {
     window: usize,
     dir: Option<PathBuf>,

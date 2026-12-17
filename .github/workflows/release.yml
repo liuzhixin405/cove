@@ -24,7 +24,10 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             ext: ""
-          - os: macos-latest
+          # Intel runner: putting both macOS builds on `macos-latest` (arm64) made
+          # them compete for the same arm64 pool and the x86_64 job lost the race to
+          # runner capacity, cancelling the whole release (v0.9.6/v0.9.7).
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             ext: ""
     runs-on: ${{ matrix.os }}

@@ -42,7 +42,7 @@ mod todo;
 mod tracker;
 
 pub use todo::{Priority, Todo, TodoStatus, latest_todos, render as render_todos};
-pub use tracker::FileTracker;
+pub use tracker::{FileTracker, rejected_before_writing};
 
 /// Largest file write and edit change (the checkpoint snapshot limit).
 const FILE_LIMIT: u64 = 1024 * 1024;
@@ -1965,9 +1965,9 @@ impl ToolExecutor for LocalTools {
                         output.content.push('\n');
                         output.content.push_str(OVERLAY_SHELL_NOTE);
                     }
-                    return Ok(output);
+                    return Ok(defused(output));
                 }
-                Call::ShellTask(args) => return Ok(self.shell_task(args).await),
+                Call::ShellTask(args) => return Ok(defused(self.shell_task(args).await)),
                 Call::Grep(args) => self.grep(args, cancel).await,
                 call => {
                     let tools = self.clone();
@@ -1987,6 +1987,14 @@ impl ToolExecutor for LocalTools {
             }
         })
     }
+}
+
+/// Command output with tool-call markup disarmed (`text::defuse_calls`).
+fn defused(mut output: ToolOutput) -> ToolOutput {
+    if let std::borrow::Cow::Owned(content) = crate::text::defuse_calls(&output.content) {
+        output.content = content;
+    }
+    output
 }
 
 /// A shell command that failed inside cove (its output could not be collected, say)

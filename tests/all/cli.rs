@@ -1143,8 +1143,9 @@ async fn verification_gate_feeds_failures_back_until_checks_pass() {
         stderr.contains("→ 通过") && stderr.contains("验证通过"),
         "{stderr}"
     );
-    // The refused first write still counts as a failed tool call.
-    assert!(!output.status.success());
+    // The first write was turned away before it touched anything, and the later rounds
+    // read the file and wrote it: nothing is left unrecovered (0101).
+    assert!(output.status.success(), "{stderr}");
 }
 
 /// A project review command: HIGH until `a.py` says "fixed", then NO_ISSUES.

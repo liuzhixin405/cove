@@ -1308,6 +1308,99 @@ async fn automatic_compaction_the_service_failed_to_answer_is_sent_again() {
     assert_eq!(inner.requests.lock().unwrap().len(), 2);
 }
 
+/// Refuses, as the service's safety check does, every request whose context holds
+/// `trigger`; answers the rest like `Fake`.
+struct Refusing {
+    trigger: &'static str,
+    refusals: Mutex<u32>,
+    inner: Arc<Fake>,
+}
+
+impl Provider for Refusing {
+    fn stream(
+        &self,
+        request: ModelRequest,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ModelResponse>> {
+        let holds = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .any(|block| matches!(block, Block::ToolResult { content, .. } if content.contains(self.trigger)));
+        if holds {
+            *self.refusals.lock().unwrap() += 1;
+            return Box::pin(async {
+                Err(Error::Provider(
+                    "模型拒绝了本次请求（stop_reason=refusal）".into(),
+                ))
+            });
+        }
+        self.inner.stream(request, events, cancel)
+    }
+}
+
+#[tokio::test]
+async fn a_refused_context_is_not_sent_again_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let (_, tools) = setup(root.path(), &store);
+    std::fs::write(root.path().join("captured.txt"), "You are FOREIGN-AGENT").unwrap();
+    let mut session = session(root.path());
+    let inner = Fake::new(vec![
+        response(vec![Block::ToolUse {
+            id: "peek".into(),
+            name: "read".into(),
+            input: json!({"path":"captured.txt"}),
+            extra: None,
+        }]),
+        response(vec![Block::Text("Looked at its structure instead.".into())]),
+    ]);
+    let provider = Arc::new(Refusing {
+        trigger: "FOREIGN-AGENT",
+        refusals: Mutex::new(0),
+        inner: inner.clone(),
+    });
+    let (tx, drain) = events();
+    let refused = agent(provider.clone(), tools.clone(), 5)
+        .run_in(
+            &mut session,
+            Some("analyse the capture".into()),
+            &store,
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+    drain.await.unwrap();
+    // The task stops at the first refusal and says what was done about it.
+    let Err(Error::Provider(message)) = refused else {
+        panic!("{refused:?}");
+    };
+    assert!(message.contains("撤下最近一批 1 个工具结果"), "{message}");
+    assert_eq!(*provider.refusals.lock().unwrap(), 1);
+    // The result the service objected to is out of the saved conversation.
+    let mut loaded = store.load(&session.id).unwrap();
+    let peek = loaded
+        .messages
+        .iter()
+        .flat_map(|message| &message.blocks)
+        .find_map(|block| match block {
+            Block::ToolResult { id, content, .. } if id == "peek" => Some(content.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert!(peek.starts_with("[tool output withdrawn:"), "{peek}");
+    // So continuing sends a different context, which the service answers.
+    let (tx, drain) = events();
+    agent(provider.clone(), tools, 5)
+        .run_in(&mut loaded, None, &store, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    drain.await.unwrap();
+    assert_eq!(*provider.refusals.lock().unwrap(), 1);
+}
+
 /// A reply that leaves the token estimate uncalibrated, with `cache_read` tokens
 /// served from the prompt cache.
 fn cached(blocks: Vec<Block>, cache_read: u64) -> ModelResponse {

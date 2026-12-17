@@ -1104,8 +1104,9 @@ async fn cli_writes_need_a_read_and_create_missing_directories() {
         std::fs::read_to_string(root.path().join("docs/guide/intro.md")).unwrap(),
         "intro\n"
     );
-    // The refused first write counts as a failed tool call.
-    assert!(!output.status.success());
+    // The first write was refused before it touched anything; the model then read the file
+    // and wrote it, so nothing is left unrecovered and the task succeeds (0101).
+    assert!(output.status.success());
 }
 
 #[test]

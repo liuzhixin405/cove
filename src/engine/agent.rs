@@ -36,6 +36,25 @@ const CONCURRENT_TOOLS: usize = 8;
 /// again, waiting 2 s, 4 s ... up to a minute in between, before the task fails.
 const RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
+/// Why a refused task stopped and what to do: a resend of the same context is
+/// refused again, so the latest tool results were withdrawn (`withdrawn` of them)
+/// or, with none left, only a new session helps (0102).
+fn refusal_message(err: &Error, withdrawn: usize) -> String {
+    let refusal = match err {
+        Error::Provider(message) => message.as_str(),
+        _ => "模型拒绝了本次请求",
+    };
+    if withdrawn > 0 {
+        format!(
+            "{refusal}。原样重发会再次被拒，任务已停止；已从上下文撤下最近一批 {withdrawn} 个工具结果（常见原因：输出里有其他 AI 代理的提示词或工具调用标签），输入 继续 或新的说明即可接着做；仍被拒会再往前撤一批，或用 /new 新开会话"
+        )
+    } else {
+        format!(
+            "{refusal}。原样重发会再次被拒，任务已停止；上下文里已没有可撤下的工具结果，请用 /new 新开会话，或换一种说法重新描述任务"
+        )
+    }
+}
+
 /// What the user sees while a failed model request waits to be sent again.
 fn retry_notice(
     err: &Error,
@@ -351,6 +370,11 @@ fn is_sticky_failure_tool(name: &str, input: &serde_json::Value) -> bool {
     crate::tools::meta::needs_snapshot(name, input)
 }
 
+/// A `write` the read-first check refused: the file was not touched.
+fn changed_nothing(name: &str, content: &str) -> bool {
+    name == "write" && crate::tools::rejected_before_writing(content)
+}
+
 fn is_refusal_result_text(content: &str) -> bool {
     content.starts_with("The user denied this call (")
         || content.starts_with("This call needs approval, but nobody can be asked:")
@@ -373,7 +397,7 @@ fn reconstruct_task_failure_state(session: &Session, new_task: bool) -> (bool, b
         "Interrupted with unknown outcome; the operator confirmed resuming without replay",
     ];
     let mut unrecovered = session.task_sticky_failure;
-    let mut mutating = session.task_sticky_failure;
+    let mut mutating = false;
     let task_start = session
         .messages
         .iter()
@@ -420,7 +444,12 @@ fn reconstruct_task_failure_state(session: &Session, new_task: bool) -> (bool, b
                 round.push(Observed {
                     name,
                     input,
-                    content: String::new(),
+                    // Only a failure's text is looked at (`changed_nothing`).
+                    content: if *is_error {
+                        content.clone()
+                    } else {
+                        String::new()
+                    },
                     failed: *is_error,
                     refused,
                 });
@@ -444,7 +473,11 @@ fn reconstruct_task_failure_state(session: &Session, new_task: bool) -> (bool, b
             Some(Observed {
                 name: call.name.clone(),
                 input: call.input.clone(),
-                content: String::new(),
+                content: if out.failed {
+                    out.content.clone()
+                } else {
+                    String::new()
+                },
                 failed: out.failed,
                 refused: out.refused || is_refusal_result_text(&out.content),
             })
@@ -454,8 +487,11 @@ fn reconstruct_task_failure_state(session: &Session, new_task: bool) -> (bool, b
         saw_round = true;
         update_unrecovered(&mut unrecovered, &mut mutating, &pending_finished);
     }
-    if !saw_round && session.task_failures > 0 {
-        unrecovered = true;
+    if !saw_round {
+        mutating = session.task_sticky_failure;
+        if session.task_failures > 0 {
+            unrecovered = true;
+        }
     }
     (unrecovered, mutating)
 }
@@ -463,12 +499,15 @@ fn reconstruct_task_failure_state(session: &Session, new_task: bool) -> (bool, b
 /// Tracks whether `-p` one-shot mode should report an unrecovered tool failure:
 /// any non-refused mutating tool failure stays sticky, while probe/test/check failures
 /// (`read`, `glob`, `grep`, `mcp`, `explore`, and read-only or build/test `shell`)
-/// clear once a subsequent non-refused batch succeeds.
+/// clear once a subsequent non-refused batch succeeds. A `write` that the read-first check
+/// turned away changed nothing, so it heals like a probe (0101).
 fn update_unrecovered(unrecovered: &mut bool, mutating_failed: &mut bool, round: &[Observed]) {
-    if round
-        .iter()
-        .any(|call| call.failed && !call.refused && is_sticky_failure_tool(&call.name, &call.input))
-    {
+    if round.iter().any(|call| {
+        call.failed
+            && !call.refused
+            && !changed_nothing(&call.name, &call.content)
+            && is_sticky_failure_tool(&call.name, &call.input)
+    }) {
         *mutating_failed = true;
         *unrecovered = true;
         return;
@@ -1619,6 +1658,9 @@ impl Agent {
                 };
                 match failed {
                     Ok(done) => done,
+                    // A refusal stays a refusal: retrying the summary in a standalone
+                    // request would send the same offending context and fail the same way.
+                    Err((_, err)) if crate::model::provider::refused(&err) => return Err(err),
                     Err((why, _)) if trigger == Trigger::Auto => {
                         emit(
                             &events,
@@ -2378,7 +2420,11 @@ impl Agent {
         session.pending[index].state = CallState::Finished;
         let failed = output.failed && !output.refused;
         session.task_failures += u32::from(failed);
-        if failed && !hooked && is_sticky_failure_tool(&call.name, &call.input) {
+        if failed
+            && !hooked
+            && !changed_nothing(&call.name, &output.content)
+            && is_sticky_failure_tool(&call.name, &call.input)
+        {
             session.task_sticky_failure = true;
         }
         persistence.save(session)?;
@@ -2507,6 +2553,17 @@ impl Agent {
                     )
                     .await;
                 if let Err(err) = compacted {
+                    // A refusal on a compaction request is handled like a refusal on the
+                    // task request: the context is not changed, so it would be refused
+                    // again as long as the conversation stays over the threshold.
+                    if crate::model::provider::refused(&err) {
+                        let withdrawn =
+                            crate::engine::tool_output::withdraw_latest(&mut session.messages);
+                        if withdrawn > 0 {
+                            persistence.save(session)?;
+                        }
+                        return Err(Error::Provider(refusal_message(&err, withdrawn)));
+                    }
                     // A summary request the service failed to answer is sent again
                     // like any task call: the loop comes back here while the
                     // conversation is still over the threshold.
@@ -2619,6 +2676,14 @@ impl Agent {
                             self.calibrate(estimated_tokens, response.usage.input);
                         }
                         response
+                    }
+                    Err(err) if crate::model::provider::refused(&err) => {
+                        let withdrawn =
+                            crate::engine::tool_output::withdraw_latest(&mut session.messages);
+                        if withdrawn > 0 {
+                            persistence.save(session)?;
+                        }
+                        return Err(Error::Provider(refusal_message(&err, withdrawn)));
                     }
                     Err(err) => {
                         match machine.on_stream_error(
@@ -3090,6 +3155,7 @@ impl Agent {
             }
         }
         if let Some(text) = finished.notice {
+            let text = crate::text::defuse_calls(&text).into_owned();
             session.messages.push(Message::notice(text));
             persistence.save(session)?;
         }
@@ -3778,6 +3844,115 @@ mod tests {
         assert_eq!(calibration(100_000, 10_000), Some(500));
         assert_eq!(calibration(500, 2_000), None, "too small to tell");
         assert_eq!(calibration(100_000, 0), None, "no usage reported");
+    }
+
+    #[test]
+    fn a_write_the_read_first_check_refused_heals_but_other_write_failures_stay() {
+        let refused_text = "a.py exists and has not been read in this session; read it first so the change is based on its current content";
+        let write = |failed: bool, content: &str| Observed {
+            name: "write".into(),
+            input: serde_json::json!({"path": "a.py"}),
+            content: content.into(),
+            failed,
+            refused: false,
+        };
+        let read_ok = Observed {
+            name: "read".into(),
+            input: serde_json::json!({"path": "a.py"}),
+            content: String::new(),
+            failed: false,
+            refused: false,
+        };
+
+        // Turned away, then read and written again: nothing is left to report.
+        let (mut unrecovered, mut mutating) = (false, false);
+        update_unrecovered(
+            &mut unrecovered,
+            &mut mutating,
+            &[write(true, refused_text)],
+        );
+        assert!(
+            unrecovered && !mutating,
+            "not sticky, but open until a call succeeds"
+        );
+        update_unrecovered(
+            &mut unrecovered,
+            &mut mutating,
+            &[read_ok.clone(), write(false, "")],
+        );
+        assert!(!unrecovered && !mutating);
+
+        // A write that failed for another reason stays sticky.
+        let (mut unrecovered, mut mutating) = (false, false);
+        update_unrecovered(
+            &mut unrecovered,
+            &mut mutating,
+            &[write(true, "a.py: permission denied (os error 5)")],
+        );
+        update_unrecovered(
+            &mut unrecovered,
+            &mut mutating,
+            std::slice::from_ref(&read_ok),
+        );
+        assert!(unrecovered && mutating);
+
+        // The same words from another tool do not count (a shell may print anything).
+        let shell = Observed {
+            name: "shell".into(),
+            input: serde_json::json!({"command": "rm -rf build"}),
+            content: refused_text.into(),
+            failed: true,
+            refused: false,
+        };
+        let (mut unrecovered, mut mutating) = (false, false);
+        update_unrecovered(&mut unrecovered, &mut mutating, &[shell]);
+        assert!(unrecovered && mutating);
+    }
+
+    #[test]
+    fn a_resumed_task_also_heals_after_a_refused_write() {
+        let mut session = Session::new(
+            std::path::PathBuf::from("."),
+            "openai".into(),
+            "m".into(),
+            None,
+        );
+        session.messages.push(Message::human("fix a.py"));
+        let call = |id: &str, name: &str| Message {
+            role: Role::Assistant,
+            origin: crate::domain::Origin::Unknown,
+            blocks: vec![Block::ToolUse {
+                id: id.into(),
+                name: name.into(),
+                input: serde_json::json!({"path": "a.py"}),
+                extra: None,
+            }],
+        };
+        let result = |id: &str, content: &str, is_error: bool| Message {
+            role: Role::User,
+            origin: crate::domain::Origin::Unknown,
+            blocks: vec![Block::ToolResult {
+                id: id.into(),
+                content: content.into(),
+                is_error,
+            }],
+        };
+        session.messages.push(call("w1", "write"));
+        session.messages.push(result(
+            "w1",
+            "a.py exists and has not been read in this session; read it first so the change is based on its current content",
+            true,
+        ));
+        session.messages.push(call("r1", "read"));
+        session.messages.push(result("r1", "line 1", false));
+        session.task_failures = 1;
+        // A session saved by an older build may carry the sticky flag even though the
+        // only mutating failure was a write the read-first check turned away.
+        session.task_sticky_failure = true;
+        assert_eq!(
+            reconstruct_task_failure_state(&session, false),
+            (false, false)
+        );
     }
 
     #[test]
