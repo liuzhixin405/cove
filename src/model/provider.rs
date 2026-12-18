@@ -68,6 +68,9 @@ pub async fn probe_local_window(base_url: &str) -> Option<usize> {
 }
 /// A rate-limited key rests this long when the server names no time.
 const KEY_COOLDOWN: Duration = Duration::from_secs(60);
+/// The longest server-named wait slept through inside one request. A longer one is
+/// kept by the key, so the next request (from any agent sharing the pool) waits it out.
+const INLINE_WAIT_CAP: Duration = Duration::from_secs(60);
 /// Anthropic betas sent to the first-party API (not Bedrock).
 const ANTHROPIC_BETA: &str = "token-efficient-tools-2025-11-18,prompt-caching-2024-07-31";
 
@@ -150,11 +153,65 @@ pub fn refused(err: &Error) -> bool {
     matches!(err, Error::Provider(message) if message.starts_with(REFUSAL))
 }
 
+/// What an account the provider will not serve says: no balance, no quota left, a
+/// suspended or banned account. Lower case; matched in the provider's own message.
+const ACCOUNT_SIGNS: &[&str] = &[
+    "insufficient_quota",
+    "insufficient quota",
+    "insufficient balance",
+    "insufficient_balance",
+    "insufficient credit",
+    "credit balance is too low",
+    "exceeded your current quota",
+    "payment required",
+    "arrearage",
+    "account is suspended",
+    "account has been suspended",
+    "account suspended",
+    "account_deactivated",
+    "account has been deactivated",
+    "account is disabled",
+    "account has been disabled",
+    "has been banned",
+    "accessdeniedexception",
+    "余额不足",
+    "欠费",
+    "额度已用完",
+    "额度不足",
+    "账号已被",
+    "账户已被",
+    "封禁",
+];
+
+/// Whether the provider will not serve the account until someone acts: a rejected
+/// key (401/403), payment required (402), no balance or quota, a suspended account.
+/// Resending cannot help and repeated failed requests may get the account limited,
+/// so these are never retried, whatever the status (some providers answer 429).
+pub fn account_blocked(err: &Error) -> bool {
+    let Error::Provider(message) = err else {
+        return false;
+    };
+    if message.starts_with("every API key was rejected") {
+        return true;
+    }
+    if matches!(http_status(err), Some(401..=403)) {
+        return true;
+    }
+    if !(message.starts_with("HTTP ") || message.starts_with("Bedrock ")) {
+        return false;
+    }
+    let lower = message.to_lowercase();
+    ACCOUNT_SIGNS.iter().any(|sign| lower.contains(sign))
+}
+
 /// Whether the request failed for a reason that may be gone when it is sent again:
 /// the connection, the server's load, or a reply that broke off. A model request
 /// changes nothing outside, and its tool calls run only from a complete reply, so
 /// sending it again costs at most one more request.
 pub fn transient(err: &Error) -> bool {
+    if account_blocked(err) {
+        return false;
+    }
     if interrupted_stream(err) {
         return true;
     }
@@ -339,6 +396,14 @@ impl KeyPool {
             .iter()
             .find(|key| !key.dead)
             .map(|key| key.key.clone())
+    }
+
+    /// How long key `index` still rests after a rate limit, if at all.
+    fn resting(&self, index: usize) -> Option<Duration> {
+        let now = Instant::now();
+        let state = self.keys.lock().ok()?;
+        let until = state.0.get(index)?.cool_until?;
+        (until > now).then(|| until - now)
     }
 
     /// Whether a live key other than `index` can be used right now.
@@ -1053,6 +1118,25 @@ impl Provider for HttpProvider {
                 let (key_index, key) = self.keys.get().ok_or_else(|| {
                     Error::Provider("every API key was rejected (401/403)".into())
                 })?;
+                // Every key rests after a rate limit: sending now would only add to the
+                // requests the provider counts against the account, so wait it out.
+                if let Some(rest) = self.keys.resting(key_index) {
+                    if rest >= Duration::from_secs(5) {
+                        emit(
+                            &events,
+                            &cancel,
+                            Event::Notice(format!(
+                                "API 限流冷却中（服务端要求等待），{} 秒后再发送请求",
+                                rest.as_secs()
+                            )),
+                        )
+                        .await?;
+                    }
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(Error::Cancelled),
+                        _ = tokio::time::sleep(rest) => {}
+                    }
+                }
                 let (header, value) =
                     Self::key_header(self.protocol, self.runtime.is_some(), &key)?;
                 // `send` resolves once response headers arrive; without this cap a server
@@ -1097,23 +1181,13 @@ impl Provider for HttpProvider {
                             continue;
                         }
                         let server_wait = retry_after(response.headers());
-                        if status.as_u16() == 429 {
-                            self.keys
-                                .rate_limited(key_index, server_wait.unwrap_or(KEY_COOLDOWN));
-                            if attempt < RETRIES && self.keys.other_ready(key_index) {
-                                attempt += 1;
-                                continue;
-                            }
-                        }
-                        // 429 and 5xx are refused before generation; other statuses will not change.
-                        if attempt >= RETRIES
-                            || !(status.as_u16() == 429 || status.is_server_error())
-                        {
-                            let detail = read_body_capped(response, BODY_CAP)
-                                .await
-                                .map(|body| String::from_utf8_lossy(&body).into_owned())
-                                .unwrap_or_default();
-                            return Err(Error::Provider(format!(
+                        let retryable = status.as_u16() == 429 || status.is_server_error();
+                        let detail = read_body_capped(response, BODY_CAP)
+                            .await
+                            .map(|body| String::from_utf8_lossy(&body).into_owned())
+                            .unwrap_or_default();
+                        let message = |attempt: u32| {
+                            format!(
                                 "HTTP {status}{}{}",
                                 if attempt > 0 {
                                     format!(" after {attempt} retries")
@@ -1121,7 +1195,42 @@ impl Provider for HttpProvider {
                                     String::new()
                                 },
                                 error_detail(&detail)
-                            )));
+                            )
+                        };
+                        // No balance, no quota, a suspended account: resending cannot help
+                        // and failed requests may count against the account. Another key
+                        // may still be served.
+                        if account_blocked(&Error::Provider(message(0))) {
+                            if self.keys.len() > 1 && self.keys.reject(key_index) {
+                                emit(
+                                    &events,
+                                    &cancel,
+                                    Event::Notice(format!(
+                                        "API key #{} 无法使用（HTTP {}，余额、配额或账号问题）；正在尝试下一个 key",
+                                        key_index + 1,
+                                        status.as_u16()
+                                    )),
+                                )
+                                .await?;
+                                continue;
+                            }
+                            return Err(Error::Provider(message(attempt)));
+                        }
+                        // A wait longer than we sleep here stays with the key.
+                        let long_wait = server_wait.filter(|wait| *wait > INLINE_WAIT_CAP);
+                        if status.as_u16() == 429 {
+                            self.keys
+                                .rate_limited(key_index, server_wait.unwrap_or(KEY_COOLDOWN));
+                            if attempt < RETRIES && self.keys.other_ready(key_index) {
+                                attempt += 1;
+                                continue;
+                            }
+                        } else if let Some(wait) = long_wait.filter(|_| retryable) {
+                            self.keys.rate_limited(key_index, wait);
+                        }
+                        // 429 and 5xx are refused before generation; other statuses will not change.
+                        if attempt >= RETRIES || !retryable || long_wait.is_some() {
+                            return Err(Error::Provider(message(attempt)));
                         }
                         (server_wait, format!("HTTP {status}"))
                     }
@@ -1138,7 +1247,7 @@ impl Provider for HttpProvider {
                 };
                 let wait = wait
                     .unwrap_or_else(|| backoff(attempt))
-                    .min(Duration::from_secs(60));
+                    .min(INLINE_WAIT_CAP);
                 attempt += 1;
                 if wait >= Duration::from_secs(5) {
                     emit(
@@ -1753,6 +1862,50 @@ mod tests {
         }
         assert!(!transient(&Error::Cancelled));
         assert!(!transient(&Error::Tool("HTTP request failed".into())));
+    }
+
+    #[test]
+    fn an_account_the_provider_will_not_serve_is_never_retried() {
+        let provider = |message: &str| Error::Provider(message.into());
+        for message in [
+            "HTTP 401 Unauthorized: invalid key",
+            "HTTP 402 Payment Required: Insufficient Balance",
+            "HTTP 403 Forbidden",
+            "HTTP 429 Too Many Requests: You exceeded your current quota, please check your plan and billing details.",
+            "HTTP 429 Too Many Requests after 3 retries: insufficient_quota",
+            "HTTP 400 Bad Request: Your credit balance is too low to access the Anthropic API.",
+            "HTTP 400 Bad Request: Arrearage: Access denied, please make sure your account is in good standing.",
+            "HTTP 503 Service Unavailable: 账户余额不足",
+            "HTTP 429 Too Many Requests: 您的账号已被封禁",
+            "every API key was rejected (401/403)",
+        ] {
+            assert!(account_blocked(&provider(message)), "{message}");
+            assert!(!transient(&provider(message)), "{message}");
+        }
+        for message in [
+            "HTTP 429 Too Many Requests after 3 retries: Rate limit reached for requests",
+            "HTTP 503 Service Unavailable: overloaded",
+            "stream disconnected; partial output is not a completed response",
+            // Words of the task itself, outside a provider error.
+            "invalid API root URL: 余额不足",
+        ] {
+            assert!(!account_blocked(&provider(message)), "{message}");
+        }
+        assert!(transient(&provider(
+            "HTTP 429 Too Many Requests after 3 retries: Rate limit reached"
+        )));
+    }
+
+    #[test]
+    fn a_resting_key_reports_how_long_it_still_rests() {
+        let pool = KeyPool::new(vec!["a".into(), "b".into()]);
+        assert_eq!(pool.resting(0), None);
+        pool.rate_limited(0, Duration::from_secs(30));
+        let rest = pool.resting(0).unwrap();
+        assert!(rest > Duration::from_secs(25) && rest <= Duration::from_secs(30));
+        assert_eq!(pool.resting(1), None);
+        pool.rate_limited(1, Duration::ZERO);
+        assert_eq!(pool.resting(1), None);
     }
 
     #[test]

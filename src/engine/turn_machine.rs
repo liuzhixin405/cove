@@ -33,6 +33,34 @@ pub enum StreamErrorDecision {
 
 /// The longest pause between two retries of a failing request.
 const RETRY_WAIT_CAP: Duration = Duration::from_secs(60);
+/// The shortest pause after a rate limit (HTTP 429), whose server-named wait the
+/// provider already kept: quick resends are what gets an account limited.
+const RATE_LIMIT_WAIT: Duration = Duration::from_secs(60);
+
+/// Unattended (auto mode) retries never give up; past this long of failing the
+/// pause grows from 5 to 10 minutes.
+const UNATTENDED_LONG: Duration = Duration::from_secs(60 * 60);
+const UNATTENDED_WAIT: Duration = Duration::from_secs(5 * 60);
+const UNATTENDED_LONG_WAIT: Duration = Duration::from_secs(10 * 60);
+
+/// The pause before an unattended retry: the usual schedule inside `window`, then
+/// `UNATTENDED_WAIT` until `UNATTENDED_LONG`, then `UNATTENDED_LONG_WAIT`. A rate
+/// limit skips the short pauses: quick resends are what gets an account limited.
+fn unattended_wait(
+    attempt: u32,
+    waited: Duration,
+    window: Duration,
+    rate_limited: bool,
+) -> Duration {
+    let usual = retry_wait(attempt);
+    if !rate_limited && waited + usual <= window {
+        usual
+    } else if waited < UNATTENDED_LONG {
+        UNATTENDED_WAIT
+    } else {
+        UNATTENDED_LONG_WAIT
+    }
+}
 
 /// 2 s, 4 s, 8 s ... doubling up to `RETRY_WAIT_CAP`.
 fn retry_wait(attempt: u32) -> Duration {
@@ -92,6 +120,9 @@ pub struct TurnMachine {
     max_turns: u32,
     /// How long requests may keep failing transiently before the task gives up.
     retry_window: Duration,
+    /// Nobody is at the terminal (auto mode): transient failures are retried until
+    /// the service answers or the task is cancelled, with growing pauses.
+    unattended: bool,
     max_verify_rounds: u32,
     calls_used: u32,
     verify_failures: u32,
@@ -108,6 +139,7 @@ impl TurnMachine {
         Self {
             max_turns,
             retry_window,
+            unattended: false,
             max_verify_rounds,
             calls_used: 0,
             verify_failures: 0,
@@ -117,6 +149,12 @@ impl TurnMachine {
             failing_since: None,
             retry_note: None,
         }
+    }
+
+    /// Whether transient failures are retried without end (auto mode). Set before
+    /// each decision, so a mode switched mid-task applies from the next failure.
+    pub fn set_unattended(&mut self, unattended: bool) {
+        self.unattended = unattended;
     }
 
     pub fn calls_used(&self) -> u32 {
@@ -163,6 +201,19 @@ impl TurnMachine {
         transient: bool,
         now: Instant,
     ) -> StreamErrorDecision {
+        self.on_request_error(context_overflow, transient, false, now)
+    }
+
+    /// As `on_stream_error`; `rate_limited`: the service answered HTTP 429, so the
+    /// retry waits at least `RATE_LIMIT_WAIT`.
+    #[must_use]
+    pub fn on_request_error(
+        &mut self,
+        context_overflow: bool,
+        transient: bool,
+        rate_limited: bool,
+        now: Instant,
+    ) -> StreamErrorDecision {
         if context_overflow && !self.overflow_retried {
             self.overflow_retried = true;
             self.calls_used = self.calls_used.saturating_add(1);
@@ -174,8 +225,14 @@ impl TurnMachine {
         let since = *self.failing_since.get_or_insert(now);
         let waited = now.saturating_duration_since(since);
         let attempt = self.stream_retries + 1;
-        let wait = retry_wait(attempt);
-        if waited + wait > self.retry_window {
+        let wait = if self.unattended {
+            unattended_wait(attempt, waited, self.retry_window, rate_limited)
+        } else if rate_limited {
+            retry_wait(attempt).max(RATE_LIMIT_WAIT)
+        } else {
+            retry_wait(attempt)
+        };
+        if !self.unattended && waited + wait > self.retry_window {
             return StreamErrorDecision::Abort;
         }
         self.stream_retries = attempt;
@@ -474,6 +531,103 @@ mod tests {
                 StreamErrorDecision::RecoverOverflow => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn unattended_retries_never_end_and_pause_longer() {
+        let window = Duration::from_secs(15 * 60);
+        let mut machine = TurnMachine::new(50, window, 3);
+        machine.set_unattended(true);
+        let start = Instant::now();
+        let mut now = start;
+        let mut waits = Vec::new();
+        // Ten hours of an unreachable service.
+        while now.duration_since(start) < Duration::from_secs(10 * 3600) {
+            match machine.on_request_error(false, true, false, now) {
+                StreamErrorDecision::RetryStream { wait, .. } => {
+                    waits.push(wait);
+                    now += wait;
+                }
+                other => panic!("gave up after {:?}: {other:?}", now.duration_since(start)),
+            }
+        }
+        // The usual schedule first, unchanged.
+        assert_eq!(waits[0], Duration::from_secs(2));
+        let usual: Duration = waits
+            .iter()
+            .take_while(|wait| **wait <= RETRY_WAIT_CAP)
+            .sum();
+        assert!(
+            usual <= window && usual + RETRY_WAIT_CAP > window,
+            "{usual:?}"
+        );
+        assert!(waits.contains(&UNATTENDED_WAIT));
+        assert_eq!(*waits.last().unwrap(), UNATTENDED_LONG_WAIT);
+        assert!(waits.windows(2).all(|pair| pair[0] <= pair[1]));
+        // Switched to an attended mode, the window applies again.
+        machine.set_unattended(false);
+        assert_eq!(
+            machine.on_request_error(false, true, false, now),
+            StreamErrorDecision::Abort
+        );
+        // A reply starts the usual schedule over.
+        machine.set_unattended(true);
+        let _ = machine.on_response(true, true, true);
+        match machine.on_request_error(false, true, false, now) {
+            StreamErrorDecision::RetryStream { wait, .. } => {
+                assert_eq!(wait, Duration::from_secs(2));
+            }
+            other => panic!("{other:?}"),
+        }
+        // What a resend cannot cure still ends the task.
+        assert_eq!(
+            machine.on_request_error(false, false, false, now),
+            StreamErrorDecision::Abort
+        );
+    }
+
+    #[test]
+    fn an_unattended_rate_limit_waits_minutes_from_the_start() {
+        let mut machine = TurnMachine::new(50, Duration::from_secs(15 * 60), 3);
+        machine.set_unattended(true);
+        let start = Instant::now();
+        let mut now = start;
+        for _ in 0..30 {
+            match machine.on_request_error(false, true, true, now) {
+                StreamErrorDecision::RetryStream { wait, .. } => {
+                    let expected = if now.duration_since(start) < UNATTENDED_LONG {
+                        UNATTENDED_WAIT
+                    } else {
+                        UNATTENDED_LONG_WAIT
+                    };
+                    assert_eq!(wait, expected);
+                    now += wait;
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_waits_at_least_a_minute_within_the_window() {
+        let window = Duration::from_secs(15 * 60);
+        let mut machine = TurnMachine::new(50, window, 3);
+        let start = Instant::now();
+        let mut now = start;
+        let mut tries = 0;
+        loop {
+            match machine.on_request_error(false, true, true, now) {
+                StreamErrorDecision::RetryStream { wait, .. } => {
+                    assert!(wait >= RATE_LIMIT_WAIT, "{wait:?}");
+                    tries += 1;
+                    now += wait;
+                }
+                StreamErrorDecision::Abort => break,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(now.duration_since(start) <= window);
+        assert!((10..=15).contains(&tries), "{tries}");
     }
 
     #[test]

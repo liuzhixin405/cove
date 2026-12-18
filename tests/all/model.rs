@@ -1224,3 +1224,40 @@ async fn an_overloaded_background_request_does_not_move_the_task() {
         Some("deepseek-v4-flash")
     );
 }
+
+/// A task frozen in auto mode (an error a resend cannot cure) keeps its session;
+/// the next request the user sends ends the freeze and clears its record.
+#[tokio::test]
+async fn a_new_request_clears_the_freeze_of_an_auto_task() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (url, server) = mock_server(vec![
+        status(402, r#"{"error":{"message":"Insufficient Balance"}}"#),
+        text("second answer"),
+    ])
+    .await;
+    let mut command = cove(root.path(), data.path());
+    command
+        .args([
+            "--provider",
+            "openai",
+            "--model",
+            "mock-model",
+            "--base-url",
+            &url,
+        ])
+        .env("COVE_API_KEY", "k");
+    let output = run(command, Some("first task\nsecond task\n/exit\n")).await;
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("[冻结]"), "{stdout}\n{stderr}");
+    assert!(stdout.contains("second answer"), "{stdout}\n{stderr}");
+    let frozen = std::fs::read_dir(data.path().join("frozen"))
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert_eq!(frozen, 0, "{stdout}\n{stderr}");
+    let seen = server.await.unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(seen[1].body.to_string().contains("second task"));
+}

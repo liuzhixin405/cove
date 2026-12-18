@@ -3,6 +3,7 @@
 pub mod background;
 pub mod collab;
 pub mod explore;
+pub mod freeze;
 pub mod lifecycle;
 pub mod overlay_plan;
 pub mod plan;

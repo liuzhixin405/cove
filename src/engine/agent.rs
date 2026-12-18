@@ -61,16 +61,21 @@ fn retry_notice(
     attempt: u32,
     wait: std::time::Duration,
     waited: std::time::Duration,
+    unattended: bool,
 ) -> String {
     let minutes = |duration: std::time::Duration| {
         let seconds = duration.as_secs();
         format!("{} 分 {} 秒", seconds / 60, seconds % 60)
     };
+    let limit = if unattended {
+        "auto 模式下一直重试直到服务恢复".to_owned()
+    } else {
+        format!("最多 {} 分钟", RETRY_WINDOW.as_secs() / 60)
+    };
     format!(
-        "模型服务暂时不可用（{err}），没有执行任何工具；{} 秒后第 {attempt} 次重试（已持续 {}，最多 {} 分钟；Esc 取消）",
+        "模型服务暂时不可用（{err}），没有执行任何工具；{} 秒后第 {attempt} 次重试（已持续 {}，{limit}；Esc 取消）",
         wait.as_secs(),
         minutes(waited),
-        RETRY_WINDOW.as_secs() / 60
     )
 }
 /// Input tokens from which every model call is markedly slower; automatic compaction
@@ -820,6 +825,9 @@ pub struct Agent {
     work_tree: Option<Arc<dyn WorkTree>>,
     /// Ctrl+S signal skipping end-of-turn checks without cancelling the task.
     skip_checks: Option<Arc<crate::domain::SkipChecks>>,
+    /// The live permission mode: in auto mode failing model requests are retried
+    /// until the service answers (`TurnMachine::set_unattended`).
+    retry_mode: Option<crate::safety::permission::ModeSource>,
     /// True only on the top-level foreground `Application` agent so detached sub-agents,
     /// reviewers, background agents and `Dream` never clobber `ACTIVE_SESSION_SCOPE`.
     foreground: bool,
@@ -878,8 +886,22 @@ impl Agent {
             stall_rounds: crate::engine::progress::STALL_ROUNDS,
             work_tree: None,
             skip_checks: None,
+            retry_mode: None,
             foreground: false,
         })
+    }
+
+    /// Retries failing model requests without end while `mode` is auto.
+    pub fn with_retry_mode(mut self, mode: crate::safety::permission::ModeSource) -> Self {
+        self.retry_mode = Some(mode);
+        self
+    }
+
+    /// Whether nobody is at the terminal now (auto mode), read at each failure.
+    fn retries_unattended(&self) -> bool {
+        self.retry_mode
+            .as_ref()
+            .is_some_and(|mode| crate::safety::unattended::asks_nobody(mode()))
     }
 
     pub fn mark_foreground(mut self) -> Self {
@@ -2570,7 +2592,14 @@ impl Agent {
                     if !crate::model::provider::transient(&err) {
                         return Err(err);
                     }
-                    match machine.on_stream_error(false, true, std::time::Instant::now()) {
+                    let unattended = self.retries_unattended();
+                    machine.set_unattended(unattended);
+                    match machine.on_request_error(
+                        false,
+                        true,
+                        crate::model::provider::http_status(&err) == Some(429),
+                        std::time::Instant::now(),
+                    ) {
                         crate::engine::turn_machine::StreamErrorDecision::RetryStream {
                             attempt,
                             wait,
@@ -2579,7 +2608,9 @@ impl Agent {
                             emit(
                                 &events,
                                 &cancel,
-                                Event::Notice(retry_notice(&err, attempt, wait, waited)),
+                                Event::Notice(retry_notice(
+                                    &err, attempt, wait, waited, unattended,
+                                )),
                             )
                             .await?;
                             tokio::select! {
@@ -2686,9 +2717,12 @@ impl Agent {
                         return Err(Error::Provider(refusal_message(&err, withdrawn)));
                     }
                     Err(err) => {
-                        match machine.on_stream_error(
+                        let unattended = self.retries_unattended();
+                        machine.set_unattended(unattended);
+                        match machine.on_request_error(
                             crate::model::provider::context_overflow(&err),
                             crate::model::provider::transient(&err),
+                            crate::model::provider::http_status(&err) == Some(429),
                             std::time::Instant::now(),
                         ) {
                             crate::engine::turn_machine::StreamErrorDecision::RecoverOverflow => {
@@ -2706,7 +2740,9 @@ impl Agent {
                                 emit(
                                     &events,
                                     &cancel,
-                                    Event::Notice(retry_notice(&err, attempt, wait, waited)),
+                                    Event::Notice(retry_notice(
+                                        &err, attempt, wait, waited, unattended,
+                                    )),
                                 )
                                 .await?;
                                 tokio::select! {

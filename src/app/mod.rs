@@ -389,6 +389,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     .with_turn_hook(Arc::new(crate::safety::unattended::AutoNote::new(
         permissions.source(),
     )))
+    .with_retry_mode(permissions.source())
     .with_turn_hook(Arc::new(crate::agents::background::NoticeHook::new(
         agents.clone(),
     )))
@@ -579,6 +580,17 @@ impl Application {
             crate::commands::sessions::show_conversation(&self.store, &self.session)?;
         } else if let Some(notice) = crate::commands::sessions::startup_notice(self) {
             print_text(&notice, true)?;
+        }
+        for frozen in crate::agents::freeze::in_project(self.store.root(), &self.agents.root) {
+            print_text(
+                &format!(
+                    "[冻结] 会话 {} 的任务在 auto 模式下冻结了（{}），挂起了 {} 个子代理；cove 不会自动恢复，处理好后用 /continue 选择这个会话继续\n",
+                    frozen.session_id.get(..8).unwrap_or(&frozen.session_id),
+                    frozen.reason,
+                    frozen.agents.len()
+                ),
+                true,
+            )?;
         }
         if let Some(notice) = crate::commands::sessions::memory_notice(self) {
             print_text(&notice, true)?;
@@ -829,7 +841,9 @@ impl Application {
                 Err(err) => {
                     self.record_failure("command", &err);
                     print_error(&err.to_string())?;
-                    if resumes_after(
+                    if crate::agents::freeze::freezes_after(&err, self.permissions.chosen_mode()) {
+                        self.freeze(&err).await?;
+                    } else if resumes_after(
                         &err,
                         self.permissions.chosen_mode(),
                         automatic_continue_enabled(),
@@ -1559,7 +1573,143 @@ impl Application {
         Ok(())
     }
 
+    /// Freezes the task that ended on `err` in auto mode (`agents::freeze`): parks
+    /// the running background agents and records them for the task's continuation.
+    async fn freeze(&mut self, err: &Error) -> Result<()> {
+        let root = self.store.root().to_path_buf();
+        // Agents an earlier freeze of this session parked that `/continue` could not
+        // wake still wait; the new record keeps them.
+        let agents: Vec<String> = crate::agents::freeze::load(&root, &self.session.id)
+            .map(|earlier| earlier.agents)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| self.agents.is_parked(id))
+            .collect();
+        let running = self.agents.running_ids();
+        let mut frozen = crate::agents::freeze::Frozen {
+            session_id: self.session.id.clone(),
+            project: self.agents.root.clone(),
+            reason: crate::text::short(&err.to_string(), 200),
+            agents: agents.iter().chain(&running).cloned().collect(),
+            at: crate::session::now(),
+        };
+        // The record is written before anything is parked: an agent parked without
+        // one would wait until the user found and woke it by hand.
+        if let Err(save_err) = crate::agents::freeze::save(&root, &frozen) {
+            print_error(&format!(
+                "[冻结] 冻结记录写入失败（{save_err}），没有挂起子代理，它们仍在运行；任务已停下，处理好后输入 /continue 或“继续”接着做"
+            ))?;
+            return Ok(());
+        }
+        self.agents
+            .park_all(&running, &CancellationToken::new())
+            .await;
+        // The record keeps what is parked now and what is still stopping (its park
+        // completes once it stops); an agent that finished meanwhile drops out.
+        let recorded = frozen.agents.len();
+        frozen
+            .agents
+            .retain(|id| self.agents.is_parked(id) || self.agents.is_live(id));
+        if frozen.agents.len() < recorded {
+            // Should this write fail, the first record stays: thaw wakes only the
+            // agents still parked, so the extra names in it do no harm.
+            if let Err(save_err) = crate::agents::freeze::save(&root, &frozen) {
+                print_error(&format!("[冻结] 冻结记录更新失败：{save_err}"))?;
+            }
+        }
+        let parked = running
+            .iter()
+            .filter(|id| self.agents.is_parked(id))
+            .count();
+        print_text(
+            &format!(
+                "[冻结] auto 模式：{}，不再重试，任务已冻结并保存{}。cove 不会自动恢复；处理好后输入 /continue 或“继续”，会先恢复子代理再接着做\n",
+                crate::agents::freeze::cause(err),
+                if parked == 0 {
+                    String::new()
+                } else {
+                    format!("，已挂起 {parked} 个运行中的子代理")
+                }
+            ),
+            true,
+        )?;
+        Ok(())
+    }
+
+    /// Wakes what a freeze of this session parked, as the task continues. A new
+    /// request instead leaves the agents parked and says how to wake them. Only the
+    /// agents still parked are woken: one the user woke by hand since, or that
+    /// finished or was discarded, is left alone (resuming a finished agent would run
+    /// it again). Agents that could not be woken and are still parked stay in the
+    /// record, so the next continuation tries them again.
+    async fn thaw(&mut self, continuing: bool) -> Result<()> {
+        let root = self.store.root().to_path_buf();
+        let Some(mut frozen) = crate::agents::freeze::load(&root, &self.session.id) else {
+            return Ok(());
+        };
+        let parked: Vec<String> = frozen
+            .agents
+            .iter()
+            .filter(|id| self.agents.is_parked(id))
+            .cloned()
+            .collect();
+        if !continuing {
+            crate::agents::freeze::remove(&root, &self.session.id);
+            if !parked.is_empty() {
+                print_text(
+                    &format!(
+                        "[冻结] 冻结时挂起的 {} 个子代理仍保持挂起，可用 /status agents resume <id> 唤醒\n",
+                        parked.len()
+                    ),
+                    true,
+                )?;
+            }
+            return Ok(());
+        }
+        let mut woken = 0;
+        let mut still_parked = Vec::new();
+        for id in &parked {
+            match self.agents.resume_frozen(id).await {
+                Ok(_) => woken += 1,
+                Err(err) => {
+                    print_error(&format!("[解冻] 子代理 {id} 没有恢复：{err}"))?;
+                    if self.agents.is_parked(id) {
+                        still_parked.push(id.clone());
+                    }
+                }
+            }
+        }
+        let total = parked.len();
+        let mut retry_note = String::new();
+        if still_parked.is_empty() {
+            crate::agents::freeze::remove(&root, &self.session.id);
+        } else {
+            retry_note = format!(
+                "；没恢复的 {} 个仍挂起，下次 /continue 再试",
+                still_parked.len()
+            );
+            frozen.agents = still_parked;
+            if let Err(save_err) = crate::agents::freeze::save(&root, &frozen) {
+                print_error(&format!("[解冻] 冻结记录更新失败：{save_err}"))?;
+                retry_note = "；没恢复的仍挂起，可用 /status agents resume <id> 唤醒".into();
+            }
+        }
+        print_text(
+            &format!(
+                "[解冻] 继续冻结的任务（冻结原因：{}）；恢复了 {woken}/{total} 个子代理{retry_note}\n",
+                frozen.reason
+            ),
+            true,
+        )?;
+        Ok(())
+    }
+
     pub(crate) async fn execute(&mut self, prompt: Option<String>) -> Result<()> {
+        // Continuing a frozen task wakes what the freeze parked before it runs; a new
+        // request does so below, once the request is known to start.
+        if prompt.is_none() {
+            self.thaw(true).await?;
+        }
         let (prompt, attachments) = match prompt {
             Some(prompt) => {
                 let (text, blocks) = self.take_attachments(&prompt)?;
@@ -1595,6 +1745,8 @@ impl Application {
                     "上一个任务还没结束：用 /continue 选择要继续的会话，或用 /new 开新会话".into(),
                 ));
             }
+            // A new request leaves what a freeze parked waiting, and says how to wake it.
+            self.thaw(false).await?;
             if self.session.title.is_none() {
                 self.session.title = prompt.as_deref().and_then(crate::session::title_from);
             }

@@ -1347,6 +1347,7 @@ impl AgentHub {
             },
         )?
         .with_bookkeeping_provider(self.bookkeeping_provider.clone())
+        .with_retry_mode(self.permission.clone())
         .with_model(model)
         .with_pricing(pricing(catalog))
         .with_stall_rounds(self.settings.stall_rounds)

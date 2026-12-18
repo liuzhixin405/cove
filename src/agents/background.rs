@@ -39,6 +39,12 @@ use crate::{
     tools::ToolOutput,
 };
 
+/// The result of an uncertain tool call the user chose to resume past.
+const CONFIRMED_UNCERTAIN: &str = "Interrupted with unknown outcome; the operator confirmed resuming without replay. Inspect the effects before relying on them.";
+
+/// The result of an uncertain tool call of an agent parked by a frozen task.
+const FROZEN_UNCERTAIN: &str = "Interrupted with unknown outcome when the main task froze (the model service could not serve it); it was not run again. Check whether it took effect before relying on it or repeating it.";
+
 /// Background approval requests waiting for the user.
 pub struct ApprovalQueue {
     pending: Mutex<VecDeque<PendingApproval>>,
@@ -1201,6 +1207,51 @@ impl AgentHub {
         message: Option<String>,
         confirm: bool,
     ) -> Result<String> {
+        self.resume_with(id, message, confirm.then_some(CONFIRMED_UNCERTAIN))
+            .await
+    }
+
+    /// Wakes an agent parked when the main task froze. Its uncertain tool calls are
+    /// not replayed: each is recorded as failed with `FROZEN_UNCERTAIN`, which tells
+    /// the agent to check the effect first.
+    pub async fn resume_frozen(self: &Arc<Self>, id: &str) -> Result<String> {
+        self.resume_with(id, None, Some(FROZEN_UNCERTAIN)).await
+    }
+
+    /// The ids of the background agents running now.
+    pub fn running_ids(&self) -> Vec<String> {
+        self.background
+            .running
+            .lock()
+            .map(|running| running.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Parks the agents `ids` because the main task froze. A park can fail after it
+    /// stopped the agent (committing its worktree, or the agent not stopping within
+    /// the wait): the agent is then parked anyway, now or once it stops, so callers
+    /// ask `is_parked` and `is_live` afterwards instead of trusting the park's result.
+    pub async fn park_all(&self, ids: &[String], cancel: &CancellationToken) {
+        for id in ids {
+            // Ignored on purpose: what counts is the state the agent ends up in.
+            let _ = self.park_agent(id, cancel).await;
+        }
+    }
+
+    /// Whether agent `id` is parked and waits to be woken (not running, not gone).
+    pub fn is_parked(&self, id: &str) -> bool {
+        self.find_record(id)
+            .is_ok_and(|record| record.state == Lifecycle::Paused && !self.is_live(&record.id))
+    }
+
+    /// `uncertain`: what an uncertain tool call's result says when the agent is woken
+    /// anyway; none refuses to wake it while one is left.
+    async fn resume_with(
+        self: &Arc<Self>,
+        id: &str,
+        message: Option<String>,
+        uncertain_note: Option<&str>,
+    ) -> Result<String> {
         let mut record = self.find_record(id)?;
         if record.kind == Kind::Main {
             return Err(Error::Session(
@@ -1238,7 +1289,7 @@ impl AgentHub {
             .map(|call| format!("{} {}", call.id, call.name))
             .collect();
         if !uncertain.is_empty() {
-            if !confirm {
+            let Some(note) = uncertain_note else {
                 return Err(Error::Session(format!(
                     "agent {} has tool calls with unknown outcome ({}); inspect its worktree, then run /status agents resume {} confirm \
                      to record them as failed (they are never replayed)",
@@ -1246,13 +1297,15 @@ impl AgentHub {
                     uncertain.join(", "),
                     record.short()
                 )));
-            }
+            };
             for call in &mut session.pending {
                 if call.state == CallState::Uncertain {
                     call.state = CallState::Finished;
                     call.result = Some(ToolOutput {
-                        content: "Interrupted with unknown outcome; the operator confirmed resuming without replay. Inspect the effects before relying on them.".into(),
-                        failed: true, ..Default::default() });
+                        content: note.into(),
+                        failed: true,
+                        ..Default::default()
+                    });
                     session.task_failures += 1;
                     session.task_sticky_failure = true;
                 }
