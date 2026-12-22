@@ -4,6 +4,7 @@ pub mod blocks;
 pub mod completion;
 pub mod console;
 pub mod diagnostics;
+pub mod focus;
 pub mod history;
 pub mod launch;
 pub mod locks;
@@ -28,6 +29,7 @@ use crate::{
     extensions::mcp::{Mcp, McpArgs},
     extensions::{Catalog, HookEvent, Registry},
     memory::store::Memory,
+    model::routing::{ModelPolicy, Purpose},
     safety::permission::{Authorizer, Effect, Permissions},
     safety::verify::{Outcome, Verifier},
     session::workspace::Workspace,
@@ -128,10 +130,16 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     let router = crate::commands::model::new_router(&settings)?;
     crate::app::ui::set_show_reasoning(settings.show_reasoning);
     crate::app::ui::set_live_output(settings.live_output);
-    let traced = |inner: Arc<dyn Provider>| -> Arc<dyn Provider> {
+    // `purpose` is what the router assumes for a request that names no model.
+    let traced = |inner: Arc<dyn Provider>, purpose: Purpose| -> Arc<dyn Provider> {
+        let router = router.clone();
         Arc::new(crate::app::diagnostics::Traced {
             inner,
-            model: settings.model.clone(),
+            unnamed_model: Arc::new(move || {
+                router
+                    .model_for(purpose)
+                    .unwrap_or_else(|| router.main_model())
+            }),
             diagnostics: diagnostics.clone(),
         })
     };
@@ -151,10 +159,13 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             source,
         })
     };
-    let provider = metered(traced(router.clone()), "session");
+    let provider = metered(traced(router.clone(), Purpose::Task), "session");
     // One-off background calls (memory extraction, titles, web summaries, /init,
     // compaction): the `model_fast` model when set.
-    let background = metered(traced(router.background()), "background");
+    let background = metered(
+        traced(router.background(), Purpose::Background),
+        "background",
+    );
     let progress = Arc::new(Progress::default());
     let local = Arc::new(
         LocalTools::new(settings.cwd.clone(), authorizer.clone())?
@@ -273,7 +284,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             // The built-in done review runs as its own agent: its requests must
             // not move the task to another model, and its dropped notices must
             // not use up the image-model notice.
-            provider: metered(traced(router.detached()), "session"),
+            provider: metered(traced(router.detached(), Purpose::Task), "session"),
             background: background.clone(),
             readonly,
             ledger: ledger.clone(),
@@ -303,10 +314,10 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         models.clone(),
         // Sub-agent calls are their own source in the usage ledger, and do not
         // move the main task to another model.
-        metered(traced(router.sub_agents()), "agent"),
+        metered(traced(router.sub_agents(), Purpose::Task), "agent"),
         // Their compaction (often detached, its notices dropped) also leaves the
         // image-model notice to callers whose notices are shown.
-        metered(traced(router.detached()), "agent"),
+        metered(traced(router.detached(), Purpose::Task), "agent"),
         tools.clone(),
         authorizer.clone(),
         input.clone(),
@@ -321,12 +332,24 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         inner: workflow_tools,
         hub: agents.clone(),
     });
+    // Dream runs on the background model, whose window may differ from the main one's.
+    let background_budget: Arc<dyn Fn() -> usize + Send + Sync> = {
+        let router = router.clone();
+        let models = models.clone();
+        Arc::new(move || {
+            let model = router
+                .model_for(Purpose::Background)
+                .unwrap_or_else(|| router.main_model());
+            models.budget(&model).0
+        })
+    };
     let sessions = crate::commands::sessions::Services::start(
         &settings,
         &store,
         memory,
         authorizer.clone(),
         background.clone(),
+        background_budget,
         usage.clone(),
         rules,
         preferences,
@@ -346,7 +369,10 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     .mark_foreground()
     // Compaction and diagnostic analysis are bookkeeping: an overloaded request
     // must not move the task to another model or use up its one fallback.
-    .with_bookkeeping_provider(metered(traced(router.background()), "session"))
+    .with_bookkeeping_provider(metered(
+        traced(router.background(), Purpose::Background),
+        "session",
+    ))
     .with_stall_rounds(settings.stall_rounds)
     .with_compact_ahead(settings.compact_ahead())
     .with_work_tree(sessions.snapshots.clone().map(
@@ -1782,6 +1808,10 @@ impl Application {
         consumer
             .await
             .map_err(|err| Error::Session(format!("输出线程异常退出：{err}")))??;
+        // The task is over, however it ended: show the window to whoever started it.
+        if !self.settings.one_shot && std::io::stdin().is_terminal() {
+            focus::bring_terminal_forward();
+        }
         let (added, removed) = self.workspace.take_line_changes();
         let accounting = &mut self.session.accounting;
         accounting.lines_added = accounting.lines_added.saturating_add(added);

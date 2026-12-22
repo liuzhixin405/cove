@@ -13,9 +13,10 @@ pub struct CompactionPlan {
 
 pub const IMAGE_TOKENS: usize = 1600;
 
-/// Drops thinking blocks of earlier turns: the API needs signed thinking only for
-/// the current tool loop (everything after the last plain user message) and the
-/// last assistant message; older ones only cost context.
+/// Drops thinking blocks of earlier turns, which only cost context; the current tool
+/// loop (everything after the last plain user message) and the last assistant
+/// message keep theirs. After a compaction the signed ones go too
+/// ([`drop_signed_thinking`]): the summary in front of them invalidates them.
 pub fn strip_old_thinking(messages: &mut [Message]) {
     let last = messages
         .iter()
@@ -45,6 +46,46 @@ pub fn strip_old_thinking(messages: &mut [Message]) {
                 .retain(|block| !matches!(block, Block::Thinking(_)));
         }
     }
+}
+
+/// Stands in for an assistant message that held signed thinking alone: empty
+/// content is rejected.
+pub const THINKING_OMITTED: &str = "[earlier reasoning omitted]";
+
+/// Thinking the API checks when it is sent back: a non-empty `signature`, or the
+/// `data` of a redacted block.
+fn signed_thinking(block: &Block) -> bool {
+    let Block::Thinking(value) = block else {
+        return false;
+    };
+    let signed = value
+        .get("signature")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|signature| !signature.is_empty());
+    signed || value.get("data").is_some()
+}
+
+/// Drops the signed thinking of the assistant messages from `from` on; returns how
+/// many blocks were dropped. Signed thinking is bound to everything sent before it:
+/// once cove rewrites an earlier message (masking, withdrawing, a summary), the
+/// thinking after it fails the API's prefix check, which newer models answer with
+/// "HTTP 400 ... bound to a different conversation" (0104). Unsigned thinking
+/// (OpenAI-compatible and local servers) is checked by nobody and stays.
+pub fn drop_signed_thinking(messages: &mut [Message], from: usize) -> usize {
+    let mut dropped = 0;
+    for message in messages.iter_mut().skip(from) {
+        if message.role != Role::Assistant {
+            continue;
+        }
+        let before = message.blocks.len();
+        message.blocks.retain(|block| !signed_thinking(block));
+        let removed = before - message.blocks.len();
+        if removed > 0 && message.blocks.is_empty() {
+            message.blocks.push(Block::Text(THINKING_OMITTED.into()));
+        }
+        dropped += removed;
+    }
+    dropped
 }
 
 pub fn bytes(messages: &[Message]) -> Result<usize> {
@@ -335,6 +376,35 @@ mod tests {
             origin: crate::domain::Origin::Unknown,
         };
         assert_eq!(tokens(&[message]), 4 + IMAGE_TOKENS);
+    }
+
+    /// AC-3 (0104).
+    #[test]
+    fn signed_thinking_is_dropped_from_the_given_message_on() {
+        let signed = || Block::Thinking(serde_json::json!({"type":"thinking","signature":"s"}));
+        let redacted =
+            || Block::Thinking(serde_json::json!({"type":"redacted_thinking","data":"x"}));
+        let unsigned = || Block::Thinking(serde_json::json!({"signature":"","thinking":"local"}));
+        let mut messages = vec![
+            Message::user("first"),
+            assistant(vec![signed(), Block::Text("before".into())]),
+            Message::user("second"),
+            assistant(vec![signed(), redacted(), Block::Text("after".into())]),
+            assistant(vec![signed()]),
+            assistant(vec![unsigned(), Block::Text("local".into())]),
+        ];
+        assert_eq!(drop_signed_thinking(&mut messages, 2), 3);
+        // Before `from`: untouched.
+        assert!(matches!(messages[1].blocks[0], Block::Thinking(_)));
+        // From `from` on: the signed and redacted blocks are gone, the rest stays.
+        assert!(matches!(&messages[3].blocks[..], [Block::Text(text)] if text == "after"));
+        // A message of signed thinking alone keeps a placeholder: empty content is rejected.
+        assert!(matches!(&messages[4].blocks[..], [Block::Text(text)] if text == THINKING_OMITTED));
+        // Unsigned thinking is checked by nobody.
+        assert_eq!(messages[5].blocks.len(), 2);
+        // Nothing left to drop: a second call changes nothing.
+        assert_eq!(drop_signed_thinking(&mut messages, 0), 1);
+        assert_eq!(drop_signed_thinking(&mut messages, 0), 0);
     }
 
     fn tool_call(id: &str) -> Message {

@@ -153,6 +153,14 @@ pub fn refused(err: &Error) -> bool {
     matches!(err, Error::Provider(message) if message.starts_with(REFUSAL))
 }
 
+/// Whether the request sent signed thinking that no longer matches what came before
+/// it: cove rewrote an earlier message, or the system prompt or tools changed. The
+/// official advice is to match this sentence alone, the rest of the message changes
+/// (preserved-thinking/fix-bound-to-a-different-conversation; 0104).
+pub fn thinking_bound_elsewhere(err: &Error) -> bool {
+    matches!(err, Error::Provider(message) if message.contains("The block is bound to a different conversation"))
+}
+
 /// What an account the provider will not serve says: no balance, no quota left, a
 /// suspended or banned account. Lower case; matched in the provider's own message.
 const ACCOUNT_SIGNS: &[&str] = &[

@@ -428,6 +428,9 @@ pub struct Dreamer {
     restore_preview: Mutex<Option<PendingRestore>>,
     /// Where repeated problems become project rules; `None` outside a project.
     rules: Option<Arc<crate::memory::rules::RulesFile>>,
+    /// The context budget of the model a run uses, read when the run starts;
+    /// `None` keeps the agent's default.
+    context_budget: Option<Arc<dyn Fn() -> usize + Send + Sync>>,
 }
 
 struct PendingRestore {
@@ -467,7 +470,13 @@ impl Dreamer {
             task: Mutex::new(None),
             restore_preview: Mutex::new(None),
             rules: None,
+            context_budget: None,
         }
+    }
+
+    pub fn with_context_budget(mut self, budget: Arc<dyn Fn() -> usize + Send + Sync>) -> Self {
+        self.context_budget = Some(budget);
+        self
     }
 
     pub fn with_rules(mut self, rules: Option<Arc<crate::memory::rules::RulesFile>>) -> Self {
@@ -910,6 +919,10 @@ Finish with a brief summary of what you merged, updated or pruned (or that nothi
             },
         )?
         .with_long_cache(false);
+        let agent = match &self.context_budget {
+            Some(budget) => agent.with_context_tokens(budget())?,
+            None => agent,
+        };
         let cancel = self.cancel.child_token();
         let run = agent.run_detached(self.prompt(&sessions), cancel.clone());
         tokio::pin!(run);

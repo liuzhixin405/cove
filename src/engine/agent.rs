@@ -127,13 +127,17 @@ enum Trigger {
 }
 
 /// Roles, block kinds and tool call ids of `messages`: what a summary of them depends
-/// on. Masking old tool output rewrites contents only, so it keeps the shape.
+/// on. Masking old tool output rewrites contents and drops signed thinking (0104),
+/// so it keeps the shape: thinking blocks are left out of it.
 fn shape(messages: &[Message]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for message in messages {
         (message.role == Role::User).hash(&mut hasher);
         for block in &message.blocks {
+            if matches!(block, Block::Thinking(_)) {
+                continue;
+            }
             std::mem::discriminant(block).hash(&mut hasher);
             match block {
                 Block::ToolUse { id, .. } | Block::ToolResult { id, .. } => id.hash(&mut hasher),
@@ -1488,6 +1492,8 @@ impl Agent {
             session.messages[pre.boundary..].to_vec(),
         );
         context::strip_old_thinking(&mut messages);
+        // The summary in front invalidates every signed thinking kept (0104).
+        context::drop_signed_thinking(&mut messages, 0);
         let before = context::tokens(&session.messages).max(pre.before_tokens);
         let after = context::tokens(&messages);
         if after >= before || after > self.compaction_threshold() {
@@ -1713,6 +1719,8 @@ impl Agent {
         };
         let mut messages = context::assemble(summary, &session.current_request, plan.suffix);
         context::strip_old_thinking(&mut messages);
+        // The summary in front invalidates every signed thinking kept (0104).
+        context::drop_signed_thinking(&mut messages, 0);
         let after = context::tokens(&messages);
         if after >= plan.before_tokens || after > self.context_limit() {
             return Err(Error::Limit(
@@ -2508,6 +2516,9 @@ impl Agent {
         // After a failed end-of-task check: what could change its result, counted when
         // the failure went to the model (see `what_could_change_the_checks`).
         let mut failed_checks_at: Option<(u32, u32)> = None;
+        // Signed thinking was dropped after "bound to a different conversation" and
+        // no reply has come since: the same error again is reported, not retried.
+        let mut thinking_dropped = false;
         loop {
             if cancel.is_cancelled() {
                 return Err(Error::Cancelled);
@@ -2703,10 +2714,20 @@ impl Agent {
             let response =
                 match self.request_end(session, persistence, started, previous_cost, result) {
                     Ok(response) => {
+                        thinking_dropped = false;
                         if response.usage_reported {
                             self.calibrate(estimated_tokens, response.usage.input);
                         }
                         response
+                    }
+                    Err(err)
+                        if crate::model::provider::thinking_bound_elsewhere(&err)
+                            && !thinking_dropped =>
+                    {
+                        thinking_dropped = true;
+                        self.drop_stale_thinking(session, persistence, &events, &cancel)
+                            .await?;
+                        continue;
                     }
                     Err(err) if crate::model::provider::refused(&err) => {
                         let withdrawn =
@@ -3444,6 +3465,31 @@ impl Agent {
         }
         persistence.save(session)?;
         Ok(false)
+    }
+
+    /// "HTTP 400 ... bound to a different conversation": signed thinking in the
+    /// history no longer matches what was sent before it. Following the official
+    /// fix, every signed thinking block is dropped (the error can name a position
+    /// lower than the array index when two messages of one role follow each other)
+    /// and the conversation is saved that way, so the next request, and every later
+    /// one, passes (0104).
+    async fn drop_stale_thinking(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        let dropped = context::drop_signed_thinking(session.messages.rewrite(), 0);
+        persistence.save(session)?;
+        emit(
+            events,
+            cancel,
+            Event::Notice(format!(
+                "模型服务说历史里的思考块已失效（之前的内容被改写过），已去掉 {dropped} 个带签名的思考块，重发一次。"
+            )),
+        )
+        .await
     }
 
     /// Context overflow: shrink the budget to the window the server named (saved

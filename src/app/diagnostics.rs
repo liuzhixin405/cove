@@ -474,7 +474,9 @@ impl Diagnostics {
 /// Provider decorator writing one trace line per model call (and per compaction).
 pub struct Traced {
     pub inner: Arc<dyn Provider>,
-    pub model: String,
+    /// The model the router gives a request that names none; a failed request has no
+    /// reply to read it from.
+    pub unnamed_model: Arc<dyn Fn() -> String + Send + Sync>,
     pub diagnostics: Arc<Diagnostics>,
 }
 
@@ -503,7 +505,7 @@ impl Provider for Traced {
                 .and_then(|response| response.model.clone())
                 .or(requested)
                 .filter(|model| !model.is_empty())
-                .unwrap_or_else(|| self.model.clone());
+                .unwrap_or_else(|| (self.unnamed_model)());
             let mut fields = json!({
                 "model": model, "messages": messages, "est_tokens": est_tokens,
                 "tools": tools, "ms": ms,
@@ -1384,6 +1386,40 @@ pub fn format_checks(checks: &[Check], diagnostics: Option<&Diagnostics>) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Failing;
+
+    impl Provider for Failing {
+        fn stream(
+            &self,
+            _: ModelRequest,
+            _: mpsc::Sender<Event>,
+            _: CancellationToken,
+        ) -> BoxFuture<'_, Result<ModelResponse>> {
+            Box::pin(async { Err(crate::domain::Error::Tool("boom".into())) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_without_a_model_is_traced_as_the_routers_choice() {
+        let dir = tempfile::tempdir().unwrap();
+        let diagnostics = Arc::new(Diagnostics::new(dir.path()));
+        let traced = Traced {
+            inner: Arc::new(Failing),
+            unnamed_model: Arc::new(|| "fast-model".to_owned()),
+            diagnostics: diagnostics.clone(),
+        };
+        let request = crate::model::oneshot::text_request("system", "prompt".to_owned(), 16);
+        let (events, _receiver) = mpsc::channel(1);
+
+        let result = traced
+            .stream(request, events, CancellationToken::new())
+            .await;
+
+        assert!(result.is_err());
+        let lines = JsonLog::new(dir.path().join("trace.jsonl"), u64::MAX).tail(1);
+        assert_eq!(lines[0]["model"], "fast-model");
+    }
 
     #[test]
     fn logs_rotate_once_and_tail_spans_both_files() {

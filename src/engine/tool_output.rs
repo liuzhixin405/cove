@@ -63,6 +63,8 @@ pub fn withdraw_latest(history: &mut History) -> usize {
             withdrawn += 1;
         }
     }
+    // The thinking after the withdrawn results was bound to them (0104).
+    crate::engine::context::drop_signed_thinking(messages, index);
     withdrawn
 }
 
@@ -231,18 +233,25 @@ impl OutputPolicy {
             return None;
         }
         let messages = history.rewrite();
+        // The first message changed: the signed thinking after it is bound to what
+        // was there before (0104).
+        let mut first_changed: Option<usize> = None;
+        let mut note_change = |index: usize| {
+            first_changed = Some(first_changed.map_or(index, |first| first.min(index)));
+        };
         let mut deduped = 0;
         if dedupe {
             for (m, b, stub) in stubs {
                 if let Block::ToolResult { content, .. } = &mut messages[m].blocks[b] {
                     *content = stub;
                     deduped += 1;
+                    note_change(m);
                 }
             }
         }
         let (mut masked, mut saved) = (0, 0);
         if disk && std::fs::create_dir_all(dir).is_ok() {
-            for message in &mut messages[..cutoff] {
+            for (index, message) in messages[..cutoff].iter_mut().enumerate() {
                 for block in &mut message.blocks {
                     let Block::ToolResult { id, content, .. } = block else {
                         continue;
@@ -273,12 +282,16 @@ impl OutputPolicy {
                     let estimate = text_tokens(content);
                     saved += estimate;
                     masked += 1;
+                    note_change(index);
                     *content = format!(
                         "{MASKED_PREFIX} {name} result, ~{estimate} tokens, saved to {}; read it with the read tool (offset and limit) if it is needed again]",
                         crate::paths::display(&file)
                     );
                 }
             }
+        }
+        if let Some(first) = first_changed {
+            crate::engine::context::drop_signed_thinking(messages, first);
         }
         (masked + deduped > 0).then(|| {
             format!(
@@ -446,6 +459,76 @@ mod tests {
         assert!(
             !content(&messages[9]).starts_with(MASKED_PREFIX),
             "the latest stays"
+        );
+    }
+
+    fn signed_call(id: &str) -> Message {
+        let mut message = call(id, "read");
+        message.blocks.insert(
+            0,
+            Block::Thinking(json!({"type": "thinking", "thinking": "t", "signature": "s"})),
+        );
+        message
+    }
+
+    /// Signed thinking blocks per message.
+    fn signed_counts(messages: &[Message]) -> Vec<usize> {
+        messages
+            .iter()
+            .map(|message| {
+                message
+                    .blocks
+                    .iter()
+                    .filter(|block| matches!(block, Block::Thinking(value) if value["signature"] == "s"))
+                    .count()
+            })
+            .collect()
+    }
+
+    /// AC-1 (0104).
+    #[test]
+    fn rewriting_a_result_drops_the_signed_thinking_after_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = OutputPolicy::new(BASE_WINDOW, Some(dir.path().join("tool-outputs")));
+        let big = |n: usize| format!("{n}{}", "data ".repeat(30_000));
+        let mut messages = History::new();
+        messages.push(Message::user("task"));
+        for n in 0..4 {
+            messages.push(signed_call(&format!("r{n}")));
+            messages.push(result(&format!("r{n}"), big(n)));
+        }
+        // The first result is masked: every signed thinking after it goes, the one
+        // before it (in the call that asked for it) stays.
+        assert!(policy.mask(&mut messages).is_some());
+        assert!(content(&messages[2]).starts_with(MASKED_PREFIX));
+        assert_eq!(signed_counts(&messages), [0, 1, 0, 0, 0, 0, 0, 0, 0]);
+        // Without a rewrite nothing changes.
+        let mut small = History::new();
+        small.push(Message::user("task"));
+        small.push(signed_call("a"));
+        small.push(result("a", "short".into()));
+        assert!(policy.mask(&mut small).is_none());
+        assert_eq!(signed_counts(&small), [0, 1, 0]);
+    }
+
+    /// AC-2 (0104).
+    #[test]
+    fn withdrawing_drops_the_signed_thinking_after_it() {
+        let mut messages = History::new();
+        messages.push(Message::user("task"));
+        messages.push(signed_call("a"));
+        messages.push(result("a", "first".into()));
+        messages.push(signed_call("b"));
+        messages.push(result("b", "second".into()));
+        let mut answer = signed_call("c");
+        answer.blocks.truncate(1);
+        messages.push(answer);
+        assert_eq!(withdraw_latest(&mut messages), 1);
+        assert!(content(&messages[4]).starts_with(WITHDRAWN_PREFIX));
+        assert_eq!(signed_counts(&messages), [0, 1, 0, 1, 0, 0]);
+        // The answer held thinking alone: a placeholder keeps it non-empty.
+        assert!(
+            matches!(&messages[5].blocks[..], [Block::Text(text)] if text == crate::engine::context::THINKING_OMITTED)
         );
     }
 }

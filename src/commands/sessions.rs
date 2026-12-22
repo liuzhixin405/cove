@@ -92,6 +92,7 @@ impl Services {
         memory: Arc<Memory>,
         authorizer: Arc<dyn Authorizer>,
         background: Arc<dyn Provider>,
+        background_budget: Arc<dyn Fn() -> usize + Send + Sync>,
         ledger: Arc<UsageLedger>,
         rules: Option<Arc<crate::memory::rules::RulesFile>>,
         preferences: Arc<crate::memory::preferences::Preferences>,
@@ -166,7 +167,8 @@ impl Services {
                     settings.prices,
                     auto_off,
                 )
-                .with_rules(rules),
+                .with_rules(rules)
+                .with_context_budget(background_budget),
             ),
             memory,
             ledger,

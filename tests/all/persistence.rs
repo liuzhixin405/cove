@@ -621,7 +621,7 @@ fn long_history(session: &mut Session) {
 }
 
 #[tokio::test]
-async fn compaction_archives_original_and_preserves_request_tool_pairs_and_signature() {
+async fn compaction_archives_original_and_preserves_request_tool_pairs_and_drops_signatures() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let store = Store::open(data.path()).unwrap();
@@ -648,8 +648,9 @@ async fn compaction_archives_original_and_preserves_request_tool_pairs_and_signa
             .unwrap()
             .contains("Keep the exact current requirement")
     );
+    // The summary in front invalidates the signed thinking kept after it (0104).
     assert!(
-        serde_json::to_string(&session.messages)
+        !serde_json::to_string(&session.messages)
             .unwrap()
             .contains("keep-me")
     );
@@ -1399,6 +1400,119 @@ async fn a_refused_context_is_not_sent_again_unchanged() {
         .unwrap();
     drain.await.unwrap();
     assert_eq!(*provider.refusals.lock().unwrap(), 1);
+}
+
+/// Answers "bound to a different conversation", as newer Claude models do, every
+/// request that sends thinking signed "stale" (or every request, `always`); answers
+/// the rest like `Fake`.
+struct Binding {
+    always: bool,
+    errors: Mutex<u32>,
+    inner: Arc<Fake>,
+}
+
+impl Provider for Binding {
+    fn stream(
+        &self,
+        request: ModelRequest,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ModelResponse>> {
+        let stale = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .any(|block| matches!(block, Block::Thinking(value) if value["signature"] == "stale"));
+        if self.always || stale {
+            *self.errors.lock().unwrap() += 1;
+            return Box::pin(async {
+                Err(Error::Provider(
+                    "HTTP 400 Bad Request: messages.1.content.0: Invalid `signature` in `thinking` block. The block is bound to a different conversation. Remove the block, or set `thinking.block_binding.prefix_mismatch_behavior` to \"drop_block\".".into(),
+                ))
+            });
+        }
+        self.inner.stream(request, events, cancel)
+    }
+}
+
+/// A finished earlier turn whose thinking the service no longer accepts.
+fn stale_history(session: &mut Session) {
+    session.messages = vec![
+        Message::user("earlier"),
+        Message {
+            role: Role::Assistant,
+            blocks: vec![
+                Block::Thinking(json!({"type":"thinking","thinking":"old","signature":"stale"})),
+                Block::Text("earlier answer".into()),
+            ],
+            origin: cove::domain::Origin::Unknown,
+        },
+    ]
+    .into();
+}
+
+/// AC-5 (0104).
+#[tokio::test]
+async fn thinking_bound_to_another_conversation_is_dropped_and_sent_once_more() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let (_, tools) = setup(root.path(), &store);
+    let mut session = session(root.path());
+    stale_history(&mut session);
+    let provider = Arc::new(Binding {
+        always: false,
+        errors: Mutex::new(0),
+        inner: Fake::new(vec![response(vec![Block::Text("done".into())])]),
+    });
+    let (tx, drain) = events();
+    agent(provider.clone(), tools.clone(), 5)
+        .run_in(
+            &mut session,
+            Some("next".into()),
+            &store,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    drain.await.unwrap();
+    assert_eq!(*provider.errors.lock().unwrap(), 1);
+    // Saved without the stale thinking, so later requests pass as well.
+    let loaded = store.load(&session.id).unwrap();
+    let saved = serde_json::to_string(&loaded.messages).unwrap();
+    assert!(
+        !saved.contains("stale") && saved.contains("earlier answer"),
+        "{saved}"
+    );
+
+    // A service that keeps answering so: sent once more, then the error is reported.
+    let mut session = self::session(root.path());
+    stale_history(&mut session);
+    let provider = Arc::new(Binding {
+        always: true,
+        errors: Mutex::new(0),
+        inner: Fake::new(Vec::new()),
+    });
+    let (tx, drain) = events();
+    let failed = agent(provider.clone(), tools, 5)
+        .run_in(
+            &mut session,
+            Some("next".into()),
+            &store,
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+    drain.await.unwrap();
+    let Err(Error::Provider(message)) = failed else {
+        panic!("{failed:?}");
+    };
+    assert!(
+        message.contains("bound to a different conversation"),
+        "{message}"
+    );
+    assert_eq!(*provider.errors.lock().unwrap(), 2);
 }
 
 /// A reply that leaves the token estimate uncalibrated, with `cache_read` tokens
