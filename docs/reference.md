@@ -2,7 +2,9 @@
 
 本文是完整的功能与实现细节参考；日常使用请先看 [使用说明](../README.md)。
 
-cove 是聚焦编码任务的终端 Agent，用 Rust 编写，项目名和可执行文件名为 **cove**。当前版本 **0.9.10**：单个可执行文件，常驻交互控制台加单次任务模式，用户命令集中在少量入口下。架构与设计原则见 [架构设计](design.md)，扩展配置见 [扩展使用说明](extensions.md)。
+cove 是聚焦编码任务的终端 Agent，用 Rust 编写，项目名和可执行文件名为 **cove**。当前版本 **0.10.0**：单个可执行文件，常驻交互控制台加单次任务模式，用户命令集中在少量入口下。架构与设计原则见 [架构设计](design.md)，扩展配置见 [扩展使用说明](extensions.md)。
+
+0.10.0 让编辑器可以驱动 cove：新增 `--acp` 选项以 Agent Client Protocol v1 子进程启动，在 stdin/stdout 上收发按行 JSON-RPC，stdout 只保留协议消息、诊断输出改走 stderr；与 `-p`、位置提示、`--resume`、`--continue`、`--doctor`、`--list-sessions`、`--dump-system-prompt` 互斥。支持 `initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`，以及 `session/update` 和 `session/request_permission`：用户输入、助手回复、工具调用（只读并发时也按调用 id 配对）与结果、计划和审批（允许这一次、本会话、本项目或拒绝，用 `--permission default` 在编辑器里逐项审批）映射为 ACP 更新；`session/load` 先按原顺序重放完整历史再返回成功；提示支持文本、资源链接和内嵌文本资源。编辑器在 `session/new`、`session/load` 里提供的 `mcpServers` 只接受 stdio 配置，视为客户端的显式配置（工具执行仍受当前权限模式约束），`env` 只在内存传给服务进程，不写入会话或 trace。暂不支持编辑器的 `fs/*`、`terminal/*`、图片/音频输入、HTTP/SSE MCP、会话列表和模型/模式切换。终端与 ACP 共用 `app::assemble` 的装配，每个 ACP 会话对应独立的 `Application`，同一工作区共享引用计数的租约。
 
 0.9.10 修掉改写历史后带签名思考失效的问题，并补两个小改进。Claude 的带签名 thinking 绑定它前面的 system、tools 和全部更早的消息，cove 改写已发出的历史（旧工具输出外置、重复结果合并、被拒绝后撤回工具结果、压缩）后，其后的签名思考过不了前缀检查，Sonnet 5.6 直接回 400：现在从第一条改动的消息起把其后的签名思考全部去掉（只剩思考的助手消息换成一行占位文字），压缩保留的部分同样去掉；任务请求仍收到「The block is bound to a different conversation」时，去掉历史里全部签名思考、保存后重发一次，再报才结束任务。后台请求（dream）失败时 trace 现在记路由器实际选的模型，dream 也按后台模型的上下文窗口估算，不再用默认的四万多窗口。Windows 交互会话在任务结束（成败或中断）时把终端窗口切到前台，最小化的先还原，系统拒绝时闪任务栏；设 `COVE_FOCUS_ON_DONE=0` 关闭。
 
