@@ -1392,6 +1392,7 @@ impl AgentHub {
                         name,
                         failed,
                         output,
+                        ..
                     } => {
                         let first =
                             crate::text::short(output.lines().next().unwrap_or_default(), 160);

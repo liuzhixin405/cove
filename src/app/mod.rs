@@ -1,5 +1,6 @@
 //! Assembly root and terminal front end: builds the Application, runs the REPL and one-shot tasks, setup, launch/restart, UI, diagnostics.
 
+pub mod acp;
 pub mod blocks;
 pub mod completion;
 pub mod console;
@@ -41,15 +42,43 @@ use crate::{
 };
 
 pub async fn run(settings: Settings) -> anyhow::Result<()> {
-    // The input reads the session's mode live (questions with a default stop waiting
-    // in auto/bypass); the permissions it reads are made with the input, so they are
-    // filled in below.
-    let session_permissions: Arc<std::sync::OnceLock<std::sync::Weak<Permissions>>> =
-        Default::default();
     let input: Option<Arc<dyn UserInput>> = if settings.interactive
         && std::io::stdin().is_terminal()
         && std::io::stderr().is_terminal()
     {
+        Some(Arc::new(ConsoleInput))
+    } else {
+        None
+    };
+    let Some(mut app) = assemble(settings, Frontend::terminal(input)).await? else {
+        return Ok(());
+    };
+    run_application(&mut app).await
+}
+
+pub(crate) struct Frontend {
+    pub(crate) input: Option<Arc<dyn UserInput>>,
+    pub(crate) workspace_lease: Option<Arc<Lease>>,
+    pub(crate) mcp_servers: Vec<crate::extensions::Sourced<crate::extensions::ServerConfig>>,
+}
+
+impl Frontend {
+    fn terminal(input: Option<Arc<dyn UserInput>>) -> Self {
+        Self {
+            input,
+            workspace_lease: None,
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
+pub(crate) async fn assemble(
+    settings: Settings,
+    frontend: Frontend,
+) -> anyhow::Result<Option<Application>> {
+    let session_permissions: Arc<std::sync::OnceLock<std::sync::Weak<Permissions>>> =
+        Default::default();
+    let input = frontend.input.map(|input| {
         let permissions = session_permissions.clone();
         let started = settings.permission;
         let mode: crate::safety::permission::ModeSource = Arc::new(move || {
@@ -58,13 +87,8 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
                 .and_then(std::sync::Weak::upgrade)
                 .map_or(started, |permissions| permissions.chosen_mode())
         });
-        Some(Arc::new(crate::safety::unattended::Unattended::new(
-            Arc::new(ConsoleInput),
-            mode,
-        )))
-    } else {
-        None
-    };
+        Arc::new(crate::safety::unattended::Unattended::new(input, mode)) as Arc<dyn UserInput>
+    });
     crate::process::set_lock_wait(Arc::new(crate::app::locks::ToolLocks {
         input: input.clone(),
     }));
@@ -88,7 +112,10 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             true,
         )?;
     }
-    let workspace_lease = store.acquire_workspace(&settings.cwd)?;
+    let workspace_lease = match frontend.workspace_lease {
+        Some(lease) => lease,
+        None => Arc::new(store.acquire_workspace(&settings.cwd)?),
+    };
     // Before any tool or prompt text names the shell.
     if let Some(value) = settings
         .file
@@ -206,8 +233,13 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             true,
         )?,
     }
+    let mut mcp_servers = catalog.servers.clone();
+    for server in frontend.mcp_servers {
+        mcp_servers.retain(|configured| configured.id != server.id);
+        mcp_servers.push(server);
+    }
     let mcp = Arc::new(Mcp::new(
-        catalog.servers.clone(),
+        mcp_servers,
         &settings.cwd,
         std::env::current_exe()?,
         settings.trust_extensions,
@@ -443,7 +475,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     let agent = crate::commands::extensions::turn_hooks(agent, &settings, &skills);
     if settings.dump_system_prompt {
         print_text(&format!("{}\n", agent.system_prompt()), false)?;
-        return Ok(());
+        return Ok(None);
     }
     let (session, lease) = match &settings.resume {
         Some(id) => {
@@ -461,10 +493,10 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     store.save(&session)?;
     workspace.activate(session.current_checkpoint.as_deref())?;
     // The interactive console names the session in its banner instead.
-    if settings.one_shot || !crate::app::console::supported() {
+    if !settings.cli.acp && (settings.one_shot || !crate::app::console::supported()) {
         print_text(&format!("[session] {}\n", session.id), true)?;
     }
-    let mut app = Application {
+    let app = Application {
         tools,
         registry,
         catalog,
@@ -498,6 +530,10 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         typed: None,
     };
     app.sessions.maintain(&app.store, &app.session.id);
+    Ok(Some(app))
+}
+
+async fn run_application(app: &mut Application) -> anyhow::Result<()> {
     let outcome = app.interact().await;
     if let Err(err) = &outcome {
         app.record_failure("run", err);
@@ -514,7 +550,7 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
         let _ = print_text(&notice, true);
     }
     app.apply_titles();
-    crate::commands::agents::shutdown(&mut app).await;
+    crate::commands::agents::shutdown(app).await;
     let cleanup = app.close_session().await;
     match (outcome, cleanup) {
         (Ok(()), Ok(())) => Ok(()),
@@ -523,6 +559,16 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             Err(Error::Session(format!("{err}; shutdown: {cleanup}")).into())
         }
     }
+}
+
+pub(crate) async fn shutdown_acp(app: &mut Application) -> Result<()> {
+    if let Some(server) = app.remote_server.take() {
+        server.stop().await;
+    }
+    app.sessions.shutdown().await;
+    app.apply_titles();
+    crate::commands::agents::shutdown(app).await;
+    app.close_session().await
 }
 
 impl Application {
@@ -1027,7 +1073,7 @@ pub(crate) struct Application {
     pub(crate) input: Option<Arc<dyn UserInput>>,
     pub(crate) session: Session,
     pub(crate) lease: Lease,
-    pub(crate) _workspace_lease: Lease,
+    pub(crate) _workspace_lease: Arc<Lease>,
     pub(crate) progress: Arc<Progress>,
     /// Main model provider (trace-decorated).
     #[allow(dead_code)] // For commands that call the main model directly.
@@ -1731,6 +1777,28 @@ impl Application {
     }
 
     pub(crate) async fn execute(&mut self, prompt: Option<String>) -> Result<()> {
+        self.execute_with(prompt, None).await
+    }
+
+    pub(crate) async fn execute_acp(
+        &mut self,
+        prompt: String,
+        events: mpsc::Sender<crate::domain::Event>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        self.execute_with(prompt.into(), Some((events, cancel)))
+            .await
+    }
+
+    async fn execute_with(
+        &mut self,
+        prompt: Option<String>,
+        event_sink: Option<(mpsc::Sender<crate::domain::Event>, CancellationToken)>,
+    ) -> Result<()> {
+        let acp_frontend = event_sink.is_some();
+        crate::process::set_lock_wait(Arc::new(crate::app::locks::ToolLocks {
+            input: self.input.clone(),
+        }));
         // Continuing a frozen task wakes what the freeze parked before it runs; a new
         // request does so below, once the request is known to start.
         if prompt.is_none() {
@@ -1783,11 +1851,18 @@ impl Application {
             // Refusals tighten scripts only within their task.
             self.permissions.begin_task();
         }
-        let cancel = CancellationToken::new();
+        let (events, consumer, cancel) = match event_sink {
+            Some((events, cancel)) => (events, None, cancel),
+            None => {
+                let cancel = CancellationToken::new();
+                let (events, receiver) = mpsc::channel(64);
+                let consumer = tokio::spawn(consume_events(receiver, cancel.clone()));
+                (events, Some(consumer), cancel)
+            }
+        };
+        let acp_events = acp_frontend.then(|| events.clone());
         self.remote.set_scope(&self.session.id, &self.settings.cwd);
         self.remote.task_started(&cancel);
-        let (events, receiver) = mpsc::channel(64);
-        let consumer = tokio::spawn(consume_events(receiver, cancel.clone()));
         self.progress.attach(Some(events.clone()));
         let result = drive(
             self.agent.run_with(
@@ -1805,11 +1880,13 @@ impl Application {
         // The consumer ends only when every sender, including this one, is gone.
         self.progress.attach(None);
         self.remote.task_ended();
-        consumer
-            .await
-            .map_err(|err| Error::Session(format!("输出线程异常退出：{err}")))??;
+        if let Some(consumer) = consumer {
+            consumer
+                .await
+                .map_err(|err| Error::Session(format!("输出线程异常退出：{err}")))??;
+        }
         // The task is over, however it ended: show the window to whoever started it.
-        if !self.settings.one_shot && std::io::stdin().is_terminal() {
+        if !acp_frontend && !self.settings.one_shot && std::io::stdin().is_terminal() {
             focus::bring_terminal_forward();
         }
         let (added, removed) = self.workspace.take_line_changes();
@@ -1823,17 +1900,36 @@ impl Application {
             // what was done, and the stop is the outcome (`-p` exits non-zero).
             Err(Error::Stopped(stopped)) => {
                 flushed?;
-                print_report(&stopped.report)?;
+                if !acp_frontend {
+                    print_report(&stopped.report)?;
+                } else if matches!(&stopped.stop, crate::engine::agent::Stop::Stalled(_))
+                    && let Some(events) = &acp_events
+                {
+                    events
+                        .send(crate::domain::Event::Notice(
+                            "任务因连续无进展而提前停止，尚未完成。".into(),
+                        ))
+                        .await
+                        .map_err(|_| Error::Session("ACP event receiver closed".into()))?;
+                }
                 return Err(Error::Stopped(stopped));
             }
             result => result?,
         };
         flushed?;
-        print_report(&report)?;
+        if !acp_frontend {
+            print_report(&report)?;
+        }
         if report.verification == Some(Outcome::Failed) {
-            return Err(Error::Tool(
-                "自动验证仍未通过，任务尚未完成；可让模型继续修复，或用 /diff 查看改动".into(),
-            ));
+            let message = "自动验证仍未通过，任务尚未完成；可让模型继续修复，或用 /diff 查看改动";
+            if let Some(events) = &acp_events {
+                events
+                    .send(crate::domain::Event::Notice(message.into()))
+                    .await
+                    .map_err(|_| Error::Session("ACP event receiver closed".into()))?;
+                return Ok(());
+            }
+            return Err(Error::Tool(message.into()));
         }
         if report.unrecovered_tool_failure && self.settings.one_shot {
             return Err(Error::Tool(format!(

@@ -82,6 +82,8 @@ Get-Content error.log | cove -p "这个报错是什么原因"    # 管道内容�
 cove -p "分析这段代码的问题" --permission plan          # 只读
 ```
 
+**接入支持 ACP v1 的编辑器**：将编辑器的 Agent 命令设为 `cove --acp`。ACP 使用 stdin/stdout 上的 JSON-RPC；要在编辑器里逐项审批，请同时传 `--permission default`（默认仍是 `bypass`）。支持会话恢复、工具与计划更新、审批、取消和 stdio MCP。当前不支持编辑器文件系统/终端协议、图片/音频输入或 HTTP/SSE MCP。详见[技术参考](docs/reference.md#项目命令诊断与命令行)。
+
 ## 权限与安全
 
 **默认是 `bypass` 模式**：除了拒绝规则和灾难命令，什么都直接做，不询问。想先审批再执行，用 `--permission default` 启动，或在会话里 `/mode default save`（写入配置的 `permission_mode`）。

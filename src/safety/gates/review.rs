@@ -262,7 +262,7 @@ impl Reviewer {
                 finished = &mut run => break finished,
                 Some(event) = receiver.recv() => match event {
                     Event::Usage { .. } => model_calls += 1,
-                    Event::ToolStarted { name, input } => {
+                    Event::ToolStarted { name, input, .. } => {
                         let argument = crate::engine::progress::main_argument(&input);
                         latest_tool = Some(format!("{name} {}", crate::text::short(&argument, 60)));
                     }

@@ -227,6 +227,7 @@ pub async fn consume_events(
                     ))?;
                 }
                 AgentEvent::ToolFinished {
+                    id: _,
                     name,
                     failed,
                     output,
@@ -258,6 +259,7 @@ pub async fn consume_events(
                     err(format!("\n[tool] {}\n", crate::text::visible(&name)))?
                 }
                 AgentEvent::ToolFinished {
+                    id: _,
                     name,
                     failed,
                     output,
@@ -386,7 +388,7 @@ async fn rich_events(mut receiver: tokio::sync::mpsc::Receiver<AgentEvent>) -> s
                 line_done = text.ends_with('\n');
                 console::write(false, &format!("{REASONING}{text}\x1b[0m"))?;
             }
-            AgentEvent::ToolStarted { name, input } => {
+            AgentEvent::ToolStarted { name, input, .. } => {
                 // The title is written with the first live output or the result,
                 // so calls running side by side do not leave a row of bare titles.
                 let title = render::tool_title(&name, &input);
@@ -429,6 +431,7 @@ async fn rich_events(mut receiver: tokio::sync::mpsc::Receiver<AgentEvent>) -> s
                 console::write(false, &out)?;
             }
             AgentEvent::ToolFinished {
+                id: _,
                 name,
                 failed,
                 output,

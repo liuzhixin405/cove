@@ -2209,10 +2209,14 @@ impl Agent {
         index: usize,
     ) -> Result<Option<String>> {
         let call = session.pending[index].clone();
+        if let Some(input) = &self.user_input {
+            input.tool_call_started(&call.id, &call.name, &call.input);
+        }
         emit(
             events,
             cancel,
             Event::ToolStarted {
+                id: call.id.clone(),
                 name: call.name.clone(),
                 input: call.input.clone(),
             },
@@ -2268,9 +2272,12 @@ impl Agent {
                 ..Default::default()
             }),
             None => {
-                self.tools
-                    .execute(call.name.clone(), call.input.clone(), cancel.clone())
-                    .await
+                crate::domain::with_tool_call(
+                    call.id.clone(),
+                    self.tools
+                        .execute(call.name.clone(), call.input.clone(), cancel.clone()),
+                )
+                .await
             }
         };
         if let Some(ledger) = ledger {
@@ -2361,7 +2368,13 @@ impl Agent {
                             failed: true,
                             ..Default::default()
                         }),
-                        None => self.tools.execute(call.name, call.input, cancel).await,
+                        None => {
+                            crate::domain::with_tool_call(
+                                call.id,
+                                self.tools.execute(call.name, call.input, cancel),
+                            )
+                            .await
+                        }
                     }
                 }
             })
@@ -2471,16 +2484,21 @@ impl Agent {
         if !output.refused && !crate::tools::meta::non_mutating_tool(&call.name) {
             report.changing_tools_run += 1;
         }
+        if let Some(input) = &self.user_input {
+            input.tool_call_finished(&call.id);
+        }
         emit(
             events,
             cancel,
             Event::ToolFinished {
+                id: call.id.clone(),
                 name: call.name,
                 failed: output.failed,
                 output: output.content,
             },
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn run_loop(

@@ -486,6 +486,9 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 
 命令行：
 
+- `--acp` 以 Agent Client Protocol v1 子进程启动，通过 stdin/stdout 收发按行 JSON-RPC；stdout 保留给协议消息，诊断输出走 stderr。与 `-p`、位置提示、`--resume`、`--continue`、`--doctor`、`--list-sessions`、`--dump-system-prompt` 互斥。编辑器提供 `cwd` 来新建或恢复会话；使用 `--permission default` 可在编辑器中审批，默认权限仍为 `bypass`。
+- ACP 支持 `initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`、`session/update` 和 `session/request_permission`。加载会话时先按原顺序重放用户输入、助手回复、工具调用和结果，再回复 `session/load`。提示支持文本、资源链接和内嵌文本资源；工具调用、计划、审批和取消映射为 ACP 更新。
+- `session/new`、`session/load` 的 `mcpServers` 仅接受 stdio 配置，`env` 按 ACP 规范写成 `[{"name":…,"value":…}]`（也接受字符串映射）。客户端配置视为已信任，但工具操作仍经过当前权限模式；环境变量只在内存中传给 MCP 进程，不写入 ACP 会话或 trace。暂不支持 ACP 的 `fs/*`、`terminal/*`、图片/音频、HTTP/SSE MCP、会话列表及模型/模式切换；编辑器未保存的文件内容不会自动同步给 cove。
 - `-p` 会把**管道传入的 stdin** 附加到提示词后（`cat app.log | cove -p "解释"`，也可只用管道 `cove -p < prompt.txt`）：最多 8 MiB，去掉 PowerShell 写入的 UTF-8 BOM，截断时不切断多字节字符并给出警告。stdin 是普通文件或 stderr 是终端时一直等待数据；否则（IDE、CI、其他 Agent 启动且从不写入的 stdin）最多等 3 秒首字节，超时警告并忽略。
 - `--file <路径>`（可重复）把不超过 256 KiB 的 UTF-8 文本文件作为数据附加到 `-p` 提示词；`--image <路径>`（可重复）附加 PNG/JPEG/GIF/WebP 图片，处理方式与 `@路径` 附件相同（缩放到 ≤1568 px、≤5 MB）。
 - `-r` 是 `--resume` 的简写；`--dump-system-prompt` 打印按当前目录生成的完整系统提示词后退出（恢复的会话沿用自己记下的项目上下文，见“历史”一节）。
@@ -921,6 +924,8 @@ Git worktree 不是操作系统、网络或进程沙箱：竞速方案的 Agent 
 [持久化测试](../tests/all/persistence.rs)覆盖会话租约、状态损坏、结果不确定时禁止重放、继续时保留失败、完整归档与压缩、累计计费、文件漂移和回退边界。[CLI 测试](../tests/all/cli.rs)另外覆盖管道 REPL、多轮历史、跨进程继续、`/handoff` 交接（请求前缀与上一轮逐字节相同、新会话只带交接消息、原会话不变）与 `/back`、恢复后的 diff/回退，以及未知命令与身份不匹配。测试使用隔离临时数据目录，不写入用户默认会话目录。
 
 [项目命令测试](../tests/all/project.rs)覆盖分组帮助与未知命令建议、`-p` 管道 stdin 与 `--file`、退出码、`--dump-system-prompt`、无凭据的 `--doctor`、轨迹与错误日志不含正文、`/init` 起草与不覆盖写入、`/commit` 的暂存/`--all`/`--only` 与验证、`/expand`，以及 `/cd`、`/restart` 的重启。
+
+[ACP 端到端测试](../tests/all/acp.rs)启动真实的 `--acp` 子进程，以本地模拟模型和 stdio MCP 服务覆盖 v1 握手、会话对话/恢复、并发工具事件、审批允许/拒绝/取消、任务取消、计划、客户端 MCP 环境变量不落盘、多会话隔离、错误码和引用内容。测试 fixture 使用本机 `rustc` 构建，不访问真实模型服务。
 
 [扩展集成测试](../tests/all/integrations.rs)覆盖官方 MCP SDK 对真实本地 stdio 服务的握手、分页、调用、资源、断线和进程树取消；Skills、隔离记忆、插件组合，以及 Hook 拒绝、中断和防重放。MCP 测试夹具需要 Python 3（Windows 为 `python`，其他平台为 `python3`）；运行时使用 MCP 本身不依赖 Python，只有所选服务需要其自身运行时。CI 显式准备 Python。
 

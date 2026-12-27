@@ -27,6 +27,20 @@ pub enum Protocol {
 #[derive(Clone, Parser)]
 #[command(version = crate::build_id::label(), about ="Cove Rust preview: a permission-aware coding agent")]
 pub struct Cli {
+    /// Run as an Agent Client Protocol v1 subprocess.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "print",
+            "prompt",
+            "resume",
+            "continue_task",
+            "doctor",
+            "list_sessions",
+            "dump_system_prompt"
+        ]
+    )]
+    pub acp: bool,
     /// One-shot prompt; piped stdin is appended (`cat log | cove -p "explain"`). Never reads approval answers from stdin.
     #[arg(short = 'p', long, conflicts_with = "prompt", num_args = 0..=1, default_missing_value = "", value_name = "PROMPT")]
     pub print: Option<String>,
@@ -1098,7 +1112,7 @@ impl Settings {
             Some(other) => anyhow::bail!("explore_model 只能是 fast 或 main，而不是 {other:?}"),
         };
 
-        let interactive = cli.print.is_none() && !cli.continue_task;
+        let interactive = !cli.acp && cli.print.is_none() && !cli.continue_task;
         let one_shot = cli.print.is_some() || cli.prompt.is_some() || cli.continue_task;
         let prompt = cli.print.or(cli.prompt);
         anyhow::ensure!(

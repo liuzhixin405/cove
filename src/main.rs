@@ -169,6 +169,11 @@ async fn start(double_clicked: bool) -> anyhow::Result<u8> {
     for warning in &settings.warnings {
         eprintln!("警告：{}", cove::text::visible(warning));
     }
+    if settings.cli.acp {
+        cove::app::console::set_acp_mode(true);
+        cove::app::acp::run(settings).await?;
+        return Ok(0);
+    }
     cove::app::run(settings).await?;
     match launch::take_restart() {
         Some(args) => launch::restart(&args),

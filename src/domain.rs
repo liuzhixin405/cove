@@ -251,7 +251,17 @@ pub struct Prompt {
     pub single_keys: Vec<char>,
     /// Numbered options `(number, label)` walked by Up/Down.
     pub options: Vec<(String, String)>,
+    /// Semantic types for approval choices; empty for ordinary text/choice prompts.
+    pub option_kinds: Vec<ApprovalOptionKind>,
     pub masked: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalOptionKind {
+    AllowOnce,
+    AllowSession,
+    AllowProject,
+    Reject,
 }
 
 impl Prompt {
@@ -261,6 +271,7 @@ impl Prompt {
             kind: PromptKind::Line,
             single_keys: Vec::new(),
             options: Vec::new(),
+            option_kinds: Vec::new(),
             masked: false,
         }
     }
@@ -278,6 +289,7 @@ impl Prompt {
             kind: PromptKind::Confirm,
             single_keys: single_keys.iter().map(char::to_ascii_lowercase).collect(),
             options: Vec::new(),
+            option_kinds: Vec::new(),
             masked: false,
         }
     }
@@ -295,6 +307,7 @@ impl Prompt {
                 .map(|c| c.to_ascii_lowercase())
                 .collect(),
             options,
+            option_kinds: Vec::new(),
             masked: false,
         }
     }
@@ -312,12 +325,41 @@ impl Prompt {
                 .map(|c| c.to_ascii_lowercase())
                 .collect(),
             options,
+            option_kinds: Vec::new(),
             masked: false,
         }
     }
 }
 
+tokio::task_local! {
+    static TOOL_CALL: String;
+}
+
+/// Runs `call` as the execution of tool call `id`, so an approval it asks for can
+/// name the call. A call nested in another (a sub-agent's tools) keeps the outer id:
+/// that is the call the front end has shown.
+pub async fn with_tool_call<F: std::future::Future>(id: String, call: F) -> F::Output {
+    if TOOL_CALL.try_with(|_| ()).is_ok() {
+        call.await
+    } else {
+        TOOL_CALL.scope(id, call).await
+    }
+}
+
+/// The id of the tool call whose execution is running on this task, if any.
+pub fn current_tool_call() -> Option<String> {
+    TOOL_CALL.try_with(Clone::clone).ok()
+}
+
 pub trait UserInput: Send + Sync {
+    fn allows_questions(&self) -> bool {
+        true
+    }
+
+    fn tool_call_started(&self, _id: &str, _name: &str, _input: &Value) {}
+
+    fn tool_call_finished(&self, _id: &str) {}
+
     fn ask_prompt(
         &self,
         prompt: Prompt,
@@ -414,6 +456,7 @@ pub enum Event {
     Text(String),
     Reasoning(String),
     ToolStarted {
+        id: String,
         name: String,
         input: serde_json::Value,
     },
@@ -426,6 +469,7 @@ pub enum Event {
         stderr: bool,
     },
     ToolFinished {
+        id: String,
         name: String,
         failed: bool,
         output: String,

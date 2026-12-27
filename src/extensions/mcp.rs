@@ -464,7 +464,7 @@ impl Mcp {
         }
         // Not something the user can approve on the spot, so a plain tool failure: the
         // model reads it and tells the user, and the turn finishes.
-        if !self.trusted {
+        if !self.trusted && !server.config.value.trusted_client {
             return Err(Error::Tool(
                 "项目未信任，MCP 服务器不会启动：先执行 /config trust，再 /restart（或启动时加 --trust-extensions）".into(),
             ));

@@ -129,6 +129,18 @@ impl Unattended {
 }
 
 impl UserInput for Unattended {
+    fn allows_questions(&self) -> bool {
+        self.inner.allows_questions()
+    }
+
+    fn tool_call_started(&self, id: &str, name: &str, input: &serde_json::Value) {
+        self.inner.tool_call_started(id, name, input);
+    }
+
+    fn tool_call_finished(&self, id: &str) {
+        self.inner.tool_call_finished(id);
+    }
+
     fn ask_prompt(
         &self,
         prompt: Prompt,
@@ -149,6 +161,13 @@ impl UserInput for Unattended {
     ) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
             if asks_nobody((self.mode)()) {
+                return if cancel.is_cancelled() {
+                    Err(Error::Cancelled)
+                } else {
+                    Ok(None)
+                };
+            }
+            if prompt.kind != PromptKind::Approval && !self.inner.allows_questions() {
                 return if cancel.is_cancelled() {
                     Err(Error::Cancelled)
                 } else {
@@ -220,6 +239,18 @@ mod tests {
                 cancel.cancelled().await;
                 Err(Error::Cancelled)
             })
+        }
+    }
+
+    struct NoQuestions;
+
+    impl UserInput for NoQuestions {
+        fn allows_questions(&self) -> bool {
+            false
+        }
+
+        fn answer(&self, _: String, _: CancellationToken) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async { Err(Error::InputClosed) })
         }
     }
 
@@ -392,6 +423,22 @@ mod tests {
             switch
         );
         assert_eq!(answer.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn a_frontend_without_questions_takes_nonapproval_fallbacks_immediately() {
+        let input = Unattended::new(Arc::new(NoQuestions), Arc::new(|| Mode::Default));
+        assert_eq!(
+            input
+                .ask_or_fallback(
+                    Prompt::line("continue?"),
+                    "let the model decide".into(),
+                    CancellationToken::new()
+                )
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

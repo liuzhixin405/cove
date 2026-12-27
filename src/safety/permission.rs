@@ -646,17 +646,20 @@ impl Permissions {
         let lasting = self.store.is_some();
         let mut options = vec!["1. 允许这一次 (y)".to_owned()];
         let mut option_items = vec![("1".to_owned(), "允许这一次 (y)".into())];
+        let mut option_kinds = vec![crate::domain::ApprovalOptionKind::AllowOnce];
         let mut keys = vec!["y"];
         let mut single_keys = vec!['y'];
         if let Some(rule) = &rule {
             let covers = scope_label(rule);
             options.push(format!("2. 本次会话不再询问 (s) - {covers}"));
-            option_items.push(("2".into(), "本次会话不再询问 (s)".into()));
+            option_items.push(("2".into(), format!("本次会话不再询问 (s) - {covers}")));
+            option_kinds.push(crate::domain::ApprovalOptionKind::AllowSession);
             keys.push("s");
             single_keys.push('s');
             if lasting {
                 options.push(format!("3. 本项目以后都不再询问 (a) - {covers}"));
-                option_items.push(("3".into(), "本项目以后都不再询问 (a)".into()));
+                option_items.push(("3".into(), format!("本项目以后都不再询问 (a) - {covers}")));
+                option_kinds.push(crate::domain::ApprovalOptionKind::AllowProject);
                 keys.push("a");
                 single_keys.push('a');
             }
@@ -666,6 +669,7 @@ impl Permissions {
             "{deny_num}. 拒绝 (n) - 或直接输入理由，告诉模型该怎么做"
         ));
         option_items.push((deny_num.to_string(), "拒绝 (n)".into()));
+        option_kinds.push(crate::domain::ApprovalOptionKind::Reject);
         keys.push("N");
         // A long inline script is folded; `v` shows it whole and asks again.
         let folded = fold(&description);
@@ -679,7 +683,7 @@ impl Permissions {
             if !full {
                 active_keys.push('v');
             }
-            let prompt = crate::domain::Prompt::approval(
+            let mut prompt = crate::domain::Prompt::approval(
                 format!(
                     "{head}\n{shown}{warnings}\n{}\n是否允许？[{}] ",
                     options.join("\n"),
@@ -688,6 +692,7 @@ impl Permissions {
                 active_keys,
                 option_items.clone(),
             );
+            prompt.option_kinds = option_kinds.clone();
             let answer = input
                 .ask_or_fallback(prompt, "按拒绝处理".into(), cancel.clone())
                 .await
@@ -1208,11 +1213,21 @@ impl Authorizer for LocalAuthorizer {
             };
             let answer = input
                 .ask_or_fallback(
-                    crate::domain::Prompt::approval(
-                        format!("需要批准\n{description}\n是否允许？[y/N] "),
-                        vec!['y'],
-                        Vec::new(),
-                    ),
+                    {
+                        let mut prompt = crate::domain::Prompt::approval(
+                            format!("需要批准\n{description}\n是否允许？[y/N] "),
+                            vec!['y'],
+                            vec![
+                                ("1".into(), "允许这一次 (y)".into()),
+                                ("2".into(), "拒绝 (n)".into()),
+                            ],
+                        );
+                        prompt.option_kinds = vec![
+                            crate::domain::ApprovalOptionKind::AllowOnce,
+                            crate::domain::ApprovalOptionKind::Reject,
+                        ];
+                        prompt
+                    },
                     "按拒绝处理".into(),
                     cancel,
                 )
@@ -1221,7 +1236,12 @@ impl Authorizer for LocalAuthorizer {
             let Some(answer) = answer else {
                 return Err(crate::safety::unattended::denied(&description));
             };
-            match reply(&answer) {
+            let answer = match answer.trim() {
+                "1" => "y",
+                "2" => "n",
+                other => other,
+            };
+            match reply(answer) {
                 Reply::Yes => Ok(()),
                 Reply::No(Some(reason)) => {
                     Err(Error::Denied(format!("{description}；用户回复：{reason}")))
@@ -1266,6 +1286,52 @@ mod tests {
                 cancel.cancelled().await;
                 Err(Error::Cancelled)
             })
+        }
+    }
+
+    /// Answers every prompt with `reply` and keeps the last prompt asked.
+    struct Picks(
+        &'static str,
+        std::sync::Mutex<Option<crate::domain::Prompt>>,
+    );
+
+    impl UserInput for Picks {
+        fn ask_prompt(
+            &self,
+            prompt: crate::domain::Prompt,
+            _: CancellationToken,
+        ) -> futures_util::future::BoxFuture<'_, Result<String>> {
+            *self.1.lock().unwrap() = Some(prompt);
+            Box::pin(async move { Ok(self.0.to_owned()) })
+        }
+
+        fn answer(
+            &self,
+            _: String,
+            _: CancellationToken,
+        ) -> futures_util::future::BoxFuture<'_, Result<String>> {
+            Box::pin(async move { Ok(self.0.to_owned()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_local_approval_names_its_choices_and_takes_their_numbers() {
+        use crate::domain::ApprovalOptionKind;
+        for (reply, allowed) in [("1", true), ("2", false)] {
+            let input = Arc::new(Picks(reply, Default::default()));
+            let result = LocalAuthorizer {
+                mode: Mode::Default,
+                input: Some(input.clone()),
+            }
+            .authorize(Effect::Shell("git push".into()), CancellationToken::new())
+            .await;
+            assert_eq!(result.is_ok(), allowed, "{reply}: {result:?}");
+            let prompt = input.1.lock().unwrap().clone().expect("asked");
+            assert_eq!(prompt.options.len(), 2);
+            assert_eq!(
+                prompt.option_kinds,
+                [ApprovalOptionKind::AllowOnce, ApprovalOptionKind::Reject]
+            );
         }
     }
 

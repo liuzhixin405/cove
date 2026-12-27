@@ -3,6 +3,7 @@
 
 mod common;
 
+mod acp;
 mod agents;
 mod arch;
 mod cli;

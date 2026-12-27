@@ -788,6 +788,59 @@ fn age(path: &Path) -> u64 {
 }
 
 impl Store {
+    /// Messages from archived snapshots and the live session, with duplicated
+    /// compaction tails removed and program-generated summaries omitted.
+    pub fn history_messages(&self, session: &Session) -> Vec<Message> {
+        let mut snapshots = Vec::new();
+        if session.compactions > 0 {
+            let prefix = format!("{}-", session.id);
+            snapshots = std::fs::read_dir(self.root.join("archives"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+                .filter_map(|entry| read_json::<Session>(&entry.path()).ok())
+                .filter(|snapshot| snapshot.compactions < session.compactions)
+                .collect();
+            snapshots.sort_by_key(|snapshot| (snapshot.compactions, snapshot.messages.len()));
+            let mut levels: Vec<Session> = Vec::new();
+            for snapshot in snapshots {
+                if levels
+                    .last()
+                    .is_some_and(|latest| latest.compactions == snapshot.compactions)
+                {
+                    *levels.last_mut().expect("checked above") = snapshot;
+                } else {
+                    levels.push(snapshot);
+                }
+            }
+            snapshots = levels;
+        }
+        snapshots.push(session.clone());
+
+        let mut history: Vec<Message> = Vec::new();
+        // Each message is serialized once; the overlap search compares these keys.
+        let mut keys: Vec<String> = Vec::new();
+        for snapshot in snapshots {
+            let messages: Vec<Message> = snapshot
+                .messages
+                .iter()
+                .filter(|message| !matches!(turns::mark(message), turns::Mark::Summary { .. }))
+                .cloned()
+                .collect();
+            let new_keys: Vec<String> = messages
+                .iter()
+                .map(|message| serde_json::to_string(message).unwrap_or_default())
+                .collect();
+            let overlap = suffix_prefix_overlap(&keys, &new_keys);
+            history.truncate(history.len() - overlap);
+            keys.truncate(keys.len() - overlap);
+            history.extend(messages.into_iter().skip(overlap));
+            keys.extend(new_keys);
+        }
+        history
+    }
+
     /// Every turn of `session`, also those a compaction removed from it: the
     /// archives taken before each compaction are joined with the live session.
     pub fn history(&self, session: &Session) -> Vec<TurnRecord> {
@@ -1228,5 +1281,51 @@ mod tests {
         );
         assert!(store.load(&current.id).unwrap().title.is_none());
         assert!(store.list_lenient().1.is_empty());
+    }
+}
+
+/// The longest suffix of `history` that is a prefix of `next` (KMP, linear).
+fn suffix_prefix_overlap(history: &[String], next: &[String]) -> usize {
+    if next.is_empty() {
+        return 0;
+    }
+    let mut fail = vec![0usize; next.len()];
+    let mut matched = 0;
+    for index in 1..next.len() {
+        while matched > 0 && next[index] != next[matched] {
+            matched = fail[matched - 1];
+        }
+        if next[index] == next[matched] {
+            matched += 1;
+        }
+        fail[index] = matched;
+    }
+    matched = 0;
+    for key in &history[history.len().saturating_sub(next.len())..] {
+        if matched == next.len() {
+            matched = fail[matched - 1];
+        }
+        while matched > 0 && *key != next[matched] {
+            matched = fail[matched - 1];
+        }
+        if *key == next[matched] {
+            matched += 1;
+        }
+    }
+    matched
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    #[test]
+    fn overlap_is_the_longest_shared_tail() {
+        let keys = |text: &str| text.chars().map(String::from).collect::<Vec<_>>();
+        let overlap = |a: &str, b: &str| super::suffix_prefix_overlap(&keys(a), &keys(b));
+        assert_eq!(overlap("abcab", "abx"), 2);
+        assert_eq!(overlap("aaaa", "aaa"), 3);
+        assert_eq!(overlap("abc", "abc"), 3);
+        assert_eq!(overlap("abc", "d"), 0);
+        assert_eq!(overlap("", "ab"), 0);
+        assert_eq!(overlap("abab", ""), 0);
     }
 }

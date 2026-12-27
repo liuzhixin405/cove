@@ -1818,7 +1818,11 @@ impl ToolExecutor for LocalTools {
                 );
             }
         }
-        if self.user_input.is_some() {
+        if self
+            .user_input
+            .as_ref()
+            .is_some_and(|input| input.allows_questions())
+        {
             definitions.push(definition(
                 "question",
                 "Ask the user one or more questions when requirements need clarification or a choice. The task waits for the answer and continues. Options are shown numbered; the user answers by number(s) or with free text. Put questions together only when they do not depend on each other's answers.",

@@ -73,6 +73,9 @@ pub struct ServerConfig {
     /// `mcp_servers` entries expose every tool (each call is still authorized).
     #[serde(skip)]
     pub all_tools: bool,
+    /// An ACP client supplied this stdio service for its own session.
+    #[serde(skip)]
+    pub trusted_client: bool,
 }
 
 #[derive(Deserialize)]
@@ -141,6 +144,7 @@ pub fn top_level_servers(file: &serde_json::Value) -> Result<BTreeMap<String, Se
                 url: server.url,
                 env_values: server.env.into_iter().collect(),
                 all_tools: true,
+                trusted_client: false,
             },
         );
     }

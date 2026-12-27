@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     io::{IsTerminal, Write},
     path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, OnceLock},
+    sync::{Arc, LazyLock, Mutex, OnceLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -47,6 +47,12 @@ const USER_TEXT_QUEUED: &str = "1;93;48;5;237";
 
 const STEER_PREFIX: &str =
     "[the user typed this while the task ran; treat it as an instruction from the user]";
+
+static ACP_MODE: AtomicBool = AtomicBool::new(false);
+
+pub fn set_acp_mode(enabled: bool) {
+    ACP_MODE.store(enabled, std::sync::atomic::Ordering::Release);
+}
 
 /// What the keyboard thread hands the REPL.
 #[derive(Debug, PartialEq, Eq)]
@@ -284,7 +290,7 @@ pub fn write(stdout: bool, text: &str) -> std::io::Result<()> {
         console.lock().output(stdout, text);
         return Ok(());
     }
-    if stdout {
+    if stdout && !ACP_MODE.load(std::sync::atomic::Ordering::Acquire) {
         let mut out = std::io::stdout();
         out.write_all(text.as_bytes())?;
         out.flush()
