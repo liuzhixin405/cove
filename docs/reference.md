@@ -2,7 +2,9 @@
 
 本文是完整的功能与实现细节参考；日常使用请先看 [使用说明](../README.md)。
 
-cove 是聚焦编码任务的终端 Agent，用 Rust 编写，项目名和可执行文件名为 **cove**。当前版本 **0.10.0**：单个可执行文件，常驻交互控制台加单次任务模式，用户命令集中在少量入口下。架构与设计原则见 [架构设计](design.md)，扩展配置见 [扩展使用说明](extensions.md)。
+cove 是聚焦编码任务的终端 Agent，用 Rust 编写，项目名和可执行文件名为 **cove**。当前版本 **0.10.1**：单个可执行文件，常驻交互控制台加单次任务模式，用户命令集中在少量入口下。架构与设计原则见 [架构设计](design.md)，扩展配置见 [扩展使用说明](extensions.md)。
+
+0.10.1 补一批 ACP、记账和终端交互的修复。`--acp` 读到 stdin 关闭后自行退出：空闲时直接结束，任务或审批等待中先取消任务、收尾会话再退出；后台代理要审批时不再排队等没人走的 REPL 路径，而是直接发给编辑器回答。服务端在失败前已报告的用量不再丢失：流式请求中途失败、被取消、被插话丢弃，以及作废的预压缩，都按已报告的用量计入会话费用和费用账本（为别的会话写的和进程退出时还挂着的只进账本，OpenAI 兼容接口这类流末才报用量的仍记不到）；`sort` 合并短选项或缩写长选项写文件、`tree` 的写选项在只读分类与审批原因里用同一判定。终端交互：`bypass` 下提问和审批等待在状态行按秒倒计时，等待审批时切到 `auto` 缓冲 5 秒后按允许处理（其他询问按默认处理，5 秒内切走就取消）；审批时打错的短回复重问一次而不是当作拒绝；`/model provider`、`/model list`、`/model fast` 缺参数时给用法，不再写进配置；技能不再顶掉 `/help` 里的内置命令；`auto`/`bypass` 的自动继续只有发消息和执行非查看类命令才取消；`/status` 状态与字段名改中文，裸 `/config` 列出子命令，`/help` 全表隐藏别名行；花费显示统一精度；Anthropic 默认模型改为 `claude-sonnet-5-6` 并补上对应缓存价格；向导可直接沿用已保存的 Key 并写回指定配置档；补充了截断/无效回复的下一步提示、DuckDuckGo 失败提示、中断后的 `/diff`、`/undo` 提示和后台代理完成后的合并/丢弃命令提示。
 
 0.10.0 让编辑器可以驱动 cove：新增 `--acp` 选项以 Agent Client Protocol v1 子进程启动，在 stdin/stdout 上收发按行 JSON-RPC，stdout 只保留协议消息、诊断输出改走 stderr；与 `-p`、位置提示、`--resume`、`--continue`、`--doctor`、`--list-sessions`、`--dump-system-prompt` 互斥。支持 `initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`，以及 `session/update` 和 `session/request_permission`：用户输入、助手回复、工具调用（只读并发时也按调用 id 配对）与结果、计划和审批（允许这一次、本会话、本项目或拒绝，用 `--permission default` 在编辑器里逐项审批）映射为 ACP 更新；`session/load` 先按原顺序重放完整历史再返回成功；提示支持文本、资源链接和内嵌文本资源。编辑器在 `session/new`、`session/load` 里提供的 `mcpServers` 只接受 stdio 配置，视为客户端的显式配置（工具执行仍受当前权限模式约束），`env` 只在内存传给服务进程，不写入会话或 trace。暂不支持编辑器的 `fs/*`、`terminal/*`、图片/音频输入、HTTP/SSE MCP、会话列表和模型/模式切换。终端与 ACP 共用 `app::assemble` 的装配，每个 ACP 会话对应独立的 `Application`，同一工作区共享引用计数的租约。
 
