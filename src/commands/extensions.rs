@@ -22,39 +22,49 @@ use crate::{
 
 pub(crate) const HELP: &str = "/skills  列出技能（名称、来源、说明）   /skill <name>  查看某个技能的指令\n/<skill> [args]  /<plugin-command> [args]  以任务方式运行技能或插件命令\n/config trust  信任此项目（目录及已加载的 .cove.json；重启后生效）\n/config skills [list|show <name>|install <name|url>|create <name>|marketplace [query]]  管理技能：查看、安装、创建、浏览市场\n/config plugins [list|install <name|git-url|manifest-path>|search [query]|update [name]|enable|disable|uninstall <name>]  管理插件\n/config mcp [list|connect <name>|disconnect <name|all>|login <name>|logout <name>|read <server> <uri>]  管理 MCP 服务器   /config hooks [resolve <run-id>]  查看钩子\n/mcp [list|connect <name>|disconnect <name|all>|login <name>|logout <name>|read <server> <uri>]  同 /config mcp\n/plugins [list|install <name|git-url|manifest-path>|search [query]|update [name]|enable|disable|uninstall <name>]  同 /config plugins\n/hooks [resolve <run-id>]  同 /config hooks\n/memory [list|add [global] <text>|remove <id>|search <query>|stats|review [project|global]|source <id>|dream [status|run]]  同 /config memory";
 
-/// Top-level commands of the final command set; they win over skills of the same name.
-const BUILTIN: &[&str] = &[
-    "help",
-    "usage",
-    "skill",
-    "skills",
-    "status",
-    "model",
-    "mode",
-    "config",
-    "new",
-    "resume",
-    "suggestions",
-    "continue",
-    "compact",
-    "diff",
-    "undo",
-    "resolve",
-    "attach",
-    "init",
-    "commit",
-    "cd",
-    "expand",
-    "clear",
-    "restart",
-    "doctor",
-    "exit",
-    "race",
-    "changes",
-    "remote",
-    "browser",
-    "browser-verify",
-];
+/// Top-level commands that no `/help` line names (see [`is_builtin`]); they win over
+/// skills of the same name too.
+const UNLISTED: &[&str] = &["suggestions", "attach", "browser-verify"];
+
+/// The top-level command names `/help` lists. A line may hold several entries split
+/// by three spaces (`/skills  …   /skill <name>  …`); each entry starts with its
+/// command. Placeholders such as `/<skill>` are not names.
+fn help_command_names() -> Vec<&'static str> {
+    let mut names = Vec::new();
+    for line in super::project::usage_lines() {
+        for entry in line.split("   ") {
+            let Some(name) = entry
+                .split_whitespace()
+                .next()
+                .and_then(|word| word.strip_prefix('/'))
+                .filter(|name| !name.is_empty() && !name.starts_with('<'))
+            else {
+                continue;
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// Whether `/command` is one of cove's own commands, which a skill or plugin command of
+/// the same name must not take over: a command `/help` lists, or one in [`UNLISTED`].
+pub(crate) fn is_builtin(command: &str) -> bool {
+    UNLISTED.contains(&command) || help_command_names().contains(&command)
+}
+
+/// Every built-in command name, for "did you mean".
+fn builtin_names() -> Vec<String> {
+    let mut names: Vec<String> = UNLISTED.iter().map(|name| (*name).to_owned()).collect();
+    for name in help_command_names() {
+        if !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
 
 fn warn(text: &str) {
     let _ = print_text(&format!("[extensions] {text}\n"), true);
@@ -169,7 +179,7 @@ pub(crate) fn did_you_mean(app: &Application, line: &str) -> String {
     else {
         return String::new();
     };
-    let mut candidates: Vec<String> = BUILTIN.iter().map(|s| (*s).to_owned()).collect();
+    let mut candidates = builtin_names();
     candidates.extend(app.tools.skills.names());
     candidates.extend(app.plugins.commands(&app.registry).into_keys());
     if candidates.iter().any(|c| c == typed) {
@@ -268,7 +278,7 @@ pub(crate) async fn handle(
             )),
         };
     }
-    if BUILTIN.contains(&command) {
+    if is_builtin(command) {
         return Ok(None);
     }
     let rest = line

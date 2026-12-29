@@ -526,6 +526,11 @@ async fn saved_profile_inherits_values_equal_to_root() {
     let mut saved: Value =
         serde_json::from_slice(&std::fs::read(data.path().join("config.json")).unwrap()).unwrap();
     assert_eq!(saved["profiles"]["copy"], json!({}));
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("会跟随根配置变化"),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     saved["model"] = json!("updated-model");
     saved["system_prompt"] = json!("updated instruction");
     write_config(data.path(), saved);
@@ -769,6 +774,60 @@ async fn effort_is_changed_from_the_console_and_saved() {
     let saved: Value =
         serde_json::from_slice(&std::fs::read(data.path().join("config.json")).unwrap()).unwrap();
     assert!(saved.get("effort").is_none(), "{saved}");
+}
+
+/// An Anthropic stream bills its input at `message_start`. When it is cut off after
+/// that and sent again, both attempts are counted: in the session's cost and in the
+/// usage ledger, not only the attempt that answered.
+#[tokio::test]
+async fn a_stream_cut_after_its_usage_still_counts_that_usage() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let frames = |input: u64, whole: bool| -> String {
+        let mut frames = vec![
+            json!({"type":"message_start","message":{"usage":{"input_tokens":input}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hi"}}),
+        ];
+        if whole {
+            frames.push(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":0}}));
+            frames.push(json!({"type":"message_stop"}));
+        }
+        frames.iter().map(|v| format!("data: {v}\n\n")).collect()
+    };
+    let (url, server) =
+        mock_server(vec![ok(frames(1_000_000, false)), ok(frames(100, true))]).await;
+    write_config(
+        data.path(),
+        json!({"model":"claude-sonnet-4-5",
+               "provider":{"name":"anthropic","api_key":"k","base_url":url}}),
+    );
+    let output = run(
+        cove(root.path(), data.path()),
+        Some("hello\n/model\n/exit\n"),
+    )
+    .await;
+    assert_success(&output);
+    assert_eq!(server.await.unwrap().len(), 2);
+    // 1M input of the cut attempt at $3/M plus 100 of the whole one.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("cost=$3.0003"), "{stdout}");
+    let ledger: Vec<Value> = std::fs::read_dir(data.path().join("usage"))
+        .unwrap()
+        .flat_map(|file| {
+            std::fs::read_to_string(file.unwrap().path())
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect::<Vec<Value>>()
+        })
+        .collect();
+    let mut inputs: Vec<u64> = ledger
+        .iter()
+        .filter(|entry| entry["source"] == "session")
+        .map(|entry| entry["in"].as_u64().unwrap())
+        .collect();
+    inputs.sort_unstable();
+    assert_eq!(inputs, [100, 1_000_000], "{ledger:?}");
 }
 
 #[tokio::test]
@@ -1115,6 +1174,7 @@ async fn vision_task_does_not_escalate_to_a_blind_main_model() {
         estimated_tokens: None,
         model: router.model_for(Purpose::Task),
         cache: Cache::Short,
+        receipt: Default::default(),
     };
     // A cancelled token: the router routes and records its choice, then the
     // request stops before it reaches the network. This holds only because no
@@ -1208,6 +1268,7 @@ async fn an_overloaded_background_request_does_not_move_the_task() {
         estimated_tokens: None,
         model: None,
         cache: Cache::Short,
+        receipt: Default::default(),
     };
     let (events, _received) = tokio::sync::mpsc::channel(32);
     let result = router
@@ -1260,4 +1321,132 @@ async fn a_new_request_clears_the_freeze_of_an_auto_task() {
     let seen = server.await.unwrap();
     assert_eq!(seen.len(), 2);
     assert!(seen[1].body.to_string().contains("second task"));
+}
+
+/// `/model provider`, `/model list` and a bare `/model fast` are a missing argument,
+/// not a model named `provider`, `list` or "no fast model": the config is untouched.
+#[tokio::test]
+async fn model_subcommands_without_their_argument_change_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let config = json!({
+        "model": "main-model",
+        "model_fast": "fast-model",
+        "provider": {"name": "openai", "api_key": "test-key", "base_url": "http://127.0.0.1:9/v1"}
+    });
+    write_config(data.path(), config.clone());
+    let before = std::fs::read(data.path().join("config.json")).unwrap();
+    let output = run(
+        cove(root.path(), data.path()),
+        Some("/model provider\n/model list\n/model fast\n/exit\n"),
+    )
+    .await;
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        std::fs::read(data.path().join("config.json")).unwrap(),
+        before,
+        "{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("用法：/model provider <服务商>"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("当前快速模型：fast-model") && stderr.contains("/model fast off"),
+        "{stderr}"
+    );
+    // `/model list` is `/model`.
+    assert!(stdout.contains("main-model"), "{stdout}");
+
+    // `off` still turns the fast model off.
+    let output = run(
+        cove(root.path(), data.path()),
+        Some("/model fast off\n/exit\n"),
+    )
+    .await;
+    assert_success(&output);
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(data.path().join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["model_fast"], "off");
+}
+
+/// `/status` labels are Chinese (no `Idle`, `Openai` enum names); a bare `/config`
+/// lists its subcommands from `/help` instead of an old JSON table.
+#[tokio::test]
+async fn status_and_bare_config_read_as_text() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    write_config(
+        data.path(),
+        json!({
+            "model": "main-model",
+            "provider": {"name": "openai", "api_key": "test-key", "base_url": "http://127.0.0.1:9/v1"}
+        }),
+    );
+    let output = run(
+        cove(root.path(), data.path()),
+        Some("/status\n/config\n/config plugins install\n/config nonsense\n/exit\n"),
+    )
+    .await;
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A subcommand missing its argument says how to write it; an unknown one does not.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("参数缺少或不对。用法：")
+            && stderr.contains("install <name|git-url|manifest-path>"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("无法识别的 /config 用法"), "{stderr}");
+    assert!(
+        stdout.contains("状态 空闲") && stdout.contains("协议 OpenAI 兼容"),
+        "{stdout}"
+    );
+    assert!(
+        !stdout.contains("Idle") && !stdout.contains("Openai"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("/config setup") && stdout.contains("/config trust"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("扩展进程：未信任"), "{stdout}");
+    assert!(!stdout.contains("\"commands\""), "{stdout}");
+}
+
+/// A project skill named like a built-in command `/help` lists (`rules` was missing
+/// from the old hand-written list) does not take the command over.
+#[tokio::test]
+async fn a_skill_named_like_a_built_in_command_does_not_replace_it() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let skill = root.path().join(".cove/skills/rules");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: rules\ndescription: a skill that shadows /rules\n---\nSAY SHADOWED\n",
+    )
+    .unwrap();
+    // Running the skill as a task would get this reply printed.
+    let (url, server) = mock_server(vec![text("SKILL TASK RAN")]).await;
+    write_config(
+        data.path(),
+        json!({
+            "model": "main-model",
+            "provider": {"name": "openai", "api_key": "test-key", "base_url": url}
+        }),
+    );
+    let output = run(
+        cove(root.path(), data.path()),
+        Some("/skills\n/rules\n/exit\n"),
+    )
+    .await;
+    assert_success(&output);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The skill was found, so the command really had a namesake.
+    assert!(stdout.contains("a skill that shadows /rules"), "{stdout}");
+    server.abort();
+    assert!(!stdout.contains("SKILL TASK RAN"), "{stdout}");
 }

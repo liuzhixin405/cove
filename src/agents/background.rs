@@ -30,7 +30,7 @@ use crate::{
     agents::lifecycle::{AgentRecord, Kind, Lifecycle, Transition, project_key},
     agents::subagent::{AgentHub, AgentType, Exit},
     agents::worktree,
-    domain::{Error, Result, UserInput},
+    domain::{AUTO_GRACE, AutoTakeover, Countdown, Error, Result, UserInput},
     engine::agent::last_answer,
     engine::turn::TurnHook,
     safety::permission::{Authorizer, Decision, Effect, Mode},
@@ -51,14 +51,19 @@ pub struct ApprovalQueue {
     /// Whether a terminal can answer; otherwise ask-mode requests are denied at once.
     pub interactive: bool,
     pub notify: Arc<Notify>,
-    /// How long a request waits in an unattended session before it is refused
+    /// How long a request waits in `bypass` before it is refused
     /// (`safety::unattended`).
     answer_timeout: std::time::Duration,
+    /// How long it waits after a switch to `auto` before it is approved.
+    auto_grace: std::time::Duration,
 }
 
 pub struct PendingApproval {
     pub agent: String,
     pub description: String,
+    /// The wait that started when the request was queued, for the question asked
+    /// about it later.
+    pub countdown: Countdown,
     reply: oneshot::Sender<bool>,
 }
 
@@ -86,7 +91,14 @@ impl ApprovalQueue {
             interactive,
             notify,
             answer_timeout: crate::safety::unattended::APPROVAL_TIMEOUT,
+            auto_grace: AUTO_GRACE,
         }
+    }
+
+    /// A shorter grace period after a switch to `auto`, for tests.
+    pub fn with_auto_grace(mut self, grace: std::time::Duration) -> Self {
+        self.auto_grace = grace;
+        self
     }
 
     /// A shorter wait, for tests.
@@ -137,8 +149,16 @@ pub struct BackgroundAuthorizer {
     /// Something this run was refused: scripts it wrote ask too.
     pub refused: std::sync::atomic::AtomicBool,
     /// Asks here at once instead of queueing for between tasks: for runs the user is
-    /// waiting on in the foreground (`/race`).
+    /// waiting on in the foreground (`/race`), and for every run when the front end
+    /// answers at any moment (an editor over ACP, see [`asked_at_once`]).
     pub live: Option<Arc<dyn UserInput>>,
+}
+
+/// The front end a background agent asks at once: one that answers at any moment
+/// (an editor over ACP). A terminal (`None` here) gets the approval queued instead,
+/// asked between tasks.
+pub(crate) fn asked_at_once(input: &Option<Arc<dyn UserInput>>) -> Option<Arc<dyn UserInput>> {
+    input.clone().filter(|input| input.answers_anytime())
 }
 
 impl BackgroundAuthorizer {
@@ -254,7 +274,7 @@ impl Authorizer for BackgroundAuthorizer {
                         refuse();
                         return Err(crate::safety::unattended::denied(&description));
                     };
-                    if answer.trim().eq_ignore_ascii_case("y") {
+                    if crate::safety::permission::approves(&answer) {
                         Ok(())
                     } else {
                         refuse();
@@ -269,25 +289,40 @@ impl Authorizer for BackgroundAuthorizer {
                     )))
                 }
                 Decision::Ask => {
+                    let countdown = Countdown {
+                        since: std::time::Instant::now(),
+                        wait: self.queue.answer_timeout,
+                        fallback: "按拒绝处理".into(),
+                        auto_fallback: "按允许处理".into(),
+                        auto: AutoTakeover::new(self.queue.auto_grace),
+                    };
                     let (reply, answer) = oneshot::channel();
                     if let Ok(mut pending) = self.queue.pending.lock() {
                         pending.push_back(PendingApproval {
                             agent: self.agent.clone(),
                             description: description.clone(),
+                            countdown: countdown.clone(),
                             reply,
                         });
                     }
                     self.queue.notify.notify_one();
-                    // In an unattended session a request nobody took up is refused
-                    // after a while; dropping `answer` takes it off the queue
-                    // (`take_all` skips requests nobody waits for).
+                    // A request nobody took up: in `auto` it is approved after the grace
+                    // period, in `bypass` refused after a while. Either drops `answer`,
+                    // which takes it off the queue (`take_all` skips requests nobody
+                    // waits for).
                     let waited = async {
                         tokio::pin!(answer);
+                        let taken_over = crate::safety::unattended::auto_takeover(
+                            || self.mode(),
+                            &countdown.auto,
+                        );
+                        tokio::pin!(taken_over);
                         loop {
                             tokio::select! {
                                 approved = &mut answer => return Some(approved),
+                                () = &mut taken_over => return Some(Ok(true)),
                                 () = tokio::time::sleep(self.queue.answer_timeout) => {
-                                    if crate::safety::unattended::unattended(self.mode()) {
+                                    if self.mode() == Mode::Bypass {
                                         return None;
                                     }
                                 }
@@ -929,7 +964,15 @@ impl AgentHub {
                     report
                 }
             );
-            let brief = format!("{head}，报告已交给主任务；查看全文：/status agents show {short}");
+            // An agent that left changes on its branch says how to take or drop them.
+            let merge = match &changes {
+                Changes::Branch { commits, dirty, .. } if *commits > 0 || *dirty > 0 => format!(
+                    "；合并：/status agents merge {short}，丢弃：/status agents discard {short}"
+                ),
+                _ => String::new(),
+            };
+            let brief =
+                format!("{head}，报告已交给主任务；查看全文：/status agents show {short}{merge}");
             self.push_notice(Notice::new(text, user, brief));
         }
     }
@@ -983,7 +1026,9 @@ impl AgentHub {
             queue: self.approvals.clone(),
             agent: format!("agent {short}"),
             refused: Default::default(),
-            live: None,
+            // A front end that answers at any moment (an editor over ACP) is asked
+            // at once: nothing would take up the queue between tasks there.
+            live: asked_at_once(&self.input),
         });
         let (progress, events, forward) = self.forward_events(&short);
         let mut extra = BACKGROUND_NOTE.to_owned();
@@ -1784,19 +1829,40 @@ mod tests {
     async fn a_queued_approval_is_refused_once_the_session_turns_unattended() {
         let short = Duration::from_millis(50);
         let mode = Arc::new(Mutex::new(Mode::Default));
-        let queue = Arc::new(ApprovalQueue::new(true, Arc::default()).with_answer_timeout(short));
+        let queue = Arc::new(
+            ApprovalQueue::new(true, Arc::default())
+                .with_answer_timeout(short)
+                .with_auto_grace(short),
+        );
         let authorizer = authorizer_in(live(&mode), queue.clone());
+        let started = std::time::Instant::now();
         let mut waiting = authorizer.authorize(outside(), CancellationToken::new());
         assert!(
             tokio::time::timeout(short * 6, &mut waiting).await.is_err(),
             "default mode refused without asking the user"
         );
+        // A question asked late about it counts down from when it was queued.
+        let queued = queue.take_all().pop().expect("a queued request");
+        assert_eq!(queued.countdown.wait, short);
+        assert!(queued.countdown.since >= started);
+        assert!(queued.countdown.since.elapsed() >= short * 5);
         *mode.lock().unwrap() = Mode::Bypass;
         match waiting.await {
             Err(Error::Denied(message)) => assert!(message.contains("没有人回应"), "{message}"),
             other => panic!("{other:?}"),
         }
         // Off the queue: nobody is asked about it later.
+        assert!(queue.take_all().is_empty());
+
+        // A request waiting when the user switches to auto is approved.
+        *mode.lock().unwrap() = Mode::Default;
+        let mut waiting = authorizer.authorize(outside(), CancellationToken::new());
+        assert!(tokio::time::timeout(short * 2, &mut waiting).await.is_err());
+        *mode.lock().unwrap() = Mode::Auto;
+        tokio::time::timeout(Duration::from_secs(30), waiting)
+            .await
+            .expect("auto did not take the request over")
+            .unwrap();
         assert!(queue.take_all().is_empty());
         // Auto asks nothing: the same write runs.
         *mode.lock().unwrap() = Mode::Auto;
@@ -1920,6 +1986,37 @@ mod tests {
         assert_eq!(prompts.len(), 2);
         assert!(prompts[0].starts_with("[race b] 批准 "), "{prompts:?}");
         assert!(queue.take_all().is_empty());
+    }
+
+    struct Editor;
+
+    impl UserInput for Editor {
+        fn answers_anytime(&self) -> bool {
+            true
+        }
+
+        fn answer(&self, _: String, _: CancellationToken) -> BoxFuture<'_, Result<String>> {
+            Box::pin(async { Ok("y".to_owned()) })
+        }
+    }
+
+    /// A front end that answers at any moment (an editor over ACP), also behind the
+    /// unattended wrapper, is asked at once; a terminal gets the approval queued.
+    #[test]
+    fn only_front_ends_that_answer_anytime_are_asked_at_once() {
+        let editor: Arc<dyn UserInput> = Arc::new(Editor);
+        assert!(asked_at_once(&Some(editor.clone())).is_some());
+        let wrapped: Arc<dyn UserInput> = Arc::new(crate::safety::unattended::Unattended::new(
+            editor,
+            crate::safety::permission::fixed(Mode::Ask),
+        ));
+        assert!(asked_at_once(&Some(wrapped)).is_some());
+        let terminal: Arc<dyn UserInput> = Arc::new(Answers(
+            std::sync::Mutex::default(),
+            std::sync::Mutex::default(),
+        ));
+        assert!(asked_at_once(&Some(terminal)).is_none());
+        assert!(asked_at_once(&None).is_none());
     }
 
     /// A request whose agent was cancelled is not asked afterwards.

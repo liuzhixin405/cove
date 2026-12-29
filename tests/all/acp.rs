@@ -11,7 +11,7 @@ use tokio::{
 
 struct Running {
     child: Child,
-    input: ChildStdin,
+    input: Option<ChildStdin>,
     output: BufReader<ChildStdout>,
     _root: tempfile::TempDir,
     _data: tempfile::TempDir,
@@ -70,7 +70,7 @@ impl Running {
         let output = BufReader::new(child.stdout.take().unwrap());
         Self {
             child,
-            input,
+            input: Some(input),
             output,
             _root: root,
             _data: data,
@@ -78,11 +78,18 @@ impl Running {
     }
 
     async fn send(&mut self, message: Value) {
-        self.input
-            .write_all(format!("{message}\n").as_bytes())
-            .await
-            .unwrap();
-        self.input.flush().await.unwrap();
+        self.write_raw(format!("{message}\n").as_bytes()).await;
+    }
+
+    async fn write_raw(&mut self, bytes: &[u8]) {
+        let input = self.input.as_mut().expect("stdin is still open");
+        input.write_all(bytes).await.unwrap();
+        input.flush().await.unwrap();
+    }
+
+    /// Closes stdin, as an editor does when it goes away.
+    fn close_input(&mut self) {
+        self.input = None;
     }
 
     async fn next(&mut self) -> Value {
@@ -97,13 +104,16 @@ impl Running {
         })
     }
 
+    /// Closes stdin and expects the server to end by itself (it is killed only so a
+    /// failure does not leave it running).
     async fn stop(mut self) -> (tempfile::TempDir, tempfile::TempDir) {
-        self.input.shutdown().await.unwrap();
-        if tokio::time::timeout(Duration::from_secs(5), self.child.wait())
-            .await
-            .is_err()
-        {
-            self.child.kill().await.unwrap();
+        self.close_input();
+        match tokio::time::timeout(Duration::from_secs(20), self.child.wait()).await {
+            Ok(status) => assert!(status.unwrap().success(), "ACP server failed on exit"),
+            Err(_) => {
+                self.child.kill().await.unwrap();
+                panic!("ACP server did not exit after stdin closed");
+            }
         }
         (self._root, self._data)
     }
@@ -595,6 +605,61 @@ async fn ac5_permission_rejection_and_cancellation_never_run_the_write() {
     exercise_permission_response(false, true).await;
 }
 
+/// The editor goes away while an approval waits on it: the prompt ends as cancelled
+/// (not as an error, and the write is not run), and the server exits.
+#[tokio::test]
+async fn closing_stdin_during_an_approval_cancels_the_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let target = outside.path().join("acp-closed-approval.txt");
+    let command = format!(
+        "Set-Content -NoNewline -Path '{}' -Value 'approved content'",
+        target.to_string_lossy()
+    );
+    let mut replies = vec![tools_response(&[(
+        "write-outside",
+        "shell",
+        json!({"command":command}),
+    )])];
+    replies.extend((0..12).map(|index| text_response(&format!("已处理，第 {index} 次确认。"))));
+    let (url, model) = mock_model(replies).await;
+    let mut agent =
+        Running::start_with_permission(root, tempfile::tempdir().unwrap(), &url, "default").await;
+    initialize(&mut agent).await;
+    let cwd = agent._root.path().to_path_buf();
+    agent
+        .send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd}}))
+        .await;
+    let session_id = agent.next().await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    agent
+        .send(json!({
+            "jsonrpc":"2.0","id":3,"method":"session/prompt",
+            "params":{"sessionId":session_id,"prompt":[{"type":"text","text":"写入外部文件"}]}
+        }))
+        .await;
+    loop {
+        let message = agent.next().await;
+        assert!(message["id"] != 3, "prompt ended before asking: {message}");
+        if message["method"] == "session/request_permission" {
+            break;
+        }
+    }
+    agent.close_input();
+    loop {
+        let message = agent.next().await;
+        if message["id"] == 3 {
+            assert_eq!(message["result"]["stopReason"], "cancelled", "{message}");
+            break;
+        }
+    }
+    assert!(!target.exists());
+    agent.stop().await;
+    model.abort();
+}
+
 #[tokio::test]
 async fn ac6_cancel_completes_the_turn_and_the_session_can_run_again() {
     let (url, model, first_seen) = mock_stalled_first().await;
@@ -646,6 +711,54 @@ async fn ac6_cancel_completes_the_turn_and_the_session_can_run_again() {
     }
     agent.stop().await;
     model.await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_stdin_ends_the_idle_server() {
+    let (url, model) = mock_model(Vec::new()).await;
+    let root = tempfile::tempdir().unwrap();
+    let mut agent = Running::start(root, tempfile::tempdir().unwrap(), &url).await;
+    initialize(&mut agent).await;
+    agent.stop().await;
+    model.abort();
+}
+
+/// The editor goes away mid-prompt: the prompt is cancelled (its reply still goes
+/// out) and the server ends instead of running the task on.
+#[tokio::test]
+async fn closing_stdin_cancels_the_running_prompt() {
+    let (url, model, first_seen) = mock_stalled_first().await;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().to_path_buf();
+    let mut agent = Running::start(root, tempfile::tempdir().unwrap(), &url).await;
+    initialize(&mut agent).await;
+    agent
+        .send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd}}))
+        .await;
+    let session_id = agent.next().await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    agent
+        .send(json!({
+            "jsonrpc":"2.0","id":3,"method":"session/prompt",
+            "params":{"sessionId":session_id,"prompt":[{"type":"text","text":"一条卡住的任务"}]}
+        }))
+        .await;
+    tokio::time::timeout(Duration::from_secs(20), first_seen)
+        .await
+        .unwrap()
+        .unwrap();
+    agent.close_input();
+    loop {
+        let message = agent.next().await;
+        if message["id"] == 3 {
+            assert_eq!(message["result"]["stopReason"], "cancelled", "{message}");
+            break;
+        }
+    }
+    agent.stop().await;
+    model.abort();
 }
 
 #[tokio::test]
@@ -726,8 +839,7 @@ async fn ac11_protocol_errors_do_not_terminate_the_connection() {
         .send(json!({"jsonrpc":"2.0","id":1,"method":"session/new","params":{}}))
         .await;
     assert_eq!(agent.next().await["error"]["code"], -32600);
-    agent.input.write_all(b"{broken json\n").await.unwrap();
-    agent.input.flush().await.unwrap();
+    agent.write_raw(b"{broken json\n").await;
     assert_eq!(agent.next().await["error"]["code"], -32700);
     assert!(initialize(&mut agent).await.get("result").is_some());
     agent

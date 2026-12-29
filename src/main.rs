@@ -145,7 +145,15 @@ async fn start(double_clicked: bool) -> anyhow::Result<u8> {
                 Some(path) => path.clone(),
                 None => data_dir(&cli)?.join("config.json"),
             };
-            setup::run(&path, &err.to_string()).await?;
+            setup::run(
+                &path,
+                &err.to_string(),
+                &setup::Current {
+                    profile: cli.profile.clone(),
+                    saved_key: setup::Current::saved_key_in(&path, cli.profile.as_deref()),
+                },
+            )
+            .await?;
             Settings::load(cli.clone())?
         }
         Err(err) => {

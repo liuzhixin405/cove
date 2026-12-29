@@ -107,7 +107,7 @@ impl Meter {
             short_count(self.session)
         );
         if let Some(cost) = self.cost {
-            row.push_str(&format!(" · ${cost:.2}"));
+            row.push_str(&format!(" · {}", crate::app::render::usd(cost)));
         }
         if !self.thinking.is_empty() {
             row.push_str(&format!(" · 思考 {}", self.thinking));
@@ -935,6 +935,9 @@ struct Ask {
     options: Vec<(String, String)>,
     reply: oneshot::Sender<Result<String>>,
     draft: Vec<char>,
+    countdown: Option<crate::domain::Countdown>,
+    /// The countdown's seconds as last drawn.
+    seconds_drawn: Option<u64>,
 }
 
 struct Search {
@@ -1241,6 +1244,8 @@ impl State {
             options: prompt.options,
             reply,
             draft,
+            countdown: prompt.countdown,
+            seconds_drawn: None,
         });
         self.candidates.clear();
         self.redraw();
@@ -1264,9 +1269,41 @@ impl State {
         if self.esc_armed.is_some_and(|at| at.elapsed() > ESC_WINDOW) {
             self.esc_armed = None;
             self.redraw();
-        } else if self.dirty || self.busy && self.ask.is_none() && self.spinner_moved() {
+        } else if self.dirty
+            || self.busy && self.ask.is_none() && self.spinner_moved()
+            || self.countdown_moved()
+        {
             self.redraw();
         }
+    }
+
+    /// The countdown of the question being asked: seconds left and what happens then.
+    /// None when it waits for good, which it does outside the unattended modes.
+    fn countdown(&self) -> Option<(u64, &str)> {
+        let countdown = self.ask.as_ref()?.countdown.as_ref()?;
+        // The mode the wait itself goes by (`safety::unattended::Unattended`).
+        let mode = self.permissions.as_ref()?.chosen_mode();
+        let now = Instant::now();
+        if crate::safety::unattended::asks_nobody(mode) {
+            Some((
+                countdown.auto.seconds_left(now),
+                countdown.auto_fallback.as_str(),
+            ))
+        } else {
+            crate::safety::unattended::unattended(mode)
+                .then(|| (countdown.seconds_left(now), countdown.fallback.as_str()))
+        }
+    }
+
+    /// True when the countdown shows another number than the one last drawn.
+    fn countdown_moved(&mut self) -> bool {
+        let seconds = self.countdown().map(|(seconds, _)| seconds);
+        let Some(ask) = self.ask.as_mut() else {
+            return false;
+        };
+        let moved = seconds != ask.seconds_drawn;
+        ask.seconds_drawn = seconds;
+        moved
     }
 
     /// The window is being resized: the terminal rewraps the drawn block with every step,
@@ -2329,7 +2366,15 @@ impl State {
         if self.esc_armed.is_some() {
             parts.push("再按一次 Esc 中断任务（或按 Ctrl+C）".to_owned());
         } else if self.ask.is_some() {
-            parts.push("等待你的回答".to_owned());
+            let mut waiting = "等待你的回答".to_owned();
+            if let Some((seconds, fallback)) = self.countdown() {
+                waiting.push_str(&format!(
+                    " · {}:{:02} 后{fallback}",
+                    seconds / 60,
+                    seconds % 60
+                ));
+            }
+            parts.push(waiting);
         } else if self.busy {
             if let Some(goal) = &self.goal {
                 parts.push(format!("目标 {goal}"));
@@ -3312,6 +3357,47 @@ mod tests {
         }
         plain.push_str(rest);
         plain
+    }
+
+    #[test]
+    fn a_waiting_question_counts_down_only_in_an_unattended_mode() {
+        use crate::safety::permission::Mode;
+        let (mut state, _) = state();
+        let permissions = with_permissions(&mut state, Mode::Default);
+        let mut prompt = crate::domain::Prompt::line("continue? ");
+        prompt.countdown = Some(crate::domain::Countdown {
+            since: Instant::now(),
+            wait: Duration::from_secs(180),
+            fallback: "按拒绝处理".into(),
+            auto_fallback: "按允许处理".into(),
+            auto: crate::domain::AutoTakeover::default(),
+        });
+        let _answer = state.ask_prompt(prompt);
+        assert_eq!(state.status().as_deref(), Some("  等待你的回答"));
+        assert!(!state.countdown_moved());
+
+        permissions.set_chosen_mode(Mode::Bypass);
+        assert!(state.countdown_moved(), "the countdown appears");
+        assert_eq!(
+            state.status().as_deref(),
+            Some("  等待你的回答 · 3:00 后按拒绝处理")
+        );
+        // As if a second had passed.
+        let ask = state.ask.as_mut().unwrap();
+        ask.countdown.as_mut().unwrap().since -= Duration::from_secs(1);
+        assert!(state.countdown_moved());
+        assert_eq!(
+            state.status().as_deref(),
+            Some("  等待你的回答 · 2:59 后按拒绝处理")
+        );
+
+        // Auto takes the question over after its own, short wait.
+        permissions.set_chosen_mode(Mode::Auto);
+        assert!(state.countdown_moved());
+        assert_eq!(
+            state.status().as_deref(),
+            Some("  等待你的回答 · 0:05 后按允许处理")
+        );
     }
 
     #[test]

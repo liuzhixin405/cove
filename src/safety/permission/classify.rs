@@ -1146,6 +1146,47 @@ fn unc(word: &str) -> bool {
             .is_some_and(|c| !matches!(c, '/' | '\\' | ' '))
 }
 
+/// Whether a `sort` command line writes a file or runs a program. GNU `sort` takes
+/// short options in clusters (`-uo FILE`) and long options by any unambiguous prefix
+/// (`--outp=FILE`), so each spelling is checked, not only `-o` and `--output`.
+pub(super) fn sort_writes(args: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        // cmd's `sort /o file` writes too.
+        if arg.eq_ignore_ascii_case("/o") {
+            return true;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or_default();
+            // `--o…` can only be `--output`; `--co…` only `--compress-program`, which
+            // runs a program on the temp files: arbitrary execution.
+            return !name.is_empty()
+                && ("output".starts_with(name)
+                    || (name.len() >= 2 && "compress-program".starts_with(name)));
+        }
+        let Some(cluster) = arg.strip_prefix('-') else {
+            return false;
+        };
+        for option in cluster.chars() {
+            match option {
+                'o' => return true,
+                // These take an argument: the rest of the cluster is that argument.
+                'k' | 't' | 'S' | 'T' => return false,
+                _ => {}
+            }
+        }
+        false
+    })
+}
+
+/// Whether a `tree` command line writes a file: `-o FILE` / `--output`, or HTML output
+/// (`-H`) and `-R`, which writes `00Tree.html` into every directory.
+pub(super) fn tree_writes(args: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        arg.starts_with("--output")
+            || (arg.starts_with('-') && !arg.starts_with("--") && arg.contains(['o', 'H', 'R']))
+    })
+}
+
 pub fn classify_words(words: &[&str]) -> Category {
     let Some(exe) = words.first() else {
         return Category::Unknown;
@@ -1204,15 +1245,7 @@ pub fn classify_words(words: &[&str]) -> Category {
         | "findstr" | "ver" | "vol" | "chdir" | "more" | "fc" | "sleep" | "exit" | "return"
         | "break" | "continue" | "shift" | "wait" => {
             let positional = args.iter().filter(|a| !a.starts_with('-')).count();
-            if name == "sort"
-                && args.iter().any(|a| {
-                    a.starts_with("-o")
-                        || a.starts_with("--output")
-                        // cmd's `sort /o file` writes too.
-                        || a.eq_ignore_ascii_case("/o")
-                        // GNU sort runs this program on its temp files: arbitrary execution.
-                        || a.starts_with("--compress-program")
-                })
+            if name == "sort" && sort_writes(args)
                 // `uniq IN OUT` writes OUT.
                 || name == "uniq" && positional > 1
             {
@@ -1298,10 +1331,7 @@ pub fn classify_words(words: &[&str]) -> Category {
             }
         }
         "tree" => {
-            if args.iter().any(|a| {
-                a.starts_with("--output")
-                    || (a.starts_with('-') && !a.starts_with("--") && a.contains(['o', 'H', 'R']))
-            }) {
+            if tree_writes(args) {
                 Category::Unknown
             } else {
                 Category::Safe
@@ -3189,6 +3219,35 @@ mod tests {
     fn listing_source_files_with_find_sed_sort_head_is_read_only() {
         let command = r"find /g/hytech/quote-hub/src -maxdepth 3 -type f \( -name '*.cs' -o -name '*.csproj' \) | sed 's#^/g/hytech/quote-hub/##' | sort | head -200";
         assert!(read_only(command, Dialect::Posix));
+    }
+
+    /// GNU `sort` accepts `-o` inside a cluster and long options by prefix: every
+    /// spelling that writes is not read-only; sorting alone still is.
+    #[test]
+    fn sort_and_tree_writes_are_not_read_only_in_any_spelling() {
+        for command in [
+            "sort -o out x",
+            "sort -uo src/main.rs x",
+            "sort -rno out x",
+            "sort --outp=out x",
+            "sort --o out x",
+            "sort --co=sh x",
+            "sort --compress-program=sh x",
+            "tree -Ho out .",
+            "tree -R -H . .",
+        ] {
+            assert_eq!(posix(command), Category::Unknown, "{command}");
+        }
+        for command in [
+            "sort -rn x",
+            "sort -k2 x",
+            "sort -k2o x",
+            "sort -t, -k1 x",
+            "sort --check x",
+            "tree -L 2",
+        ] {
+            assert_eq!(posix(command), Category::Safe, "{command}");
+        }
     }
 
     #[test]

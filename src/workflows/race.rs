@@ -556,7 +556,7 @@ pub fn render(report: &Report) -> String {
         let generation = candidate.generation.as_ref();
         let cost = generation
             .and_then(|g| g.cost_usd)
-            .map_or("费用未知".into(), |cost| format!("${cost:.2}"));
+            .map_or("费用未知".into(), crate::app::render::usd);
         let change = if candidate.patch_bytes == 0 {
             "无改动".to_owned()
         } else {

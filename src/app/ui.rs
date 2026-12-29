@@ -625,7 +625,7 @@ pub fn print_error(text: &str) -> std::io::Result<()> {
 pub fn print_report(report: &TaskReport) -> std::io::Result<()> {
     let cost = report
         .estimated_cost
-        .map(|cost| format!("预估费用 ${cost:.6}"))
+        .map(|cost| format!("预估费用 {}", crate::app::render::usd(cost)))
         .unwrap_or_else(|| "费用未知".into());
     let verification = match report.verification {
         Some(crate::safety::verify::Outcome::Passed) => "验证通过",

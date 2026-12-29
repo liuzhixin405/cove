@@ -314,6 +314,9 @@ impl Controller {
             client,
             cancel,
         } = task;
+        // Kept apart from `client`, which the event forwarding takes: whether the editor
+        // went away decides how a cancelled prompt ends.
+        let editor = client.clone();
         let permit = match self.task_slot.clone().try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => {
@@ -382,7 +385,9 @@ impl Controller {
         drop(permit);
         let response = match result {
             Ok(()) => json!({"stopReason":"end_turn"}),
-            Err(Error::Cancelled) if cancel.is_cancelled() => {
+            // The editor going away cancels the prompt too: an approval it was waiting
+            // on may fail before `shutdown` cancels the prompt's own token.
+            Err(Error::Cancelled) if cancel.is_cancelled() || editor.is_closed() => {
                 json!({"stopReason":"cancelled"})
             }
             Err(Error::Stopped(stopped)) => match stopped.stop {
@@ -432,9 +437,9 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
     );
     let controller = Arc::new(Controller::new(settings.cli.clone()));
     let mut initialized = false;
-    let result = rpc::serve({
+    let handler = {
         let controller = controller.clone();
-        async move |message, outgoing, client| {
+        async move |message: Value, outgoing: rpc::Outgoing, client: rpc::Client| {
             let id = message.get("id").cloned();
             if let Err(error) = controller
                 .handle(message, outgoing.clone(), client, &mut initialized)
@@ -445,10 +450,10 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
             }
             Ok(())
         }
-    })
-    .await;
-    controller.shutdown().await;
-    result
+    };
+    // The editor closed stdin: running prompts are cancelled and their sessions
+    // wound down before the process ends.
+    rpc::serve(handler, async || controller.shutdown().await).await
 }
 
 fn required_string<'a>(params: &'a Value, key: &str) -> anyhow::Result<&'a str> {

@@ -70,6 +70,8 @@ const PRICES: &[(&str, f64, f64, f64)] = &[
     ("claude-opus-4-5", 5.0, 0.50, 25.0),
     ("claude-opus-4-1", 15.0, 1.5, 75.0),
     ("claude-opus-4", 15.0, 1.5, 75.0),
+    ("claude-sonnet-5-6", 2.0, 0.10, 10.0),
+    ("claude-sonnet-5-5", 2.0, 0.10, 10.0),
     ("claude-sonnet-5", 2.0, 0.20, 10.0),
     ("claude-sonnet-4-6", 3.0, 0.30, 15.0),
     ("claude-sonnet-4-5", 3.0, 0.30, 15.0),
@@ -302,6 +304,22 @@ pub fn tool_free_reasoner(model: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_sonnet_has_its_own_cache_rate() {
+        assert_eq!(
+            crate::config::default_model("anthropic"),
+            Some("claude-sonnet-5-6")
+        );
+        let card = price_card("claude-sonnet-5-6").unwrap();
+        assert_eq!(
+            (card.input, card.cache_read, card.output),
+            (2.0, 0.10, 10.0)
+        );
+        assert_eq!(price_card("claude-sonnet-5-5").unwrap().cache_read, 0.10);
+        assert_eq!(price_card("claude-sonnet-5").unwrap().cache_read, 0.20);
+        assert_eq!(context_window("claude-sonnet-5-6"), 1_000_000);
+    }
 
     #[test]
     fn cached_input_is_charged_at_cache_rates() {

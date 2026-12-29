@@ -427,6 +427,20 @@ fn env_key(provider: &str) -> Option<String> {
         .find(|key| !key.trim().is_empty())
 }
 
+/// The error of a search request that failed (`detail`: "failed: …" or "returned …").
+/// The key-less DuckDuckGo fallback is often blocked or unreachable; its error names
+/// the keyed backends, so the model can tell the user how to get search working.
+fn search_failure(provider: &str, detail: &str) -> Error {
+    let hint = if provider == "duckduckgo" {
+        " DuckDuckGo is the key-less fallback and may be unreachable from this network; \
+         searching works through Tavily or Brave once TAVILY_API_KEY or BRAVE_API_KEY is set, \
+         or web_search.provider and web_search.api_key are configured."
+    } else {
+        ""
+    };
+    Error::Tool(format!("{provider} search {detail}{hint}"))
+}
+
 /// Same choice as Go: configured provider and key, then environment keys, then key-less DuckDuckGo.
 pub fn backend(config: &WebSearchConfig) -> (&'static str, Option<String>) {
     let configured = config
@@ -630,16 +644,19 @@ impl Web {
         };
         let response = tokio::select! {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
-            response = request.send() => response.map_err(|err| Error::Tool(format!("{provider} search failed: {err}")))?,
+            response = request.send() => response.map_err(|err| search_failure(provider, &format!("failed: {err}")))?,
         };
         let status = response.status();
         let (bytes, _) = body(response, &cancel).await?;
         let text = String::from_utf8_lossy(&bytes);
         if !status.is_success() {
-            return Err(Error::Tool(format!(
-                "{provider} search returned {status}: {}",
-                text.chars().take(300).collect::<String>()
-            )));
+            return Err(search_failure(
+                provider,
+                &format!(
+                    "returned {status}: {}",
+                    text.chars().take(300).collect::<String>()
+                ),
+            ));
         }
         let results = match provider {
             "tavily" | "brave" => {
@@ -687,6 +704,21 @@ impl Web {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_duckduckgo_search_names_the_keyed_backends() {
+        let text = search_failure("duckduckgo", "failed: connection refused").to_string();
+        assert!(
+            text.contains("duckduckgo search failed: connection refused"),
+            "{text}"
+        );
+        assert!(
+            text.contains("TAVILY_API_KEY") && text.contains("BRAVE_API_KEY"),
+            "{text}"
+        );
+        let text = search_failure("tavily", "returned 401 Unauthorized: bad key").to_string();
+        assert!(!text.contains("TAVILY_API_KEY"), "{text}");
+    }
 
     #[test]
     fn fake_ip_proxy_addresses_count_as_public_and_lan_ones_do_not() {

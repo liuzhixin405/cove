@@ -682,7 +682,7 @@ pub fn report(
     }
     parts.push(format!("{} tokens", short_count(tokens)));
     if let Some(cost) = cost {
-        parts.push(format!("${cost:.2}"));
+        parts.push(usd(cost));
     }
     parts.push(duration(seconds));
     if !verification.is_empty() {
@@ -697,6 +697,18 @@ pub fn report(
             "\n{GREEN}✓{RESET} {DIM}完成 · {}{RESET}\n",
             parts.join(" · ")
         ),
+    }
+}
+
+/// A cost in the Chinese text shown to the user (status row, `/status`, the end
+/// report, session lists): cents from $0.01 up (`$1.23`), four places below that
+/// so a small cost is not shown as `$0.00` (`$0.0040`). The English `cost=` lines
+/// (`/model`, exports) keep four places.
+pub fn usd(cost: f64) -> String {
+    if cost == 0.0 || cost.abs() >= 0.01 {
+        format!("${cost:.2}")
+    } else {
+        format!("${cost:.4}")
     }
 }
 
@@ -1187,6 +1199,14 @@ fn inline(cell: &str) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn costs_show_cents_and_small_costs_four_places() {
+        assert_eq!(usd(0.0), "$0.00");
+        assert_eq!(usd(0.004), "$0.0040");
+        assert_eq!(usd(0.03), "$0.03");
+        assert_eq!(usd(1.234), "$1.23");
+    }
 
     fn plain(text: &str) -> String {
         let mut out = String::new();

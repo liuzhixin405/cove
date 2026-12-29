@@ -107,14 +107,31 @@ fn help(topic: Option<&str>) -> String {
         }
     }
     let mut out = String::new();
+    let mut aliases: Vec<&str> = Vec::new();
     for group in groups {
         out.push_str(&format!("{group}\n"));
-        for (_, _, line) in lines.iter().filter(|line| line.0 == group) {
+        for (_, name, line) in lines.iter().filter(|line| line.0 == group) {
+            // `/mcp … 同 /config mcp` repeats the line of the command it stands for.
+            if is_alias(line) {
+                aliases.push(name);
+                continue;
+            }
             out.push_str(&format!("  {line}\n"));
         }
     }
+    if !aliases.is_empty() {
+        out.push_str(&format!(
+            "简写：{} 等同于 /config 或 /status 下的同名子命令（/help <简写> 查看用法）。\n",
+            aliases.join(" ")
+        ));
+    }
     out.push_str("技能和插件命令以 /<名称> 运行。输入 / 或 @路径 会列出补全（上下键选择，Tab 补全）。前台任务用 Ctrl+C 停止；命令在任务之间执行。未知的斜杠命令不会发给模型。\n");
     out
+}
+
+/// A help line of a short name that only stands for another command (`同 /config mcp`).
+fn is_alias(line: &str) -> bool {
+    line.contains("  同 /")
 }
 
 fn distance(a: &str, b: &str) -> usize {
@@ -1131,6 +1148,67 @@ mod tests {
         assert!(help(Some("commit")).starts_with("/commit [--preview]"));
         assert!(help(Some("/diff")).contains("/diff git"));
         assert!(help(Some("nope")).contains("未知命令 /nope"));
+    }
+
+    #[test]
+    fn full_help_folds_short_names_into_one_line() {
+        let text = help(None);
+        assert!(!text.contains("同 /config mcp"), "{text}");
+        assert!(!text.contains("  /usage  同"), "{text}");
+        assert!(text.contains("简写：") && text.contains("/mcp") && text.contains("/cost"));
+        assert!(help(Some("mcp")).contains("同 /config mcp"));
+    }
+
+    #[test]
+    fn every_built_in_command_wins_over_a_skill() {
+        use crate::commands::extensions::is_builtin;
+        // The old hand-written list, plus the commands it missed. Names come from
+        // `/help`, so a command added there is covered without editing a list.
+        for name in [
+            "help",
+            "usage",
+            "skill",
+            "skills",
+            "status",
+            "model",
+            "mode",
+            "config",
+            "new",
+            "resume",
+            "suggestions",
+            "continue",
+            "compact",
+            "diff",
+            "undo",
+            "resolve",
+            "attach",
+            "init",
+            "commit",
+            "cd",
+            "expand",
+            "clear",
+            "restart",
+            "doctor",
+            "exit",
+            "race",
+            "changes",
+            "remote",
+            "browser",
+            "browser-verify",
+            "rules",
+            "rename",
+            "back",
+            "mcp",
+            "plugins",
+            "hooks",
+            "memory",
+            "cost",
+            "handoff",
+        ] {
+            assert!(is_builtin(name), "/{name} could be taken over by a skill");
+        }
+        assert!(!is_builtin("my-skill"));
+        assert!(!is_builtin("<skill>"));
     }
 
     #[test]

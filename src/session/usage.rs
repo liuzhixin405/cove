@@ -256,32 +256,58 @@ impl Provider for Metered {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<ModelResponse>> {
         Box::pin(async move {
+            // Bills what the provider reported for attempts without a response when
+            // this call ends: also on an error, or when the call is dropped mid-stream.
+            let _unanswered = RecordUnanswered {
+                metered: self,
+                receipt: request.receipt.clone(),
+            };
             let response = self.inner.stream(request, events, cancel).await?;
             if response.usage_reported {
-                let usage = response.usage;
-                // The model that answered (the fast one for background calls), at its prices.
-                let model = response
-                    .model
-                    .clone()
-                    .filter(|model| !model.is_empty())
-                    .unwrap_or_else(|| self.model.clone());
-                let cost = crate::model::models::charge(&response, (self.pricing)(&model));
-                let _ = self.ledger.record(&UsageEntry {
-                    t: now(),
-                    provider: self.provider.clone(),
-                    model,
-                    session: self.ledger.session(),
-                    source: self.source.into(),
-                    request_id: None,
-                    input: usage.input,
-                    output: usage.output,
-                    cache_read: usage.cache_read,
-                    cache_write: usage.cache_write,
-                    cost,
-                });
+                self.record(&response);
             }
             Ok(response)
         })
+    }
+}
+
+impl Metered {
+    fn record(&self, response: &ModelResponse) {
+        let usage = response.usage;
+        // The model that answered (the fast one for background calls), at its prices.
+        let model = response
+            .model
+            .clone()
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| self.model.clone());
+        let cost = crate::model::models::charge(response, (self.pricing)(&model));
+        let _ = self.ledger.record(&UsageEntry {
+            t: now(),
+            provider: self.provider.clone(),
+            model,
+            session: self.ledger.session(),
+            source: self.source.into(),
+            request_id: None,
+            input: usage.input,
+            output: usage.output,
+            cache_read: usage.cache_read,
+            cache_write: usage.cache_write,
+            cost,
+        });
+    }
+}
+
+/// Records the unanswered attempts of one `Metered` call when dropped.
+struct RecordUnanswered<'a> {
+    metered: &'a Metered,
+    receipt: crate::domain::Receipt,
+}
+
+impl Drop for RecordUnanswered<'_> {
+    fn drop(&mut self) {
+        for attempt in self.receipt.unanswered() {
+            self.metered.record(&attempt.as_response());
+        }
     }
 }
 
@@ -615,5 +641,53 @@ mod tests {
             &total,
         );
         assert!(text.contains("未知"), "{text}");
+    }
+
+    /// A provider that reports usage and then never finishes, as a stream whose
+    /// caller gives up on it.
+    struct Stalls;
+
+    impl Provider for Stalls {
+        fn stream(
+            &self,
+            request: ModelRequest,
+            _events: mpsc::Sender<Event>,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<'_, Result<ModelResponse>> {
+            Box::pin(async move {
+                let usage = crate::domain::Usage {
+                    input: 500,
+                    ..Default::default()
+                };
+                request.receipt.reported("stalling-model", usage);
+                std::future::pending().await
+            })
+        }
+    }
+
+    /// A call dropped while it streams (a steer, a cancelled summary) is still in
+    /// the ledger with the usage the provider reported for it.
+    #[tokio::test]
+    async fn a_call_dropped_mid_stream_records_its_reported_usage() {
+        let data = tempfile::tempdir().unwrap();
+        let ledger = Arc::new(UsageLedger::new(data.path()));
+        let metered = Metered {
+            inner: Arc::new(Stalls),
+            ledger: ledger.clone(),
+            provider: "p".into(),
+            model: "configured".into(),
+            pricing: Arc::new(|_| None),
+            source: "session",
+        };
+        let request = crate::model::oneshot::text_request("", "hi", 16);
+        let (events, _received) = mpsc::channel(4);
+        let call = metered.stream(request, events, CancellationToken::new());
+        let dropped = tokio::time::timeout(std::time::Duration::from_millis(50), call).await;
+        assert!(dropped.is_err(), "the call never finishes");
+        let entries = ledger.load(0, u64::MAX).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].model, "stalling-model");
+        assert_eq!(entries[0].input, 500);
+        assert_eq!(entries[0].source, "session");
     }
 }

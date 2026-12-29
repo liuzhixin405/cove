@@ -904,6 +904,7 @@ mod tests {
             estimated_tokens: None,
             model,
             cache: crate::domain::Cache::Short,
+            receipt: Default::default(),
         }
     }
 

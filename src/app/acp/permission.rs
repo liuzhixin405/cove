@@ -65,12 +65,24 @@ impl AcpInput {
                     }),
                 },
             );
-        let options: Vec<Value> = prompt
-            .options
+        // A yes/no prompt without its own options (a background agent's approval)
+        // gets the two answers it can take.
+        let (items, kinds) = if prompt.option_kinds.is_empty() {
+            (
+                vec![
+                    ("1".to_owned(), "允许这一次".to_owned()),
+                    ("2".to_owned(), "拒绝".to_owned()),
+                ],
+                vec![ApprovalOptionKind::AllowOnce, ApprovalOptionKind::Reject],
+            )
+        } else {
+            (prompt.options.clone(), prompt.option_kinds.clone())
+        };
+        let options: Vec<Value> = items
             .iter()
             .enumerate()
             .map(|(index, (_, label))| {
-                let kind = match prompt.option_kinds.get(index) {
+                let kind = match kinds.get(index) {
                     Some(ApprovalOptionKind::AllowOnce) => "allow_once",
                     Some(ApprovalOptionKind::AllowSession | ApprovalOptionKind::AllowProject) => {
                         "allow_always"
@@ -80,6 +92,8 @@ impl AcpInput {
                 json!({"optionId":index.to_string(),"name":label,"kind":kind})
             })
             .collect();
+        // The terminal's key hint means nothing in an editor.
+        let question = prompt.text.trim_end().trim_end_matches("[y/N]").trim_end();
         let request = self.client.request_cancelable(
             "session/request_permission",
             json!({
@@ -90,7 +104,7 @@ impl AcpInput {
                         |(id, _, _)| id.clone()
                     ),
                     "title":current_call.as_ref().map_or_else(
-                        || crate::text::visible(&prompt.text),
+                        || crate::text::visible(question),
                         |(_, title, _)| crate::text::visible(title)
                     ),
                     "kind":current_call.as_ref().map_or("other", |(_, _, kind)| *kind)
@@ -100,7 +114,8 @@ impl AcpInput {
             Some(cancel.clone()),
         );
         let response = request.await.map_err(|_| {
-            if cancel.is_cancelled() {
+            // The editor going away is not the editor refusing.
+            if cancel.is_cancelled() || self.client.is_closed() {
                 Error::Cancelled
             } else {
                 Error::Denied("编辑器未批准此操作".into())
@@ -115,8 +130,8 @@ impl AcpInput {
         }
         let index = selected
             .and_then(|id| id.parse::<usize>().ok())
-            .filter(|index| *index < prompt.option_kinds.len());
-        match index.map(|index| prompt.option_kinds[index]) {
+            .filter(|index| *index < kinds.len());
+        match index.map(|index| kinds[index]) {
             Some(ApprovalOptionKind::AllowOnce) => Ok("y".into()),
             Some(ApprovalOptionKind::AllowSession) => Ok("s".into()),
             Some(ApprovalOptionKind::AllowProject) => Ok("a".into()),
@@ -128,6 +143,11 @@ impl AcpInput {
 impl UserInput for AcpInput {
     fn allows_questions(&self) -> bool {
         false
+    }
+
+    /// The editor answers `session/request_permission` whenever it arrives.
+    fn answers_anytime(&self) -> bool {
+        true
     }
 
     fn tool_call_started(&self, id: &str, name: &str, input: &Value) {
@@ -157,5 +177,82 @@ impl UserInput for AcpInput {
 
     fn answer(&self, _prompt: String, _cancel: CancellationToken) -> BoxFuture<'_, Result<String>> {
         Box::pin(async { Err(Error::InputClosed) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Asks `prompt` through an `AcpInput` whose editor picks the option of `kind`;
+    /// returns the request the editor got and the answer the asker got.
+    async fn ask_picking(prompt: Prompt, kind: &str) -> (Value, Result<String>) {
+        let (outgoing, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let client = super::super::rpc::Client::new(outgoing);
+        let input = AcpInput::new(client.clone());
+        input.set_session_id("session-1".into());
+        let asking = tokio::spawn({
+            let input = input.clone();
+            async move { input.ask_prompt(prompt, CancellationToken::new()).await }
+        });
+        let request = sent.recv().await.expect("a permission request");
+        let picked = request["params"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["kind"] == kind)
+            .unwrap()["optionId"]
+            .clone();
+        client
+            .resolve(
+                &request["id"],
+                json!({"result":{"outcome":{"outcome":"selected","optionId":picked}}}),
+            )
+            .await;
+        (request, asking.await.unwrap())
+    }
+
+    /// A background agent's yes/no approval carries no options of its own: the
+    /// editor still gets "allow once" and "reject", and the terminal key hint is gone.
+    #[tokio::test]
+    async fn a_yes_no_approval_offers_allow_once_and_reject() {
+        let prompt = || {
+            Prompt::approval(
+                "[agent ab12] 批准 cargo publish？[y/N] ",
+                vec!['y'],
+                Vec::new(),
+            )
+        };
+        let (request, answer) = ask_picking(prompt(), "allow_once").await;
+        assert_eq!(request["method"], "session/request_permission");
+        assert_eq!(request["params"]["sessionId"], "session-1");
+        assert_eq!(
+            request["params"]["toolCall"]["title"],
+            "[agent ab12] 批准 cargo publish？"
+        );
+        let kinds: Vec<&Value> = request["params"]["options"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|option| &option["kind"])
+            .collect();
+        assert_eq!(kinds, [&json!("allow_once"), &json!("reject_once")]);
+        assert_eq!(answer.unwrap(), "y");
+        let (_, answer) = ask_picking(prompt(), "reject_once").await;
+        assert_eq!(answer.unwrap(), "n");
+    }
+
+    /// Once the editor closed stdin, an approval is cancelled, not refused: a
+    /// background agent must not record that the user said no.
+    #[tokio::test]
+    async fn an_approval_after_the_editor_went_away_is_cancelled() {
+        let (outgoing, _sent) = tokio::sync::mpsc::unbounded_channel();
+        let client = super::super::rpc::Client::new(outgoing);
+        let input = AcpInput::new(client.clone());
+        input.set_session_id("session-1".into());
+        client.close().await;
+        let prompt = Prompt::approval("批准 cargo publish？[y/N] ", vec!['y'], Vec::new());
+        let answer = input.ask_prompt(prompt, CancellationToken::new()).await;
+        assert!(matches!(answer, Err(Error::Cancelled)), "{answer:?}");
     }
 }

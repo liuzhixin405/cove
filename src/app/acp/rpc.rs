@@ -18,6 +18,8 @@ pub(super) struct Client {
     outgoing: Outgoing,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     next_id: Arc<std::sync::atomic::AtomicU64>,
+    /// The editor closed stdin: nobody will answer a request any more.
+    closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Client {
@@ -26,7 +28,19 @@ impl Client {
             outgoing,
             pending: Arc::default(),
             next_id: Arc::default(),
+            closed: Arc::default(),
         }
+    }
+
+    /// Whether the editor went away; a request that failed then was not refused by it.
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Fails every request waiting for the editor, and those sent from now on.
+    pub(super) async fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.pending.lock().await.clear();
     }
 
     pub async fn request_cancelable(
@@ -43,6 +57,12 @@ impl Client {
         let key = id_key(&id);
         let (send, receive) = oneshot::channel();
         self.pending.lock().await.insert(key.clone(), send);
+        // Checked after inserting: `close` either sees this request and drops it, or
+        // has already set the flag seen here.
+        if self.is_closed() {
+            self.pending.lock().await.remove(&key);
+            anyhow::bail!("ACP client closed stdin");
+        }
         if self
             .outgoing
             .send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
@@ -98,27 +118,45 @@ pub(super) fn error(
         .map_err(|_| anyhow::anyhow!("ACP stdout writer closed"))
 }
 
+/// Reads JSON-RPC messages from stdin until it closes, writing replies to stdout.
+///
+/// When stdin ends (the editor went away) or reading fails, `on_close` runs while the
+/// writer still works, so it can stop running prompts and their final replies still
+/// go out; then the writer sends what is queued and stops. It does not wait for every
+/// sender to go away: sessions keep clones of the client until they are torn down.
 pub(super) async fn serve(
     mut handle: impl AsyncFnMut(Value, Outgoing, Client) -> anyhow::Result<()>,
+    on_close: impl AsyncFnOnce(),
 ) -> anyhow::Result<()> {
-    let (outgoing, mut messages) = mpsc::unbounded_channel::<Value>();
+    let (outgoing, messages) = mpsc::unbounded_channel::<Value>();
     let client = Client::new(outgoing.clone());
-    let writer = tokio::spawn(async move {
-        let mut stdout = tokio::io::stdout();
-        while let Some(message) = messages.recv().await {
-            let mut line = serde_json::to_vec(&message)?;
-            line.push(b'\n');
-            stdout.write_all(&line).await?;
-            stdout.flush().await?;
-        }
-        Ok::<(), anyhow::Error>(())
-    });
+    let closing = tokio_util::sync::CancellationToken::new();
+    let writer = tokio::spawn(write_messages(messages, closing.clone()));
+    let read = read_messages(&mut handle, &outgoing, &client).await;
+    // Nobody can answer requests to the editor any more: fail them now (as cancelled,
+    // not refused), so a prompt waiting on an approval ends instead of keeping
+    // `on_close` waiting.
+    client.close().await;
+    on_close().await;
+    closing.cancel();
+    drop(outgoing);
+    let written = writer
+        .await
+        .map_err(|error| anyhow::anyhow!("ACP stdout writer failed: {error}"))?;
+    read.and(written)
+}
+
+async fn read_messages(
+    handle: &mut impl AsyncFnMut(Value, Outgoing, Client) -> anyhow::Result<()>,
+    outgoing: &Outgoing,
+    client: &Client,
+) -> anyhow::Result<()> {
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     while let Some(line) = input.next_line().await? {
         let message = match serde_json::from_str::<Value>(&line) {
             Ok(message) => message,
             Err(parse_error) => {
-                error(&outgoing, Value::Null, -32700, parse_error.to_string())?;
+                error(outgoing, Value::Null, -32700, parse_error.to_string())?;
                 continue;
             }
         };
@@ -130,9 +168,36 @@ pub(super) async fn serve(
         }
         handle(message, outgoing.clone(), client.clone()).await?;
     }
-    drop(outgoing);
-    writer
-        .await
-        .map_err(|error| anyhow::anyhow!("ACP stdout writer failed: {error}"))??;
+    Ok(())
+}
+
+/// Writes each message as one line until `closing` is cancelled, then writes what is
+/// already queued and stops.
+async fn write_messages(
+    mut messages: mpsc::UnboundedReceiver<Value>,
+    closing: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()> {
+    let mut stdout = tokio::io::stdout();
+    loop {
+        let message = tokio::select! {
+            message = messages.recv() => message,
+            () = closing.cancelled() => break,
+        };
+        let Some(message) = message else {
+            return Ok(());
+        };
+        write_line(&mut stdout, &message).await?;
+    }
+    while let Ok(message) = messages.try_recv() {
+        write_line(&mut stdout, &message).await?;
+    }
+    Ok(())
+}
+
+async fn write_line(stdout: &mut tokio::io::Stdout, message: &Value) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(message)?;
+    line.push(b'\n');
+    stdout.write_all(&line).await?;
+    stdout.flush().await?;
     Ok(())
 }

@@ -129,8 +129,16 @@ fn choose() -> anyhow::Result<Choice> {
     })
 }
 
-/// The typed key; empty keeps a key already present in the environment.
-fn ask_key(env: &[&str]) -> anyhow::Result<String> {
+/// The typed key. Empty keeps `saved` (this provider's key already in the config)
+/// or else a key present in the environment.
+fn ask_key(env: &[&str], saved: Option<&str>) -> anyhow::Result<String> {
+    if saved.is_some() {
+        let key = prompt_line(
+            "API Key（直接按 Enter 则继续使用配置里已保存的 Key）：",
+            true,
+        )?;
+        return Ok(key.trim().to_owned());
+    }
     let present = env
         .iter()
         .find(|name| std::env::var(name).is_ok_and(|key| !key.trim().is_empty()));
@@ -196,9 +204,93 @@ pub async fn verify(
     }
 }
 
+/// What the wizard keeps from the configuration it replaces.
+#[derive(Default)]
+pub struct Current {
+    /// The profile the session uses (`--profile`, else `active_profile`); the wizard
+    /// writes there, so the session reloads what was written.
+    pub profile: Option<String>,
+    /// The key saved in the user's config file for the session's profile. Choosing the
+    /// same provider at the same address again keeps it on an empty answer.
+    /// Environment keys are not here: they are never written to the file.
+    pub saved_key: Option<SavedKey>,
+}
+
+/// A provider key as the user's config file stores it.
+pub struct SavedKey {
+    /// Canonical provider name (`claude` is saved as `anthropic`).
+    provider: String,
+    /// `provider.base_url` as written; `None` is the provider's default address.
+    base_url: Option<String>,
+    /// The keys of `provider.api_key` and `provider.api_keys`, comma-joined (the
+    /// session reads both into one pool, and a comma-split `api_key` is the same pool).
+    api_key: String,
+}
+
+impl Current {
+    /// The keys in the user's config `file`: its root, or the profile (`profile`, else
+    /// the file's `active_profile`) when that profile has its own provider, as the
+    /// session resolves it. Masked keys (`sk-1****abcd`) are never used, as at run time.
+    /// A project's `.cove.json` is not read: its key must not be copied into the
+    /// user's file.
+    pub fn saved_key_in(file: &Path, profile: Option<&str>) -> Option<SavedKey> {
+        let data = std::fs::read(file).ok()?;
+        let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data);
+        let root: Value = serde_json::from_slice(data).ok()?;
+        let active = root.get("active_profile").and_then(Value::as_str);
+        let in_profile = profile.or(active).and_then(|name| {
+            root.pointer(&format!(
+                "/profiles/{}/provider",
+                name.replace('~', "~0").replace('/', "~1")
+            ))
+        });
+        let provider = in_profile.or_else(|| root.get("provider"))?;
+        let name = provider.get("name").and_then(Value::as_str)?;
+        let single = provider.get("api_key").and_then(Value::as_str);
+        let pool = provider.get("api_keys").and_then(Value::as_array);
+        let keys: Vec<&str> = single
+            .into_iter()
+            .chain(pool.into_iter().flatten().filter_map(Value::as_str))
+            .flat_map(|keys| keys.split(','))
+            .map(str::trim)
+            .filter(|key| !key.is_empty() && !key.contains("****"))
+            .collect();
+        if keys.is_empty() {
+            return None;
+        }
+        let (canonical, ..) = provider_defaults(name)?;
+        Some(SavedKey {
+            provider: canonical.to_owned(),
+            base_url: provider
+                .get("base_url")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            api_key: keys.join(","),
+        })
+    }
+
+    /// The saved key (as written) when the wizard's choice is the provider and address
+    /// it was saved for; a key never goes to another host.
+    fn key_for(&self, provider: &str, base_url: &str, default_url: &str) -> Option<&str> {
+        let saved = self.saved_key.as_ref()?;
+        let saved_url = saved.base_url.as_deref().unwrap_or(default_url);
+        let same_address = saved_url.trim_end_matches('/') == base_url.trim_end_matches('/');
+        (saved.provider == provider && same_address).then_some(saved.api_key.as_str())
+    }
+}
+
+/// The key a check request sends: the first of comma-separated keys.
+fn first_key(keys: &str) -> String {
+    keys.split(',')
+        .map(str::trim)
+        .find(|key| !key.is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// Interactive provider/model/key setup; verifies the choice with one request,
 /// writes `config` and returns once it is saved.
-pub async fn run(config: &Path, reason: &str) -> anyhow::Result<()> {
+pub async fn run(config: &Path, reason: &str, current: &Current) -> anyhow::Result<()> {
     eprintln!("\nCove 初始设置：{reason}");
     eprintln!(
         "设置会保存到 {}，以后每次启动都会使用。\n",
@@ -206,14 +298,17 @@ pub async fn run(config: &Path, reason: &str) -> anyhow::Result<()> {
     );
     'provider: loop {
         let choice = choose()?;
-        let mut key = ask_key(choice.env)?;
+        let saved = current.key_for(choice.name, &choice.base_url, &choice.default_url);
+        let mut key = ask_key(choice.env, saved)?;
         loop {
             let effective = if key.is_empty() {
-                choice
-                    .env
-                    .iter()
-                    .find_map(|name| std::env::var(name).ok())
-                    .unwrap_or_default()
+                saved.map(first_key).unwrap_or_else(|| {
+                    choice
+                        .env
+                        .iter()
+                        .find_map(|name| std::env::var(name).ok())
+                        .unwrap_or_default()
+                })
             } else {
                 key.clone()
             };
@@ -242,7 +337,7 @@ pub async fn run(config: &Path, reason: &str) -> anyhow::Result<()> {
                         Some("r"),
                     )?;
                     match answer.trim().to_ascii_lowercase().as_str() {
-                        "k" => key = ask_key(choice.env)?,
+                        "k" => key = ask_key(choice.env, saved)?,
                         "p" => continue 'provider,
                         "s" => break,
                         _ => {}
@@ -255,10 +350,21 @@ pub async fn run(config: &Path, reason: &str) -> anyhow::Result<()> {
         if choice.name == "openai-compatible" || choice.base_url != choice.default_url {
             provider.insert("base_url".into(), json!(choice.base_url));
         }
-        if !key.is_empty() {
-            provider.insert("api_key".into(), json!(key));
+        // `save` replaces the whole provider object: a kept key is written back.
+        let stored_key = if key.is_empty() {
+            saved
+        } else {
+            Some(key.as_str())
+        };
+        if let Some(stored_key) = stored_key {
+            provider.insert("api_key".into(), json!(stored_key));
         }
-        save(config, Value::Object(provider), &choice.model)?;
+        save(
+            config,
+            Value::Object(provider),
+            &choice.model,
+            current.profile.as_deref(),
+        )?;
         eprintln!(
             "\n已保存。以后可编辑 {} 修改设置（参考 docs/config.example.json）。\n",
             crate::paths::display(config)
@@ -267,8 +373,9 @@ pub async fn run(config: &Path, reason: &str) -> anyhow::Result<()> {
     }
 }
 
-/// Updates the active profile (or the root) and keeps every other setting in the file.
-fn save(path: &Path, provider: Value, model: &str) -> anyhow::Result<()> {
+/// Updates `profile` (else the file's `active_profile`, else the root, the first of
+/// them that exists) and keeps every other setting in the file.
+fn save(path: &Path, provider: Value, model: &str, profile: Option<&str>) -> anyhow::Result<()> {
     let _config = crate::persist::lock_for(path)?;
     let mut root = match std::fs::read(path) {
         Ok(data) => {
@@ -278,15 +385,18 @@ fn save(path: &Path, provider: Value, model: &str) -> anyhow::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => json!({}),
         Err(err) => return Err(err.into()),
     };
-    let active = root
-        .get("active_profile")
-        .and_then(Value::as_str)
-        .map(|name| format!("/profiles/{}", name.replace('~', "~0").replace('/', "~1")));
-    let target = match active {
-        Some(pointer) if root.pointer(&pointer).is_some() => root
+    let pointer = |name: &str| format!("/profiles/{}", name.replace('~', "~0").replace('/', "~1"));
+    let active = root.get("active_profile").and_then(Value::as_str);
+    let chosen = [profile, active]
+        .into_iter()
+        .flatten()
+        .map(pointer)
+        .find(|pointer| root.pointer(pointer).is_some());
+    let target = match chosen {
+        Some(pointer) => root
             .pointer_mut(&pointer)
             .ok_or_else(|| anyhow::anyhow!("配置中的 profile 已不存在，请重新运行设置"))?,
-        _ => &mut root,
+        None => &mut root,
     };
     let object = target.as_object_mut().ok_or_else(|| {
         anyhow::anyhow!(
@@ -357,7 +467,7 @@ mod tests {
                 .to_string(),
         )
         .unwrap();
-        save(&path, json!({"name":"kimi","api_key":"k"}), "kimi-k2").unwrap();
+        save(&path, json!({"name":"kimi","api_key":"k"}), "kimi-k2", None).unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["max_iterations"], 9);
         assert_eq!(saved["profiles"]["work"]["model"], "kimi-k2");
@@ -365,8 +475,110 @@ mod tests {
         assert!(saved.get("model").is_none());
 
         let fresh = dir.path().join("new/config.json");
-        save(&fresh, json!({"name":"deepseek"}), "deepseek-v4-pro").unwrap();
+        save(&fresh, json!({"name":"deepseek"}), "deepseek-v4-pro", None).unwrap();
         let saved: Value = serde_json::from_slice(&std::fs::read(&fresh).unwrap()).unwrap();
         assert_eq!(saved["model"], "deepseek-v4-pro");
+    }
+
+    /// `--profile b` while the file's `active_profile` is `a`: the wizard writes to
+    /// `b`, the profile the session reloads afterwards.
+    #[test]
+    fn save_writes_the_profile_the_session_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(
+            &path,
+            json!({"active_profile":"a","profiles":{"a":{"model":"old-a"},"b":{"model":"old-b"}}})
+                .to_string(),
+        )
+        .unwrap();
+        save(&path, json!({"name":"kimi"}), "kimi-k2", Some("b")).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["profiles"]["b"]["model"], "kimi-k2");
+        assert_eq!(saved["profiles"]["a"]["model"], "old-a");
+        // A profile that is not in the file falls back to `active_profile`.
+        save(&path, json!({"name":"kimi"}), "kimi-k3", Some("gone")).unwrap();
+        let saved: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["profiles"]["a"]["model"], "kimi-k3");
+    }
+
+    #[test]
+    fn a_saved_key_is_kept_only_for_its_own_provider_and_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let anthropic = "https://api.anthropic.com";
+        std::fs::write(
+            &path,
+            json!({
+                "provider": {"name": "claude", "api_key": "sk-a, sk-b"},
+                "profiles": {
+                    "local": {"provider": {"name": "openai-compatible",
+                        "base_url": "http://127.0.0.1:8080/v1", "api_key": "sk-local"}},
+                    "plain": {"model": "x"}
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let current = |profile: Option<&str>| Current {
+            profile: profile.map(str::to_owned),
+            saved_key: Current::saved_key_in(&path, profile),
+        };
+        // `claude` is an alias of `anthropic`; the keys are kept as one pool.
+        let root = current(None);
+        assert_eq!(
+            root.key_for("anthropic", anthropic, anthropic),
+            Some("sk-a,sk-b")
+        );
+        assert_eq!(root.key_for("deepseek", anthropic, anthropic), None);
+        // Another address of the same provider would send the key to another host.
+        assert_eq!(
+            root.key_for("anthropic", "https://proxy.example", anthropic),
+            None
+        );
+        // A profile with its own provider has its own key; one without uses the root's.
+        let local = current(Some("local"));
+        let url = "http://127.0.0.1:8080/v1/";
+        assert_eq!(
+            local.key_for("openai-compatible", url, ""),
+            Some("sk-local")
+        );
+        assert_eq!(
+            local.key_for("openai-compatible", "http://127.0.0.1:9/v1", ""),
+            None
+        );
+        assert_eq!(
+            current(Some("plain")).key_for("anthropic", anthropic, anthropic),
+            Some("sk-a,sk-b")
+        );
+        // The check request sends one key.
+        assert_eq!(first_key("sk-a, sk-b"), "sk-a");
+        // No file, or no key in it: nothing to keep.
+        assert!(Current::saved_key_in(&dir.path().join("none.json"), None).is_none());
+        std::fs::write(&path, json!({"provider": {"name": "deepseek"}}).to_string()).unwrap();
+        assert!(Current::saved_key_in(&path, None).is_none());
+        // Without `--profile` the file's `active_profile` counts; `api_keys` join the
+        // pool and masked keys are left out.
+        std::fs::write(
+            &path,
+            json!({
+                "active_profile": "work",
+                "profiles": {"work": {"provider": {"name": "deepseek",
+                    "api_key": "sk-1****abcd", "api_keys": ["sk-c", "sk-d"]}}}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let deepseek = "https://api.deepseek.com";
+        assert_eq!(
+            current(None).key_for("deepseek", deepseek, deepseek),
+            Some("sk-c,sk-d")
+        );
+        std::fs::write(
+            &path,
+            json!({"provider": {"name": "deepseek", "api_key": "sk-1****abcd"}}).to_string(),
+        )
+        .unwrap();
+        assert!(Current::saved_key_in(&path, None).is_none());
     }
 }

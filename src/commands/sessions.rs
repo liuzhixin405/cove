@@ -288,7 +288,7 @@ fn usage(app: &Application) -> String {
     out.push_str(&format!("\n用量（会话 {}）\n", &app.session.id[..8]));
     let cost = accounting.cost.map_or(
         "未知（缺少用量、价格或请求结果）".to_owned(),
-        |cost| format!("${cost:.2}"),
+        crate::app::render::usd,
     );
     out.push_str(&row("总花费", &cost));
     out.push_str(&row(
@@ -318,7 +318,7 @@ fn usage(app: &Application) -> String {
     for (model, spend) in &accounting.by_model {
         let cost = spend
             .cost
-            .map_or("花费未知".to_owned(), |cost| format!("${cost:.2}"));
+            .map_or("花费未知".to_owned(), crate::app::render::usd);
         out.push_str(&format!(
             "  {model}\n    输入 {}，输出 {}，缓存读取 {}，缓存写入 {}，{} 次调用（{cost}）\n",
             tokens(spend.usage.input),
@@ -1666,7 +1666,7 @@ pub fn replay_html(session: &Session) -> String {
     let cost = session
         .accounting
         .cost
-        .map_or("未知".to_owned(), |cost| format!("${cost:.4}"));
+        .map_or("未知".to_owned(), crate::app::render::usd);
     let mut summary = format!(
         "<table><tr><th>模型调用</th><td>{} 次</td></tr>\
          <tr><th>Token</th><td>输入 {} / 输出 {}</td></tr>\

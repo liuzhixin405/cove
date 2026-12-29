@@ -82,6 +82,20 @@ pub(crate) fn help() -> String {
     .collect()
 }
 
+/// The `/help` lines of `/config` and its subcommands, shown by a bare `/config`;
+/// with `subcommand`, only that one's lines (empty when `/help` has none for it).
+pub(crate) fn config_usage(subcommand: Option<&str>) -> String {
+    project::usage_lines()
+        .into_iter()
+        .filter(|line| {
+            let mut words = line.split_whitespace();
+            words.next() == Some("/config")
+                && subcommand.is_none_or(|subcommand| words.next() == Some(subcommand))
+        })
+        .map(|line| format!("  {line}\n"))
+        .collect()
+}
+
 /// REPL completion over the current commands, skills and plugin commands.
 pub(crate) fn completer(app: &Application) -> crate::app::completion::Completer {
     // Skill directories are looked at again, so a new SKILL.md completes at once.

@@ -319,15 +319,14 @@ pub(crate) async fn between_tasks(app: &mut Application) -> Result<()> {
             continue;
         };
         let asking = CancellationToken::new();
-        let answer = input.ask_or_fallback(
-            crate::domain::Prompt::approval(
-                format!("[{}] 批准 {}？[y/N] ", approval.agent, approval.description),
-                vec!['y'],
-                Vec::new(),
-            ),
-            "按拒绝处理".into(),
-            asking.clone(),
+        let mut prompt = crate::domain::Prompt::approval(
+            format!("[{}] 批准 {}？[y/N] ", approval.agent, approval.description),
+            vec!['y'],
+            Vec::new(),
         );
+        // The agent has been waiting since it queued the request, not since now.
+        prompt.countdown = Some(approval.countdown.clone());
+        let answer = input.ask_or_fallback(prompt, "按拒绝处理".into(), asking.clone());
         tokio::pin!(answer);
         let answer = tokio::select! {
             answer = &mut answer => answer,
@@ -340,7 +339,7 @@ pub(crate) async fn between_tasks(app: &mut Application) -> Result<()> {
             }
         };
         let approved = answer.is_ok_and(|answer| {
-            answer.is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y"))
+            answer.is_some_and(|answer| crate::safety::permission::approves(&answer))
         });
         approval.answer(approved);
     }

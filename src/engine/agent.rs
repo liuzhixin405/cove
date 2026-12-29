@@ -73,7 +73,7 @@ fn retry_notice(
         format!("最多 {} 分钟", RETRY_WINDOW.as_secs() / 60)
     };
     format!(
-        "模型服务暂时不可用（{err}），没有执行任何工具；{} 秒后第 {attempt} 次重试（已持续 {}，{limit}；Esc 取消）",
+        "模型服务暂时不可用（{err}），没有执行任何工具；{} 秒后第 {attempt} 次重试（已持续 {}，{limit}；按两次 Esc 取消）",
         wait.as_secs(),
         minutes(waited),
     )
@@ -102,6 +102,8 @@ struct Precompute {
     before_tokens: usize,
     mode: CompactMode,
     task: tokio::task::JoinHandle<Result<ModelResponse>>,
+    /// The summary request's receipt: what it was billed if it ends without a response.
+    receipt: crate::domain::Receipt,
 }
 
 /// What became of a summary written in the background.
@@ -784,7 +786,13 @@ impl Ledger {
     }
 }
 
-type RequestStart = (ModelRequest, std::time::Instant, Option<f64>);
+/// What `request_begin` keeps for `request_end`, besides the request it hands out.
+struct RequestStart {
+    at: std::time::Instant,
+    previous_cost: Option<f64>,
+    /// The request's receipt: usage billed for attempts that produced no response.
+    receipt: crate::domain::Receipt,
+}
 
 pub struct Agent {
     hooks: Option<Arc<dyn Lifecycle>>,
@@ -1221,6 +1229,7 @@ impl Agent {
             max_output_tokens: self.limits.max_output_tokens.min(1024),
             model: None,
             cache: Cache::Short,
+            receipt: Default::default(),
         };
         let response = match self
             .request(
@@ -1253,7 +1262,21 @@ impl Agent {
         response: &ModelResponse,
         persistence: &dyn SessionPersistence,
     ) -> Result<()> {
-        // Billed at the prices of the model that actually answered.
+        self.add_to_accounting(session, response);
+        persistence.save(session)?;
+        if session
+            .accounting
+            .cost
+            .is_some_and(|cost| !cost.is_finite())
+        {
+            return Err(Error::Limit("估算费用溢出".into()));
+        }
+        Ok(())
+    }
+
+    /// Adds one response's usage and cost to the session, billed at the prices of
+    /// the model that actually answered. Does not save.
+    fn add_to_accounting(&self, session: &mut Session, response: &ModelResponse) {
         let model = response.model.clone().unwrap_or_default();
         let prices = match (&self.policy, &self.pricing) {
             (Some(policy), _) => policy.prices(&model),
@@ -1265,15 +1288,14 @@ impl Agent {
         };
         let cost = crate::model::models::charge(response, prices).or(Some(0.0));
         session.accounting.add_response(response, cost);
-        persistence.save(session)?;
-        if session
-            .accounting
-            .cost
-            .is_some_and(|cost| !cost.is_finite())
-        {
-            return Err(Error::Limit("估算费用溢出".into()));
+    }
+
+    /// Adds the attempts of a request that were billed but produced no response
+    /// (failed mid-stream, cancelled, dropped) to the session. Does not save.
+    fn add_unanswered(&self, session: &mut Session, receipt: &crate::domain::Receipt) {
+        for attempt in receipt.unanswered() {
+            self.add_to_accounting(session, &attempt.as_response());
         }
-        Ok(())
     }
 
     pub(crate) async fn analyze_diagnostics(
@@ -1290,6 +1312,7 @@ impl Agent {
             messages: vec![Message::user(report)], tools: Vec::new(),
             max_output_tokens: self.limits.max_output_tokens.min(1024),
             estimated_tokens: Some(estimated_tokens), model: None, cache: Cache::Short,
+            receipt: Default::default(),
         }, Purpose::Background, events.clone(), cancel.clone()).await?;
         self.account(session, &response, persistence)?;
         use crate::model::oneshot::{Incomplete, require_text};
@@ -1316,6 +1339,7 @@ impl Agent {
             max_output_tokens: self.limits.max_output_tokens.min(8192),
             model: None,
             cache: Cache::Off,
+            receipt: Default::default(),
         }
     }
 
@@ -1371,6 +1395,7 @@ impl Agent {
             max_output_tokens: self.limits.max_output_tokens.min(8192),
             model,
             cache: Cache::turn(self.long_cache),
+            receipt: Default::default(),
         })
     }
 
@@ -1416,6 +1441,7 @@ impl Agent {
             }
         };
         let provider = self.bookkeeping_provider().clone();
+        let receipt = request.receipt.clone();
         let task = tokio::spawn(async move {
             let (events, mut drain) = mpsc::channel(64);
             tokio::spawn(async move { while drain.recv().await.is_some() {} });
@@ -1423,6 +1449,8 @@ impl Agent {
                 .stream(request, events, CancellationToken::new())
                 .await
         });
+        // A summary still running for an earlier session or compaction count is of no
+        // use; the usage ledger still records what it was billed.
         if let Some(stale) = slot.replace(Precompute {
             session: session.id.clone(),
             compactions: session.compactions,
@@ -1431,9 +1459,27 @@ impl Agent {
             before_tokens: plan.before_tokens,
             mode,
             task,
+            receipt,
         }) {
             stale.task.abort();
         }
+    }
+
+    /// Stops a summary written ahead that will not be used. What it cost is kept in
+    /// `session` when it was written for it: its response if it already finished, and
+    /// what the provider billed without one. Another session's summary is only stopped
+    /// (the usage ledger still records it). Does not save.
+    fn discard_precompute(&self, mut pre: Precompute, session: &mut Session) {
+        let finished = futures_util::FutureExt::now_or_never(&mut pre.task);
+        pre.task.abort();
+        if pre.session != session.id {
+            return;
+        }
+        if let Some(Ok(Ok(response))) = finished {
+            session.accounting.model_calls += 1;
+            self.add_to_accounting(session, &response);
+        }
+        self.add_unanswered(session, &pre.receipt);
     }
 
     /// Compacts with the summary written in the background, when there is one for this
@@ -1449,21 +1495,32 @@ impl Agent {
         let pre = match self.precompute.lock().ok().and_then(|mut slot| slot.take()) {
             Some(pre) if pre.session == session.id && pre.compactions == session.compactions => pre,
             Some(stale) => {
-                stale.task.abort();
+                self.discard_precompute(stale, session);
+                persistence.save(session)?;
                 return Ok(Ahead::Unused);
             }
             None => return Ok(Ahead::Unused),
         };
         let started = std::time::Instant::now();
         let mut task = pre.task;
-        let response = tokio::select! {
-            joined = &mut task => match joined {
-                Ok(Ok(response)) => response,
-                _ => return Ok(Ahead::Unused),
-            },
+        let joined = tokio::select! {
+            joined = &mut task => joined,
             () = cancel.cancelled() => {
                 task.abort();
+                // What the summary was billed before it stopped still counts.
+                self.add_unanswered(session, &pre.receipt);
+                persistence.save(session)?;
                 return Err(Error::Cancelled);
+            }
+        };
+        // A fallback after a failed attempt, or a summary that failed: what the
+        // provider billed without a response.
+        self.add_unanswered(session, &pre.receipt);
+        let response = match joined {
+            Ok(Ok(response)) => response,
+            _ => {
+                persistence.save(session)?;
+                return Ok(Ahead::Unused);
             }
         };
         session.accounting.model_calls += 1;
@@ -1781,7 +1838,7 @@ impl Agent {
             && slot.as_ref().is_some_and(|pre| pre.session == session.id)
             && let Some(pre) = slot.take()
         {
-            pre.task.abort();
+            self.discard_precompute(pre, session);
         }
         let mut messages = session.messages.to_vec();
         messages.push(crate::engine::handoff::note(focus));
@@ -1799,6 +1856,7 @@ impl Agent {
             model,
             // The cache marks as the conversation's own requests write them.
             cache: Cache::turn(self.long_cache),
+            receipt: Default::default(),
         };
         emit(
             &events,
@@ -1849,34 +1907,42 @@ impl Agent {
         persistence: &dyn SessionPersistence,
         mut request: ModelRequest,
         purpose: Purpose,
-    ) -> Result<RequestStart> {
+    ) -> Result<(ModelRequest, RequestStart)> {
         if request.model.is_none() {
             request.model = self.route(purpose);
         }
+        // Each call bills only its own attempts: a request sent again (a wider retry
+        // of a summary) must not count the earlier call's failures a second time.
+        request.receipt = crate::domain::Receipt::default();
         let previous_cost = session.accounting.cost;
         session.accounting.model_calls += 1;
         persistence.save(session)?;
-        Ok((request, std::time::Instant::now(), previous_cost))
+        let start = RequestStart {
+            at: std::time::Instant::now(),
+            previous_cost,
+            receipt: request.receipt.clone(),
+        };
+        Ok((request, start))
     }
 
     /// The landing part of `request`: api time, cost bookkeeping and error saving.
+    /// A failed request still costs what the provider billed before it failed.
     fn request_end(
         &self,
         session: &mut Session,
         persistence: &dyn SessionPersistence,
-        started: std::time::Instant,
-        previous_cost: Option<f64>,
+        start: RequestStart,
         result: Result<ModelResponse>,
     ) -> Result<ModelResponse> {
         session.accounting.api_ms = session
             .accounting
             .api_ms
-            .saturating_add(started.elapsed().as_millis() as u64);
+            .saturating_add(start.at.elapsed().as_millis() as u64);
+        session.accounting.cost = start.previous_cost;
+        // On success these are only earlier attempts (a fallback after a failure).
+        self.add_unanswered(session, &start.receipt);
         match result {
-            Ok(response) => {
-                session.accounting.cost = previous_cost;
-                Ok(response)
-            }
+            Ok(response) => Ok(response),
             Err(err) => Err(failed_request(err, persistence.save(session))),
         }
     }
@@ -1890,10 +1956,9 @@ impl Agent {
         events: mpsc::Sender<Event>,
         cancel: CancellationToken,
     ) -> Result<ModelResponse> {
-        let (request, started, previous_cost) =
-            self.request_begin(session, persistence, request, purpose)?;
+        let (request, start) = self.request_begin(session, persistence, request, purpose)?;
         let result = self.provider.stream(request, events, cancel).await;
-        self.request_end(session, persistence, started, previous_cost, result)
+        self.request_end(session, persistence, start, result)
     }
 
     /// `request` for bookkeeping: the same accounting, sent through the
@@ -1907,13 +1972,12 @@ impl Agent {
         events: mpsc::Sender<Event>,
         cancel: CancellationToken,
     ) -> Result<ModelResponse> {
-        let (request, started, previous_cost) =
-            self.request_begin(session, persistence, request, purpose)?;
+        let (request, start) = self.request_begin(session, persistence, request, purpose)?;
         let result = self
             .bookkeeping_provider()
             .stream(request, events, cancel)
             .await;
-        self.request_end(session, persistence, started, previous_cost, result)
+        self.request_end(session, persistence, start, result)
     }
 
     pub async fn run_in(
@@ -2676,8 +2740,9 @@ impl Agent {
                 estimated_tokens: Some(estimated_tokens),
                 model: None,
                 cache: Cache::turn(self.long_cache),
+                receipt: Default::default(),
             };
-            let (request, started, previous_cost) =
+            let (request, start) =
                 self.request_begin(session, persistence, request, Purpose::Task)?;
             let stream = futures_util::FutureExt::boxed(self.provider.stream(
                 request,
@@ -2711,10 +2776,12 @@ impl Agent {
                 };
                 match typed {
                     Ok(result) => result,
-                    // Interrupted by the user: not charged against the call quota.
+                    // Interrupted by the user: not charged against the call quota, but
+                    // what the provider billed for the dropped reply still counts.
                     Err(text) => {
                         report.model_calls += 1;
                         progress.user_input();
+                        self.add_unanswered(session, &start.receipt);
                         session.messages.push(Message::steer(text));
                         persistence.save(session)?;
                         emit(
@@ -2729,73 +2796,73 @@ impl Agent {
                     }
                 }
             };
-            let response =
-                match self.request_end(session, persistence, started, previous_cost, result) {
-                    Ok(response) => {
-                        thinking_dropped = false;
-                        if response.usage_reported {
-                            self.calibrate(estimated_tokens, response.usage.input);
-                        }
-                        response
+            let sent_at = start.at;
+            let response = match self.request_end(session, persistence, start, result) {
+                Ok(response) => {
+                    thinking_dropped = false;
+                    if response.usage_reported {
+                        self.calibrate(estimated_tokens, response.usage.input);
                     }
-                    Err(err)
-                        if crate::model::provider::thinking_bound_elsewhere(&err)
-                            && !thinking_dropped =>
-                    {
-                        thinking_dropped = true;
-                        self.drop_stale_thinking(session, persistence, &events, &cancel)
+                    response
+                }
+                Err(err)
+                    if crate::model::provider::thinking_bound_elsewhere(&err)
+                        && !thinking_dropped =>
+                {
+                    thinking_dropped = true;
+                    self.drop_stale_thinking(session, persistence, &events, &cancel)
+                        .await?;
+                    continue;
+                }
+                Err(err) if crate::model::provider::refused(&err) => {
+                    let withdrawn =
+                        crate::engine::tool_output::withdraw_latest(&mut session.messages);
+                    if withdrawn > 0 {
+                        persistence.save(session)?;
+                    }
+                    return Err(Error::Provider(refusal_message(&err, withdrawn)));
+                }
+                Err(err) => {
+                    let unattended = self.retries_unattended();
+                    machine.set_unattended(unattended);
+                    match machine.on_request_error(
+                        crate::model::provider::context_overflow(&err),
+                        crate::model::provider::transient(&err),
+                        crate::model::provider::http_status(&err) == Some(429),
+                        std::time::Instant::now(),
+                    ) {
+                        crate::engine::turn_machine::StreamErrorDecision::RecoverOverflow => {
+                            self.recover_overflow(session, persistence, &events, &cancel, &err)
+                                .await
+                                .map_err(|_| err)?;
+                            system = self.system_prompt_for(session);
+                            continue;
+                        }
+                        crate::engine::turn_machine::StreamErrorDecision::RetryStream {
+                            attempt,
+                            wait,
+                            waited,
+                        } => {
+                            emit(
+                                &events,
+                                &cancel,
+                                Event::Notice(retry_notice(
+                                    &err, attempt, wait, waited, unattended,
+                                )),
+                            )
                             .await?;
-                        continue;
-                    }
-                    Err(err) if crate::model::provider::refused(&err) => {
-                        let withdrawn =
-                            crate::engine::tool_output::withdraw_latest(&mut session.messages);
-                        if withdrawn > 0 {
-                            persistence.save(session)?;
+                            tokio::select! {
+                                () = cancel.cancelled() => return Err(Error::Cancelled),
+                                () = tokio::time::sleep(wait) => {}
+                            }
+                            continue;
                         }
-                        return Err(Error::Provider(refusal_message(&err, withdrawn)));
-                    }
-                    Err(err) => {
-                        let unattended = self.retries_unattended();
-                        machine.set_unattended(unattended);
-                        match machine.on_request_error(
-                            crate::model::provider::context_overflow(&err),
-                            crate::model::provider::transient(&err),
-                            crate::model::provider::http_status(&err) == Some(429),
-                            std::time::Instant::now(),
-                        ) {
-                            crate::engine::turn_machine::StreamErrorDecision::RecoverOverflow => {
-                                self.recover_overflow(session, persistence, &events, &cancel, &err)
-                                    .await
-                                    .map_err(|_| err)?;
-                                system = self.system_prompt_for(session);
-                                continue;
-                            }
-                            crate::engine::turn_machine::StreamErrorDecision::RetryStream {
-                                attempt,
-                                wait,
-                                waited,
-                            } => {
-                                emit(
-                                    &events,
-                                    &cancel,
-                                    Event::Notice(retry_notice(
-                                        &err, attempt, wait, waited, unattended,
-                                    )),
-                                )
-                                .await?;
-                                tokio::select! {
-                                    () = cancel.cancelled() => return Err(Error::Cancelled),
-                                    () = tokio::time::sleep(wait) => {}
-                                }
-                                continue;
-                            }
-                            crate::engine::turn_machine::StreamErrorDecision::Abort => {
-                                return Err(err);
-                            }
+                        crate::engine::turn_machine::StreamErrorDecision::Abort => {
+                            return Err(err);
                         }
                     }
-                };
+                }
+            };
             report.model_calls += 1;
             report.usage.input = report.usage.input.saturating_add(response.usage.input);
             report.usage.output = report.usage.output.saturating_add(response.usage.output);
@@ -2804,7 +2871,7 @@ impl Agent {
             }
             // From when it was sent, its prefix is in the prompt cache.
             session.task_request_at =
-                Some(crate::session::now().saturating_sub(started.elapsed().as_secs()));
+                Some(crate::session::now().saturating_sub(sent_at.elapsed().as_secs()));
             self.account(session, &response, persistence)?;
             report.estimated_cost = turn_cost(session.accounting.cost, before_cost);
             emit(
@@ -2833,8 +2900,9 @@ impl Agent {
                 }
                 crate::engine::turn_machine::ReplyDecision::Fail(problem) => {
                     return Err(Error::Provider(format!(
-                        "{}；输入 /continue 重试",
-                        problem.message()
+                        "{}；{}",
+                        problem.message(),
+                        problem.next_step()
                     )));
                 }
             }
@@ -3799,6 +3867,181 @@ mod tests {
         assert_eq!(task.requests(), 0);
     }
 
+    /// Every call has one attempt that is billed and fails, then a fallback answers,
+    /// as `ModelRouter` does after an overload.
+    struct FailsThenFallsBack;
+
+    impl Provider for FailsThenFallsBack {
+        fn stream(
+            &self,
+            request: ModelRequest,
+            _events: mpsc::Sender<Event>,
+            _cancel: CancellationToken,
+        ) -> futures_util::future::BoxFuture<'_, Result<ModelResponse>> {
+            let input = |tokens| crate::domain::Usage {
+                input: tokens,
+                ..crate::domain::Usage::default()
+            };
+            request.receipt.reported("main", input(1000));
+            request.receipt.failed();
+            Box::pin(async move {
+                Ok(ModelResponse {
+                    message: Message {
+                        role: Role::Assistant,
+                        blocks: vec![Block::Text("summary".into())],
+                        origin: crate::domain::Origin::Unknown,
+                    },
+                    usage: input(10),
+                    complete: true,
+                    usage_reported: true,
+                    reported_cost: None,
+                    model: Some("fallback".into()),
+                })
+            })
+        }
+    }
+
+    /// A request sent again as a second call (the wider retry of a summary) bills
+    /// only its own failed attempt, not the first call's once more.
+    #[tokio::test]
+    async fn a_request_sent_twice_bills_each_failed_attempt_once() {
+        let root = tempfile::tempdir().unwrap();
+        let authorizer: Arc<dyn crate::safety::permission::Authorizer> =
+            Arc::new(crate::safety::permission::LocalAuthorizer {
+                mode: crate::safety::permission::Mode::Bypass,
+                input: None,
+            });
+        let tools =
+            Arc::new(crate::tools::LocalTools::new(root.path().into(), authorizer).unwrap());
+        let agent = Agent::new(
+            Arc::new(FailsThenFallsBack),
+            tools,
+            Limits {
+                max_turns: 4,
+                max_output_tokens: 1024,
+                prices: None,
+            },
+        )
+        .unwrap();
+        let mut session = Session::new(root.path().into(), String::new(), String::new(), None);
+        let (events, mut received) = mpsc::channel(64);
+        tokio::spawn(async move { while received.recv().await.is_some() {} });
+        let request = agent.standalone_request("summarize".into());
+        for sent in [request.clone(), request] {
+            let response = agent
+                .request(
+                    &mut session,
+                    &crate::session::Ephemeral,
+                    sent,
+                    Purpose::Background,
+                    events.clone(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            agent
+                .account(&mut session, &response, &crate::session::Ephemeral)
+                .unwrap();
+        }
+        // Two calls, each with 1000 billed by its failed attempt and 10 answered.
+        assert_eq!(session.accounting.usage.input, 2020);
+    }
+
+    /// An agent whose model is never asked: the tests below put the summary written
+    /// ahead into its slot themselves.
+    fn agent_without_model(root: &std::path::Path) -> Agent {
+        let authorizer: Arc<dyn crate::safety::permission::Authorizer> =
+            Arc::new(crate::safety::permission::LocalAuthorizer {
+                mode: crate::safety::permission::Mode::Bypass,
+                input: None,
+            });
+        let tools = Arc::new(crate::tools::LocalTools::new(root.into(), authorizer).unwrap());
+        Agent::new(
+            Counting::new("unused"),
+            tools,
+            Limits {
+                max_turns: 4,
+                max_output_tokens: 1024,
+                prices: None,
+            },
+        )
+        .unwrap()
+    }
+
+    /// A summary written ahead for `session`, billed for 1000 input so far, whose
+    /// task is `task`.
+    fn billed_precompute(
+        session: &Session,
+        task: tokio::task::JoinHandle<Result<ModelResponse>>,
+    ) -> Precompute {
+        let receipt = crate::domain::Receipt::default();
+        let usage = crate::domain::Usage {
+            input: 1000,
+            ..crate::domain::Usage::default()
+        };
+        receipt.reported("fast", usage);
+        Precompute {
+            session: session.id.clone(),
+            compactions: session.compactions,
+            boundary: 0,
+            shape: shape(&[]),
+            before_tokens: 0,
+            mode: CompactMode::Standalone,
+            task,
+            receipt,
+        }
+    }
+
+    /// Cancelled while its summary was still being written, the task still counts
+    /// what that summary was billed.
+    #[tokio::test]
+    async fn a_cancelled_summary_written_ahead_still_counts_its_billed_usage() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent_without_model(root.path());
+        let mut session = Session::new(root.path().into(), String::new(), String::new(), None);
+        let stalled = tokio::spawn(std::future::pending::<Result<ModelResponse>>());
+        *agent.precompute.lock().unwrap() = Some(billed_precompute(&session, stalled));
+        let (events, _received) = mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let applied = agent
+            .apply_precompute(&mut session, &crate::session::Ephemeral, &events, &cancel)
+            .await;
+        assert!(matches!(applied, Err(Error::Cancelled)), "{applied:?}");
+        assert_eq!(session.accounting.usage.input, 1000);
+    }
+
+    /// A summary written ahead that turns out stale (the session compacted since) is
+    /// dropped, still counting its billed usage; one for another session is only
+    /// stopped (the usage ledger records it), not billed to this one.
+    #[tokio::test]
+    async fn a_stale_summary_written_ahead_counts_only_in_its_own_session() {
+        let root = tempfile::tempdir().unwrap();
+        let agent = agent_without_model(root.path());
+        let mut session = Session::new(root.path().into(), String::new(), String::new(), None);
+        let stalled = tokio::spawn(std::future::pending::<Result<ModelResponse>>());
+        let mut stale = billed_precompute(&session, stalled);
+        stale.compactions += 1;
+        *agent.precompute.lock().unwrap() = Some(stale);
+        let (events, _received) = mpsc::channel(4);
+        let applied = agent
+            .apply_precompute(
+                &mut session,
+                &crate::session::Ephemeral,
+                &events,
+                &CancellationToken::new(),
+            )
+            .await;
+        assert_eq!(applied.unwrap(), Ahead::Unused);
+        assert_eq!(session.accounting.usage.input, 1000);
+
+        let stalled = tokio::spawn(std::future::pending::<Result<ModelResponse>>());
+        let mut elsewhere = billed_precompute(&session, stalled);
+        elsewhere.session = "another-session".into();
+        agent.discard_precompute(elsewhere, &mut session);
+        assert_eq!(session.accounting.usage.input, 1000);
+    }
+
     #[test]
     fn large_windows_compact_where_calls_slow_down() {
         assert_eq!(compaction_threshold(850_000), SLOW_TOKENS);
@@ -3909,6 +4152,7 @@ mod tests {
             estimated_tokens: None,
             model: None,
             cache: Cache::Short,
+            receipt: Default::default(),
         };
         let tool = || {
             vec![crate::domain::ToolDefinition {

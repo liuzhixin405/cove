@@ -171,6 +171,97 @@ pub struct ModelRequest {
     /// The prompt-cache marks the request carries (providers that cache on their own,
     /// such as OpenAI-compatible ones, ignore them).
     pub cache: Cache,
+    /// Usage the provider reported for attempts that never produced a response; see
+    /// [`Receipt`]. A clone of the request (a fallback attempt) shares it, so a request
+    /// sent again as a new call needs a fresh one (the agent gives each call its own).
+    pub receipt: Receipt,
+}
+
+/// One attempt of a request that the provider billed but that ended without a
+/// response: failed mid-stream, cancelled, or dropped while streaming.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Unanswered {
+    pub model: String,
+    pub usage: Usage,
+}
+
+impl Unanswered {
+    /// As a response without content, so the usual pricing and accounting apply.
+    pub fn as_response(&self) -> ModelResponse {
+        ModelResponse {
+            message: Message {
+                role: Role::Assistant,
+                blocks: Vec::new(),
+                origin: Origin::Unknown,
+            },
+            usage: self.usage,
+            complete: false,
+            usage_reported: true,
+            reported_cost: None,
+            model: Some(self.model.clone()),
+        }
+    }
+}
+
+/// The usage reported while a request streams, for the attempts that end without a
+/// response. Anthropic and Bedrock report the input at the start of a stream, so a
+/// stream that fails, is cancelled or is dropped afterwards has still been billed;
+/// without this the error would carry that usage away.
+///
+/// The provider records the usage of the attempt in flight (`reported`); a finished
+/// response takes it back (`answered`), since the response carries its own usage.
+/// Whatever remains is `unanswered`, read once by each bookkeeper (the usage ledger and
+/// the session accounting) after the request ends.
+#[derive(Clone, Default)]
+pub struct Receipt(std::sync::Arc<std::sync::Mutex<ReceiptState>>);
+
+#[derive(Default)]
+struct ReceiptState {
+    /// Attempts that ended with an error.
+    failed: Vec<Unanswered>,
+    /// The attempt still streaming (or dropped while it streamed).
+    current: Option<Unanswered>,
+}
+
+impl Receipt {
+    /// The usage reported so far by the attempt in flight (it grows as the stream goes).
+    pub fn reported(&self, model: &str, usage: Usage) {
+        if let Ok(mut state) = self.0.lock() {
+            state.current = Some(Unanswered {
+                model: model.to_owned(),
+                usage,
+            });
+        }
+    }
+
+    /// The attempt in flight produced a response, which carries its usage.
+    pub fn answered(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.current = None;
+        }
+    }
+
+    /// The attempt in flight ended with an error.
+    pub fn failed(&self) {
+        if let Ok(mut state) = self.0.lock()
+            && let Some(current) = state.current.take()
+        {
+            state.failed.push(current);
+        }
+    }
+
+    /// Every billed attempt that produced no response, including one dropped while
+    /// streaming.
+    pub fn unanswered(&self) -> Vec<Unanswered> {
+        self.0.lock().map_or(Vec::new(), |state| {
+            state
+                .failed
+                .iter()
+                .chain(state.current.iter())
+                .cloned()
+                .collect()
+        })
+    }
 }
 
 /// Prompt-cache marks of a request.
@@ -254,6 +345,95 @@ pub struct Prompt {
     /// Semantic types for approval choices; empty for ordinary text/choice prompts.
     pub option_kinds: Vec<ApprovalOptionKind>,
     pub masked: bool,
+    /// Set by a caller that asks again after an answer to the same question (`v`, a
+    /// typo): the user is looking at it, so `auto` waits its grace period.
+    pub asked_again: bool,
+    /// Set when the question may take its default without an answer.
+    pub countdown: Option<Countdown>,
+}
+
+/// How long a question waits before it takes its default, for the countdown shown
+/// while it waits.
+#[derive(Clone, Debug)]
+pub struct Countdown {
+    /// When the wait started.
+    pub since: std::time::Instant,
+    /// One whole wait. Whether to give up is checked at the end of each.
+    pub wait: std::time::Duration,
+    /// What happens then, as words: `按拒绝处理`.
+    pub fallback: String,
+    /// What happens when `auto` takes the question over: `按允许处理`.
+    pub auto_fallback: String,
+    /// The shorter wait that runs while the mode is `auto`.
+    pub auto: AutoTakeover,
+}
+
+/// How long `auto` waits before it takes over a question already being asked. Not at
+/// once: Shift+Tab goes from `default` to `bypass` by way of `auto`, and a command
+/// waiting for approval must not run just because the user passed through.
+pub const AUTO_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The grace period of one question after the mode became `auto`. Shared by the clones:
+/// the wait starts and ends it, and the terminal counts it down.
+#[derive(Clone, Debug)]
+pub struct AutoTakeover {
+    pub grace: std::time::Duration,
+    /// Since when the mode has been `auto` without a break.
+    since: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+}
+
+impl Default for AutoTakeover {
+    fn default() -> Self {
+        Self::new(AUTO_GRACE)
+    }
+}
+
+impl AutoTakeover {
+    pub fn new(grace: std::time::Duration) -> Self {
+        Self {
+            grace,
+            since: std::sync::Arc::default(),
+        }
+    }
+
+    /// Records whether the mode is `auto` at `now`; true once it has been for the whole
+    /// grace period. Leaving `auto` starts it over.
+    pub fn observe(&self, in_auto: bool, now: std::time::Instant) -> bool {
+        let mut since = self.since();
+        if !in_auto {
+            *since = None;
+            return false;
+        }
+        now.saturating_duration_since(*since.get_or_insert(now)) >= self.grace
+    }
+
+    /// Whole seconds of the grace period left, rounded up.
+    pub fn seconds_left(&self, now: std::time::Instant) -> u64 {
+        let elapsed = self.since().map_or_else(Default::default, |since| {
+            now.saturating_duration_since(since)
+        });
+        let left = self.grace.saturating_sub(elapsed).as_millis();
+        u64::try_from(left.div_ceil(1000)).unwrap_or(u64::MAX)
+    }
+
+    fn since(&self) -> std::sync::MutexGuard<'_, Option<std::time::Instant>> {
+        // An instant cannot be left half written, so a poisoned lock is still good.
+        self.since
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl Countdown {
+    /// Whole seconds, rounded up, from `now` to the end of the current wait. A question
+    /// that was asked while the user was expected to answer starts another wait when
+    /// one ends, so this starts over too.
+    pub fn seconds_left(&self, now: std::time::Instant) -> u64 {
+        let wait = self.wait.as_millis().max(1);
+        let elapsed = now.saturating_duration_since(self.since).as_millis();
+        let left = wait - elapsed % wait;
+        u64::try_from(left.div_ceil(1000)).unwrap_or(u64::MAX)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +453,8 @@ impl Prompt {
             options: Vec::new(),
             option_kinds: Vec::new(),
             masked: false,
+            countdown: None,
+            asked_again: false,
         }
     }
 
@@ -291,6 +473,8 @@ impl Prompt {
             options: Vec::new(),
             option_kinds: Vec::new(),
             masked: false,
+            countdown: None,
+            asked_again: false,
         }
     }
 
@@ -309,6 +493,8 @@ impl Prompt {
             options,
             option_kinds: Vec::new(),
             masked: false,
+            countdown: None,
+            asked_again: false,
         }
     }
 
@@ -327,6 +513,8 @@ impl Prompt {
             options,
             option_kinds: Vec::new(),
             masked: false,
+            countdown: None,
+            asked_again: false,
         }
     }
 }
@@ -354,6 +542,13 @@ pub fn current_tool_call() -> Option<String> {
 pub trait UserInput: Send + Sync {
     fn allows_questions(&self) -> bool {
         true
+    }
+
+    /// Whether this front end can answer an approval at any moment, even while no
+    /// task runs (an editor over ACP). A terminal cannot: background agents queue
+    /// their approvals until the prompt between tasks asks them.
+    fn answers_anytime(&self) -> bool {
+        false
     }
 
     fn tool_call_started(&self, _id: &str, _name: &str, _input: &Value) {}
@@ -528,5 +723,47 @@ pub async fn emit(
         biased;
         _ = cancel.cancelled() => Err(Error::Cancelled),
         result = events.send(event) => result.map_err(|_| Error::ConsumerClosed),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input(tokens: u64) -> Usage {
+        Usage {
+            input: tokens,
+            ..Usage::default()
+        }
+    }
+
+    /// A failed attempt stays billed, an answered one is taken back (its response
+    /// carries the usage), and one still streaming when dropped counts too.
+    #[test]
+    fn a_receipt_keeps_what_no_response_carries() {
+        let receipt = Receipt::default();
+        receipt.reported("main", input(10));
+        receipt.reported("main", input(30));
+        receipt.failed();
+        receipt.reported("fallback", input(20));
+        receipt.answered();
+        assert_eq!(
+            receipt.unanswered(),
+            [Unanswered {
+                model: "main".into(),
+                usage: input(30)
+            }]
+        );
+        let shared = receipt.clone();
+        shared.reported("main", input(5));
+        assert_eq!(receipt.unanswered().len(), 2);
+        let response = receipt.unanswered()[1].as_response();
+        assert!(response.usage_reported && !response.complete);
+        assert_eq!(response.model.as_deref(), Some("main"));
+        assert_eq!(response.usage, input(5));
+        // Failing with nothing reported (refused before generation) bills nothing.
+        let refused = Receipt::default();
+        refused.failed();
+        assert!(refused.unanswered().is_empty());
     }
 }

@@ -784,6 +784,82 @@ async fn steering_text_aborts_the_in_flight_model_call() {
     );
 }
 
+/// First call reports its input usage (as an Anthropic stream does at its start) and
+/// then hangs; later calls use `inner`.
+struct BilledThenHangs {
+    first: std::sync::atomic::AtomicBool,
+    inner: FakeProvider,
+}
+
+impl Provider for BilledThenHangs {
+    fn stream(
+        &self,
+        request: ModelRequest,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ModelResponse>> {
+        Box::pin(async move {
+            if self.first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let usage = Usage {
+                    input: 1000,
+                    ..Usage::default()
+                };
+                request.receipt.reported("mock", usage);
+                std::future::pending::<()>().await;
+            }
+            self.inner.stream(request, events, cancel).await
+        })
+    }
+}
+
+/// The reply a steer drops was billed for its input already: the session counts it,
+/// though not against the call quota.
+#[tokio::test]
+async fn steering_still_counts_what_the_dropped_reply_was_billed() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(BilledThenHangs {
+        first: true.into(),
+        inner: FakeProvider {
+            responses: Mutex::new(VecDeque::from([response(vec![Block::Text("done".into())])])),
+            requests: Mutex::new(Vec::new()),
+        },
+    });
+    let steer = Arc::new(TestSteer {
+        text: Mutex::new(Vec::new()),
+        wake: tokio::sync::Notify::new(),
+    });
+    let prices = Some((1.0, 1.0));
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(tools(dir.path(), Mode::Auto)),
+        Limits { prices, ..limits() },
+    )
+    .unwrap()
+    .with_steer(steer.clone());
+    let mut session = Session::new(dir.path().into(), "Openai".into(), "mock".into(), prices);
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let (result, _) = tokio::join!(
+        agent.run_in(
+            &mut session,
+            Some("write a function".into()),
+            &Ephemeral,
+            tx,
+            CancellationToken::new()
+        ),
+        async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            steer.push("use iteration instead of recursion");
+        }
+    );
+    drain.await.unwrap();
+    assert!(result.is_ok());
+    // 1000 input of the dropped reply, plus 10 input and 5 output of the answer.
+    assert_eq!(session.accounting.usage.input, 1010);
+    let cost = session.accounting.cost.unwrap();
+    assert!((cost - 0.001015).abs() < 1e-12, "{cost}");
+}
+
 #[tokio::test]
 async fn steering_counts_interrupted_request_as_zero() {
     let dir = tempfile::tempdir().unwrap();
@@ -1575,6 +1651,7 @@ async fn reported_cost_is_recorded_in_usage_ledger() {
         estimated_tokens: None,
         model: None,
         cache: cove::domain::Cache::Short,
+        receipt: Default::default(),
     };
     let (tx, _rx) = mpsc::channel(64);
     metered
@@ -1624,6 +1701,7 @@ async fn the_ledger_records_the_model_that_answered_at_its_cache_aware_prices() 
         estimated_tokens: None,
         model: None,
         cache: cove::domain::Cache::Short,
+        receipt: Default::default(),
     };
     let (tx, _rx) = mpsc::channel(64);
     metered

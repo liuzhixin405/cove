@@ -828,12 +828,18 @@ impl Application {
             if line.is_empty() {
                 continue;
             }
-            // Whatever comes next, the planned continuation is used up or dropped:
-            // a line from the user replaces it.
-            resume_at = None;
-            // Only the user's own line starts the count of continuations afresh.
-            if !resuming && !automatic {
-                resumed = 0;
+            // A command that only shows something leaves a planned continuation (and
+            // its count) in place: checking `/status` while cove waits out an outage
+            // must not call the continuation off.
+            let only_looks = resume_at.is_some() && !resuming && !automatic && view_only(line);
+            if !only_looks {
+                // Whatever comes next, the planned continuation is used up or dropped:
+                // a line from the user replaces it.
+                resume_at = None;
+                // Only the user's own line starts the count of continuations afresh.
+                if !resuming && !automatic {
+                    resumed = 0;
+                }
             }
             if automatic {
                 automatic_runs += 1;
@@ -902,6 +908,14 @@ impl Application {
                     || before.1 != self.session.compactions
                     || self.session.messages.len() < before.2,
             );
+            if only_looks {
+                // The failed task's state (and the continuation planned for it) stays.
+                if let Err(err) = result {
+                    self.record_failure("command", &err);
+                    print_error(&err.to_string())?;
+                }
+                continue;
+            }
             last_ended_cleanly = result.is_ok();
             match result {
                 Ok(true) => break,
@@ -925,7 +939,7 @@ impl Application {
                         resume_at = Some(tokio::time::Instant::now() + RESUME_PAUSE);
                         print_text(
                             &format!(
-                                "[自动继续] 模型服务一直不可用，任务已中断；{}后自动继续（第 {resumed}/{RESUMES_AFTER_OUTAGE} 次；输入任何内容即取消，设置 COVE_AUTO_CONTINUE=0 可关闭）\n",
+                                "[自动继续] 模型服务一直不可用，任务已中断；{}后自动继续（第 {resumed}/{RESUMES_AFTER_OUTAGE} 次；发消息或执行其他命令即取消，/status、/help 等查看命令不影响；设置 COVE_AUTO_CONTINUE=0 可关闭）\n",
                                 crate::safety::unattended::wait_words(RESUME_PAUSE)
                             ),
                             true,
@@ -952,6 +966,22 @@ const RESUMING_LINE: &str = "/continue";
 /// `COVE_AUTO_CONTINUE=0` keeps background results for the user's next line.
 fn automatic_continue_enabled() -> bool {
     std::env::var("COVE_AUTO_CONTINUE").map_or(true, |value| value.trim() != "0")
+}
+
+/// Whether `line` is a command that only shows something (no session switch, no
+/// setting, no file written), so it can run while a continuation is planned.
+fn view_only(line: &str) -> bool {
+    let args: Vec<&str> = line.split_whitespace().collect();
+    match args.as_slice() {
+        ["/"] | ["/help", ..] | ["/diff", ..] | ["/expand", ..] => true,
+        ["/model"] | ["/model", "list"] | ["/mode"] | ["/skills"] | ["/usage"] => true,
+        ["/config"] | ["/turns"] => true,
+        ["/status"] | ["/status", "usage" | "limits" | "acceptance"] => true,
+        // `export` writes a CSV file.
+        ["/status", "cost", rest @ ..] | ["/cost", rest @ ..] => !rest.contains(&"export"),
+        ["/status", "agents"] | ["/status", "agents", "show", ..] => true,
+        _ => false,
+    }
 }
 
 /// How many times in a row cove continues, by itself, a task the model service kept
@@ -1387,13 +1417,21 @@ impl Application {
 
     async fn configure(&mut self, args: &[&str]) -> Result<()> {
         let value = match args {
-            [] => serde_json::json!({"commands":[
-                "/config skills", "/config mcp", "/config hooks", "/config plugins",
-                "/config <skills|mcp|hooks|plugins> enable|disable <id>",
-                "/config hooks resolve <run-id>",
-                "/config plugins install <local-manifest-path>", "/config plugins uninstall <name>",
-                "/config memory <JSON matching the memory tool schema>"
-            ],"trust_extensions":self.settings.trust_extensions}),
+            [] => {
+                print_text(
+                    &format!(
+                        "/config 的子命令：\n{}扩展进程：{}\n",
+                        crate::commands::config_usage(None),
+                        if self.settings.trust_extensions {
+                            "已信任"
+                        } else {
+                            "未信任；可执行的扩展需要 /config trust（信任此项目）或 --trust-extensions"
+                        }
+                    ),
+                    false,
+                )?;
+                return Ok(());
+            }
             ["skills"] => self
                 .tools
                 .skills
@@ -1519,10 +1557,14 @@ impl Application {
                 }
                 serde_json::json!({"id":id,"action":action,"note":"已加载的条目立即生效；新登记的插件需 /restart 后生效。"})
             }
-            _ => {
-                return Err(Error::Tool(
-                    "无法识别的 /config 用法；输入 /config 查看全部子命令".into(),
-                ));
+            [subcommand, ..] => {
+                // A known subcommand with a missing or wrong argument gets its own usage.
+                let usage = crate::commands::config_usage(Some(subcommand));
+                return Err(Error::Tool(if usage.is_empty() {
+                    "无法识别的 /config 用法；输入 /config 查看全部子命令".into()
+                } else {
+                    format!("参数缺少或不对。用法：\n{}", usage.trim_end())
+                }));
             }
         };
         print_text(&format!("{}\n", crate::tools::json_output(value)?), false)?;
@@ -1636,7 +1678,7 @@ impl Application {
         if !unknown.is_empty() {
             print_text(
                 &format!(
-                    "[note] 上一个任务在执行 {} 时中断，其效果未知；已如实告知模型。\n",
+                    "[note] 上一个任务在执行 {} 时中断，其效果未知；已如实告知模型。可用 /diff 查看改动，/undo 回滚。\n",
                     unknown.join(", ")
                 ),
                 true,
@@ -2095,14 +2137,30 @@ impl Application {
                 return Ok(true);
             }
             ["/status"] => {
+                let state = match &self.session.state {
+                    State::Idle => "空闲".to_owned(),
+                    State::Running => "运行中".to_owned(),
+                    State::Interrupted(reason) => format!("已中断（{reason}）"),
+                    State::Completed => "已完成".to_owned(),
+                };
+                let protocol = match self.settings.protocol {
+                    crate::config::Protocol::Anthropic => "Anthropic",
+                    crate::config::Protocol::Openai => "OpenAI 兼容",
+                };
+                let call_state = |state: &CallState| match state {
+                    CallState::Planned => "未开始",
+                    CallState::Executing => "执行中",
+                    CallState::Uncertain => "结果不明",
+                    CallState::Finished => "已完成",
+                };
                 print_text(
                     &format!(
-                        "会话 {}  状态 {:?}\n工作区 {}\n供应商 {}  协议 {:?}  模型 {}  base_url {}  profile {}  配置 {}  代理 {}\n消息 {} 条  上下文 ~{}/{} tokens（窗口 {}）  压缩 {} 次\n模型调用 {} 次  输入 {} tokens  输出 {} tokens  预估费用 {}\n待处理调用 {}\n构建 {}\n",
+                        "会话 {}  状态 {}\n工作区 {}\n供应商 {}  协议 {}  模型 {}  API 地址 {}  配置档 {}  配置文件 {}  代理 {}\n消息 {} 条  上下文 ~{}/{} tokens（窗口 {}）  压缩 {} 次\n模型调用 {} 次  输入 {} tokens  输出 {} tokens  预估费用 {}\n待处理调用 {}\n构建 {}\n",
                         self.session.id,
-                        self.session.state,
+                        state,
                         crate::paths::display(&self.session.cwd),
                         self.settings.provider,
-                        self.settings.protocol,
+                        protocol,
                         self.settings.model,
                         self.settings.base_url,
                         self.settings.profile.as_deref().unwrap_or("-"),
@@ -2122,14 +2180,16 @@ impl Application {
                         self.session
                             .accounting
                             .cost
-                            .map_or("未知".into(), |cost| format!("${cost:.4}")),
+                            .map_or("未知".into(), crate::app::render::usd),
                         if self.session.pending.is_empty() {
                             "无".to_owned()
                         } else {
                             self.session
                                 .pending
                                 .iter()
-                                .map(|call| format!("{}:{}:{:?}", call.id, call.name, call.state))
+                                .map(|call| {
+                                    format!("{}:{}:{}", call.id, call.name, call_state(&call.state))
+                                })
                                 .collect::<Vec<_>>()
                                 .join(", ")
                         },
@@ -2335,6 +2395,35 @@ async fn drive<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_only_commands() {
+        for line in [
+            "/",
+            "/status",
+            "/status cost 7d",
+            "/cost 30d",
+            "/status agents",
+            "/status agents show x",
+            "/help mode",
+            "/diff --stat",
+            "/model",
+            "/mode",
+        ] {
+            assert!(view_only(line), "{line}");
+        }
+        for line in [
+            "/status agents merge x",
+            "/status cost export a.csv",
+            "/model x",
+            "/mode auto",
+            "/new",
+            "/continue",
+            "继续",
+        ] {
+            assert!(!view_only(line), "{line}");
+        }
+    }
 
     #[test]
     fn only_an_unattended_task_the_service_kept_failing_is_continued_and_at_most_twice() {

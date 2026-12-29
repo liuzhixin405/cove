@@ -9,12 +9,14 @@
 //! means to decide.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures_util::future::BoxFuture;
 use tokio_util::sync::CancellationToken;
 
-use crate::domain::{Error, Prompt, PromptKind, Result, UserInput};
+use crate::domain::{
+    AUTO_GRACE, AutoTakeover, Countdown, Error, Prompt, PromptKind, Result, UserInput,
+};
 use crate::engine::turn::TurnHook;
 use crate::safety::permission::{Mode, ModeSource};
 use crate::session::Session;
@@ -47,6 +49,24 @@ pub fn unattended(mode: Mode) -> bool {
 /// default takes it at once, without being shown.
 pub fn asks_nobody(mode: Mode) -> bool {
     mode == Mode::Auto
+}
+
+/// How often a waiting question looks whether the mode is `auto` now.
+const MODE_POLL: Duration = Duration::from_millis(200);
+
+/// Completes once the mode has been `auto` for the whole grace period of `takeover`.
+pub(crate) async fn auto_takeover(mode: impl Fn() -> Mode, takeover: &AutoTakeover) {
+    // Short grace periods (tests) are looked at often enough to be kept.
+    let poll = (takeover.grace / 5).clamp(Duration::from_millis(1), MODE_POLL);
+    while !takeover.observe(asks_nobody(mode()), Instant::now()) {
+        tokio::time::sleep(poll).await;
+    }
+}
+
+/// What `auto` answers to `kind` of prompt: an approval is given, as `auto` allows
+/// everything; any other question takes its caller's default (None).
+fn auto_answer(kind: PromptKind) -> Option<String> {
+    (kind == PromptKind::Approval).then(|| "y".to_owned())
 }
 
 /// What a new task in `auto` tells the model. It overrides instructions and
@@ -102,14 +122,16 @@ fn with_fallback(text: &str, fallback: &str, timeout: Duration) -> String {
     }
 }
 
-/// The terminal's input, giving up on questions with a default: at once when nobody is
-/// there (`asks_nobody`), or when the session runs unattended (`unattended`) and nobody
-/// answered in time (`timeout_for`).
+/// The terminal's input, answering for a user who is not there. In `auto` a question is
+/// not shown at all, and one already waiting is taken over after `AUTO_GRACE`: an
+/// approval is given, anything else takes its default. In `bypass` a question takes its
+/// default when nobody answered in time (`timeout_for`); an approval is then refused.
 pub struct Unattended {
     inner: Arc<dyn UserInput>,
     mode: ModeSource,
     /// One wait for every kind of prompt instead of `timeout_for`, for tests.
     timeout_override: Option<Duration>,
+    auto_grace: Duration,
 }
 
 impl Unattended {
@@ -118,7 +140,14 @@ impl Unattended {
             inner,
             mode,
             timeout_override: None,
+            auto_grace: AUTO_GRACE,
         }
+    }
+
+    /// A shorter grace period after a switch to `auto`, for tests.
+    pub fn with_auto_grace(mut self, grace: Duration) -> Self {
+        self.auto_grace = grace;
+        self
     }
 
     /// A shorter wait for every kind of prompt, for tests.
@@ -131,6 +160,10 @@ impl Unattended {
 impl UserInput for Unattended {
     fn allows_questions(&self) -> bool {
         self.inner.allows_questions()
+    }
+
+    fn answers_anytime(&self) -> bool {
+        self.inner.answers_anytime()
     }
 
     fn tool_call_started(&self, id: &str, name: &str, input: &serde_json::Value) {
@@ -160,11 +193,11 @@ impl UserInput for Unattended {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<Option<String>>> {
         Box::pin(async move {
-            if asks_nobody((self.mode)()) {
+            if asks_nobody((self.mode)()) && !prompt.asked_again {
                 return if cancel.is_cancelled() {
                     Err(Error::Cancelled)
                 } else {
-                    Ok(None)
+                    Ok(auto_answer(prompt.kind))
                 };
             }
             if prompt.kind != PromptKind::Approval && !self.inner.allows_questions() {
@@ -180,12 +213,31 @@ impl UserInput for Unattended {
             if unattended((self.mode)()) {
                 prompt.text = with_fallback(&prompt.text, &fallback, timeout);
             }
+            // In every mode: the user may switch to an unattended one while it waits.
+            // A caller whose wait started earlier (a queued approval) says so itself.
+            let kind = prompt.kind;
+            let auto = prompt
+                .countdown
+                .get_or_insert_with(|| Countdown {
+                    since: Instant::now(),
+                    wait: timeout,
+                    auto_fallback: match kind {
+                        PromptKind::Approval => "按允许处理".to_owned(),
+                        PromptKind::Line | PromptKind::Confirm => fallback.clone(),
+                    },
+                    fallback,
+                    auto: AutoTakeover::new(self.auto_grace),
+                })
+                .auto
+                .clone();
             // Its own token, so that giving up withdraws the question from the
             // terminal the way a cancellation does.
             let asking = cancel.child_token();
             let answer = self.inner.ask_prompt(prompt, asking.clone());
             tokio::pin!(answer);
-            loop {
+            let taken_over = auto_takeover(|| (self.mode)(), &auto);
+            tokio::pin!(taken_over);
+            let without_user = loop {
                 tokio::select! {
                     answer = &mut answer => {
                         // The plain terminal reader cancels the token it was given on
@@ -195,24 +247,27 @@ impl UserInput for Unattended {
                         }
                         return answer.map(Some);
                     }
+                    // The mode stayed `auto` for the whole grace period.
+                    () = &mut taken_over => break auto_answer(kind),
                     () = tokio::time::sleep(timeout) => {
                         // The user may have switched modes while the question waited:
-                        // only a session that is unattended now gives up.
-                        if !unattended((self.mode)()) {
-                            continue;
+                        // only a session in `bypass` now gives up here (`auto` has its
+                        // own, shorter wait above).
+                        if (self.mode)() == Mode::Bypass {
+                            break None;
                         }
-                        asking.cancel();
-                        // An answer given just as the wait ran out still counts.
-                        if let Ok(given) = answer.await {
-                            return Ok(Some(given));
-                        }
-                        return if cancel.is_cancelled() {
-                            Err(Error::Cancelled)
-                        } else {
-                            Ok(None)
-                        };
                     }
                 }
+            };
+            asking.cancel();
+            // An answer given just as the wait ran out still counts.
+            if let Ok(given) = answer.await {
+                return Ok(Some(given));
+            }
+            if cancel.is_cancelled() {
+                Err(Error::Cancelled)
+            } else {
+                Ok(without_user)
             }
         })
     }
@@ -325,6 +380,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_question_with_a_default_carries_its_countdown_in_every_mode() {
+        /// Keeps the countdown of the prompt it was shown.
+        #[derive(Default)]
+        struct Counting(Mutex<Vec<Option<Countdown>>>);
+        impl UserInput for Counting {
+            fn ask_prompt(
+                &self,
+                prompt: Prompt,
+                _: CancellationToken,
+            ) -> BoxFuture<'_, Result<String>> {
+                self.0.lock().unwrap().push(prompt.countdown);
+                Box::pin(async { Ok("y".to_owned()) })
+            }
+            fn answer(&self, _: String, _: CancellationToken) -> BoxFuture<'_, Result<String>> {
+                Box::pin(async { Ok("y".to_owned()) })
+            }
+        }
+
+        for mode in [Mode::Bypass, Mode::Default] {
+            let counting = Arc::new(Counting::default());
+            let input = Unattended::new(counting.clone(), crate::safety::permission::fixed(mode));
+            input
+                .ask_or_fallback(
+                    Prompt::line("q"),
+                    "让模型自行决定".into(),
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            let countdown = counting.0.lock().unwrap()[0].clone().expect("a countdown");
+            assert_eq!(countdown.wait, ANSWER_TIMEOUT, "{mode:?}");
+            assert_eq!(countdown.fallback, "让模型自行决定");
+            let since = countdown.since;
+            assert_eq!(countdown.seconds_left(since), 600);
+            assert_eq!(
+                countdown.seconds_left(since + Duration::from_millis(1)),
+                600
+            );
+            assert_eq!(countdown.seconds_left(since + Duration::from_secs(28)), 572);
+            // A wait that ended without giving up starts over.
+            assert_eq!(
+                countdown.seconds_left(since + Duration::from_secs(601)),
+                599
+            );
+
+            // A wait the caller started earlier is kept.
+            let mut queued = Prompt::line("q");
+            queued.countdown = Some(countdown);
+            input
+                .ask_or_fallback(queued, "x".into(), CancellationToken::new())
+                .await
+                .unwrap();
+            let kept = counting.0.lock().unwrap()[1].clone().expect("a countdown");
+            assert_eq!(kept.since, since);
+            assert_eq!(kept.fallback, "让模型自行决定");
+        }
+    }
+
+    #[tokio::test]
     async fn an_unattended_session_takes_the_default_when_nobody_answers() {
         let silent = Arc::new(Silent::default());
         let mode = Arc::new(Mutex::new(Mode::Bypass));
@@ -343,7 +457,8 @@ mod tests {
         );
     }
 
-    /// Auto: nobody is there, so the question is not even shown, and nothing waits.
+    /// Auto: nobody is there, so the question is not even shown, and nothing waits. An
+    /// approval asked only now (queued before the switch) is given.
     #[tokio::test]
     async fn auto_takes_the_default_at_once_without_showing_the_question() {
         let recorder = Arc::new(Recorder::default());
@@ -353,7 +468,11 @@ mod tests {
             .with_timeout(Duration::from_secs(3600));
         let approval =
             Prompt::approval("需要批准\nwrite x\n是否允许？[y/N] ", vec!['y'], Vec::new());
-        for prompt in [approval, Prompt::line("q"), Prompt::confirm("ok?", &['y'])] {
+        for (prompt, expected) in [
+            (approval, Some("y")),
+            (Prompt::line("q"), None),
+            (Prompt::confirm("ok?", &['y']), None),
+        ] {
             let answer = tokio::time::timeout(
                 SHORT * 6,
                 input.ask_or_fallback(prompt, "x".into(), CancellationToken::new()),
@@ -361,7 +480,7 @@ mod tests {
             .await
             .expect("auto waited for an answer")
             .unwrap();
-            assert_eq!(answer, None);
+            assert_eq!(answer.as_deref(), expected);
         }
         assert!(recorder.0.lock().unwrap().is_empty());
         let cancel = CancellationToken::new();
@@ -392,6 +511,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_question_waiting_when_auto_starts_is_taken_over_after_the_grace_period() {
+        for (prompt, expected) in [
+            (
+                Prompt::approval("write x? ", vec!['y'], Vec::new()),
+                Some("y"),
+            ),
+            (Prompt::line("q"), None),
+        ] {
+            let mode = Arc::new(Mutex::new(Mode::Default));
+            // The whole wait is far away: only the grace period can end the question.
+            let input = Unattended::new(Arc::new(Silent::default()), source(&mode))
+                .with_timeout(Duration::from_secs(3600))
+                .with_auto_grace(SHORT * 4);
+            let waiting = input.ask_or_fallback(prompt, "x".into(), CancellationToken::new());
+            tokio::pin!(waiting);
+            // Start waiting in default, so that the question is on screen.
+            assert!(tokio::time::timeout(SHORT, &mut waiting).await.is_err());
+            // Passing through auto on the way to bypass takes nothing over.
+            *mode.lock().unwrap() = Mode::Auto;
+            assert!(tokio::time::timeout(SHORT, &mut waiting).await.is_err());
+            *mode.lock().unwrap() = Mode::Bypass;
+            assert!(
+                tokio::time::timeout(SHORT * 8, &mut waiting).await.is_err(),
+                "the question was taken over after auto was left"
+            );
+
+            *mode.lock().unwrap() = Mode::Auto;
+            let switched = Instant::now();
+            let answer = tokio::time::timeout(Duration::from_secs(30), waiting)
+                .await
+                .expect("auto did not take the question over")
+                .unwrap();
+            assert_eq!(answer.as_deref(), expected);
+            assert!(switched.elapsed() >= SHORT * 4, "no grace period");
+        }
+    }
+
+    /// Asked again after `v` or a typo: the user is looking at it, so passing
+    /// through auto must not approve it.
+    #[tokio::test]
+    async fn a_question_asked_again_in_auto_still_waits_the_grace_period() {
+        let silent = Arc::new(Silent::default());
+        let mode = Arc::new(Mutex::new(Mode::Auto));
+        let input = Unattended::new(silent.clone(), source(&mode))
+            .with_timeout(Duration::from_secs(3600))
+            .with_auto_grace(SHORT * 4);
+        let mut prompt = Prompt::approval("write x? ", vec!['y'], Vec::new());
+        prompt.asked_again = true;
+        let waiting = input.ask_or_fallback(prompt, "x".into(), CancellationToken::new());
+        tokio::pin!(waiting);
+        assert!(tokio::time::timeout(SHORT, &mut waiting).await.is_err());
+        assert_eq!(silent.0.lock().unwrap().len(), 1, "not shown");
+        *mode.lock().unwrap() = Mode::Bypass;
+        assert!(tokio::time::timeout(SHORT * 8, &mut waiting).await.is_err());
+    }
+
+    #[tokio::test]
     async fn an_attended_session_keeps_waiting() {
         let mode = Arc::new(Mutex::new(Mode::Default));
         let input = Unattended::new(Arc::new(Silent::default()), source(&mode)).with_timeout(SHORT);
@@ -408,9 +584,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_session_switched_to_auto_while_waiting_gives_up_at_the_next_check() {
+    async fn a_session_switched_to_auto_while_waiting_takes_the_default() {
         let mode = Arc::new(Mutex::new(Mode::Default));
-        let input = Unattended::new(Arc::new(Silent::default()), source(&mode)).with_timeout(SHORT);
+        let input = Unattended::new(Arc::new(Silent::default()), source(&mode))
+            .with_timeout(SHORT)
+            .with_auto_grace(SHORT);
         let switch = {
             let mode = mode.clone();
             async move {

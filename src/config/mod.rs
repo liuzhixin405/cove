@@ -105,16 +105,16 @@ pub struct Cli {
     pub base_url: Option<String>,
     #[arg(long, default_value = ".", value_name = "DIRECTORY")]
     pub cwd: PathBuf,
-    /// bypass (default) allows all but deny rules and catastrophic commands; default asks for writes outside the project, extension processes, network beyond web reads and shell lines that write, delete, push, install, change system settings, end processes or run unreadable code; auto also allows the rest of the network, trusted extensions, inline code and undoable deletions; plan is read-only [default: bypass].
+    /// bypass (default) allows all but deny rules and catastrophic commands, and still asks the user questions; auto allows the same and never asks (unattended); default asks for writes outside the project, extension processes, network beyond web reads and shell lines that write, delete, push, install, change system settings, end processes or run unreadable code; plan is read-only [default: bypass].
     #[arg(long, value_enum)]
     pub permission: Option<Mode>,
-    /// Model requests per task [default: 20].
+    /// Model requests per task; 0 means no limit [default: no limit; a task stops when it makes no progress].
     #[arg(long)]
     pub max_turns: Option<u32>,
-    /// Task time limit in seconds [default: 300].
+    /// Task time limit in seconds [default: no limit].
     #[arg(long)]
     pub timeout: Option<u64>,
-    /// [default: 4096]
+    /// Output token limit per model request [default: the model's own limit].
     #[arg(long)]
     pub max_output_tokens: Option<u32>,
     #[arg(long)]
@@ -276,7 +276,7 @@ pub fn default_model(provider: &str) -> Option<&'static str> {
     match provider {
         "deepseek" => Some("deepseek-v4-pro"),
         "openai" | "openai-compatible" => Some("gpt-4o"),
-        "anthropic" => Some("claude-sonnet-4-20250514"),
+        "anthropic" => Some("claude-sonnet-5-6"),
         "bedrock" => Some("anthropic.claude-sonnet-5"),
         _ => None,
     }

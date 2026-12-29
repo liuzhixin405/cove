@@ -1115,102 +1115,125 @@ impl Provider for HttpProvider {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<ModelResponse>> {
         Box::pin(async move {
-            let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-            let body = self.body(request);
-            let endpoint = match self.runtime.as_ref().and_then(|_| self.keys.peek()) {
-                Some(key) => self.resolved_endpoint(&model, &key).await,
-                None => self.endpoint_for(&model),
+            let receipt = request.receipt.clone();
+            let result = self.stream_once(request, events, cancel).await;
+            // Usage reported before an error stays on the receipt for the bookkeepers;
+            // a response carries its own.
+            match &result {
+                Ok(_) => receipt.answered(),
+                Err(_) => receipt.failed(),
+            }
+            result
+        })
+    }
+}
+
+impl HttpProvider {
+    /// One request: sends it (retrying what failed before generation) and streams
+    /// the reply, recording reported usage on the request's receipt as it arrives.
+    async fn stream_once(
+        &self,
+        request: ModelRequest,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> Result<ModelResponse> {
+        let receipt = request.receipt.clone();
+        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
+        let body = self.body(request);
+        let endpoint = match self.runtime.as_ref().and_then(|_| self.keys.peek()) {
+            Some(key) => self.resolved_endpoint(&model, &key).await,
+            None => self.endpoint_for(&model),
+        };
+        let mut attempt = 0;
+        let response = loop {
+            let (key_index, key) = self
+                .keys
+                .get()
+                .ok_or_else(|| Error::Provider("every API key was rejected (401/403)".into()))?;
+            // Every key rests after a rate limit: sending now would only add to the
+            // requests the provider counts against the account, so wait it out.
+            if let Some(rest) = self.keys.resting(key_index) {
+                if rest >= Duration::from_secs(5) {
+                    emit(
+                        &events,
+                        &cancel,
+                        Event::Notice(format!(
+                            "API 限流冷却中（服务端要求等待），{} 秒后再发送请求",
+                            rest.as_secs()
+                        )),
+                    )
+                    .await?;
+                }
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    _ = tokio::time::sleep(rest) => {}
+                }
+            }
+            let (header, value) = Self::key_header(self.protocol, self.runtime.is_some(), &key)?;
+            // `send` resolves once response headers arrive; without this cap a server
+            // that accepts the connection but never answers hangs until the user cancels.
+            let sent = match tokio::select! {
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                response = tokio::time::timeout(
+                    self.header_timeout,
+                    self.client.post(&endpoint).header(header, value).json(&body).send(),
+                ) => response,
+            } {
+                Ok(sent) => sent,
+                Err(_) => {
+                    return Err(Error::Provider(
+                        "no response headers within the idle timeout".into(),
+                    ));
+                }
             };
-            let mut attempt = 0;
-            let response = loop {
-                let (key_index, key) = self.keys.get().ok_or_else(|| {
-                    Error::Provider("every API key was rejected (401/403)".into())
-                })?;
-                // Every key rests after a rate limit: sending now would only add to the
-                // requests the provider counts against the account, so wait it out.
-                if let Some(rest) = self.keys.resting(key_index) {
-                    if rest >= Duration::from_secs(5) {
+            let (wait, reason) = match sent {
+                Ok(response) if response.status().is_success() => {
+                    self.limits.update(response.headers());
+                    break response;
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    self.limits.update(response.headers());
+                    // A rejected key is dropped and the next one tried at once.
+                    if matches!(status.as_u16(), 401 | 403)
+                        && self.keys.len() > 1
+                        && self.keys.reject(key_index)
+                    {
                         emit(
                             &events,
                             &cancel,
                             Event::Notice(format!(
-                                "API 限流冷却中（服务端要求等待），{} 秒后再发送请求",
-                                rest.as_secs()
+                                "API key #{} 被拒绝（HTTP {}）；正在尝试下一个 key",
+                                key_index + 1,
+                                status.as_u16()
                             )),
                         )
                         .await?;
+                        continue;
                     }
-                    tokio::select! {
-                        _ = cancel.cancelled() => return Err(Error::Cancelled),
-                        _ = tokio::time::sleep(rest) => {}
-                    }
-                }
-                let (header, value) =
-                    Self::key_header(self.protocol, self.runtime.is_some(), &key)?;
-                // `send` resolves once response headers arrive; without this cap a server
-                // that accepts the connection but never answers hangs until the user cancels.
-                let sent = match tokio::select! {
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    response = tokio::time::timeout(
-                        self.header_timeout,
-                        self.client.post(&endpoint).header(header, value).json(&body).send(),
-                    ) => response,
-                } {
-                    Ok(sent) => sent,
-                    Err(_) => {
-                        return Err(Error::Provider(
-                            "no response headers within the idle timeout".into(),
-                        ));
-                    }
-                };
-                let (wait, reason) = match sent {
-                    Ok(response) if response.status().is_success() => {
-                        self.limits.update(response.headers());
-                        break response;
-                    }
-                    Ok(response) => {
-                        let status = response.status();
-                        self.limits.update(response.headers());
-                        // A rejected key is dropped and the next one tried at once.
-                        if matches!(status.as_u16(), 401 | 403)
-                            && self.keys.len() > 1
-                            && self.keys.reject(key_index)
-                        {
+                    let server_wait = retry_after(response.headers());
+                    let retryable = status.as_u16() == 429 || status.is_server_error();
+                    let detail = read_body_capped(response, BODY_CAP)
+                        .await
+                        .map(|body| String::from_utf8_lossy(&body).into_owned())
+                        .unwrap_or_default();
+                    let message = |attempt: u32| {
+                        format!(
+                            "HTTP {status}{}{}",
+                            if attempt > 0 {
+                                format!(" after {attempt} retries")
+                            } else {
+                                String::new()
+                            },
+                            error_detail(&detail)
+                        )
+                    };
+                    // No balance, no quota, a suspended account: resending cannot help
+                    // and failed requests may count against the account. Another key
+                    // may still be served.
+                    if account_blocked(&Error::Provider(message(0))) {
+                        if self.keys.len() > 1 && self.keys.reject(key_index) {
                             emit(
-                                &events,
-                                &cancel,
-                                Event::Notice(format!(
-                                    "API key #{} 被拒绝（HTTP {}）；正在尝试下一个 key",
-                                    key_index + 1,
-                                    status.as_u16()
-                                )),
-                            )
-                            .await?;
-                            continue;
-                        }
-                        let server_wait = retry_after(response.headers());
-                        let retryable = status.as_u16() == 429 || status.is_server_error();
-                        let detail = read_body_capped(response, BODY_CAP)
-                            .await
-                            .map(|body| String::from_utf8_lossy(&body).into_owned())
-                            .unwrap_or_default();
-                        let message = |attempt: u32| {
-                            format!(
-                                "HTTP {status}{}{}",
-                                if attempt > 0 {
-                                    format!(" after {attempt} retries")
-                                } else {
-                                    String::new()
-                                },
-                                error_detail(&detail)
-                            )
-                        };
-                        // No balance, no quota, a suspended account: resending cannot help
-                        // and failed requests may count against the account. Another key
-                        // may still be served.
-                        if account_blocked(&Error::Provider(message(0))) {
-                            if self.keys.len() > 1 && self.keys.reject(key_index) {
-                                emit(
                                     &events,
                                     &cancel,
                                     Event::Notice(format!(
@@ -1220,123 +1243,125 @@ impl Provider for HttpProvider {
                                     )),
                                 )
                                 .await?;
-                                continue;
-                            }
-                            return Err(Error::Provider(message(attempt)));
+                            continue;
                         }
-                        // A wait longer than we sleep here stays with the key.
-                        let long_wait = server_wait.filter(|wait| *wait > INLINE_WAIT_CAP);
-                        if status.as_u16() == 429 {
-                            self.keys
-                                .rate_limited(key_index, server_wait.unwrap_or(KEY_COOLDOWN));
-                            if attempt < RETRIES && self.keys.other_ready(key_index) {
-                                attempt += 1;
-                                continue;
-                            }
-                        } else if let Some(wait) = long_wait.filter(|_| retryable) {
-                            self.keys.rate_limited(key_index, wait);
+                        return Err(Error::Provider(message(attempt)));
+                    }
+                    // A wait longer than we sleep here stays with the key.
+                    let long_wait = server_wait.filter(|wait| *wait > INLINE_WAIT_CAP);
+                    if status.as_u16() == 429 {
+                        self.keys
+                            .rate_limited(key_index, server_wait.unwrap_or(KEY_COOLDOWN));
+                        if attempt < RETRIES && self.keys.other_ready(key_index) {
+                            attempt += 1;
+                            continue;
                         }
-                        // 429 and 5xx are refused before generation; other statuses will not change.
-                        if attempt >= RETRIES || !retryable || long_wait.is_some() {
-                            return Err(Error::Provider(message(attempt)));
-                        }
-                        (server_wait, format!("HTTP {status}"))
+                    } else if let Some(wait) = long_wait.filter(|_| retryable) {
+                        self.keys.rate_limited(key_index, wait);
                     }
-                    // Here only a failed connection is retried, at once. Other failures
-                    // in transit go back to the caller: the task loop sends the request
-                    // again after a pause (`transient`), as a model request changes
-                    // nothing outside.
-                    Err(err) if err.is_connect() && attempt < RETRIES => {
-                        (None, "连接失败".to_owned())
+                    // 429 and 5xx are refused before generation; other statuses will not change.
+                    if attempt >= RETRIES || !retryable || long_wait.is_some() {
+                        return Err(Error::Provider(message(attempt)));
                     }
-                    Err(_) => {
-                        return Err(Error::Provider("HTTP request failed (check endpoint, proxy, certificates and connectivity)".into()));
-                    }
-                };
-                let wait = wait
-                    .unwrap_or_else(|| backoff(attempt))
-                    .min(INLINE_WAIT_CAP);
-                attempt += 1;
-                if wait >= Duration::from_secs(5) {
-                    emit(
-                        &events,
-                        &cancel,
-                        Event::Notice(format!(
-                            "{reason}；{}s 后第 {attempt}/{RETRIES} 次重试",
-                            wait.as_secs()
-                        )),
-                    )
-                    .await?;
+                    (server_wait, format!("HTTP {status}"))
                 }
-                tokio::select! {
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    _ = tokio::time::sleep(wait) => {}
+                // Here only a failed connection is retried, at once. Other failures
+                // in transit go back to the caller: the task loop sends the request
+                // again after a pause (`transient`), as a model request changes
+                // nothing outside.
+                Err(err) if err.is_connect() && attempt < RETRIES => (None, "连接失败".to_owned()),
+                Err(_) => {
+                    return Err(Error::Provider("HTTP request failed (check endpoint, proxy, certificates and connectivity)".into()));
                 }
             };
-            let expected = if self.runtime.is_some() {
-                "application/vnd.amazon.eventstream"
+            let wait = wait
+                .unwrap_or_else(|| backoff(attempt))
+                .min(INLINE_WAIT_CAP);
+            attempt += 1;
+            if wait >= Duration::from_secs(5) {
+                emit(
+                    &events,
+                    &cancel,
+                    Event::Notice(format!(
+                        "{reason}；{}s 后第 {attempt}/{RETRIES} 次重试",
+                        wait.as_secs()
+                    )),
+                )
+                .await?;
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                _ = tokio::time::sleep(wait) => {}
+            }
+        };
+        let expected = if self.runtime.is_some() {
+            "application/vnd.amazon.eventstream"
+        } else {
+            "text/event-stream"
+        };
+        if !response
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with(expected))
+        {
+            return Err(Error::Provider(format!("expected {expected} response")));
+        }
+        let mut stream = response.bytes_stream();
+        let mut decoder = SseDecoder::default();
+        let mut frames = crate::model::eventstream::Decoder::default();
+        let mut collector = Collector::new(self.protocol);
+        let mut bytes = 0;
+        loop {
+            let chunk = tokio::select! {
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                result = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) =>
+                    result.map_err(|_| Error::Provider("stream idle timeout; result may be incomplete".into()))?,
+            };
+            let Some(chunk) = chunk else {
+                break;
+            };
+            let chunk = chunk.map_err(|_| {
+                Error::Provider(
+                    "stream disconnected; partial output is not a completed response".into(),
+                )
+            })?;
+            bytes += chunk.len();
+            if bytes > RESPONSE_LIMIT {
+                return Err(Error::Provider("response exceeds 8 MiB".into()));
+            }
+            // Bedrock wraps each Anthropic stream event in an event-stream frame.
+            let data = if self.runtime.is_some() {
+                let mut data = Vec::new();
+                for frame in frames.push(&chunk)? {
+                    data.extend(crate::model::eventstream::chunk_json(&frame)?);
+                }
+                data
             } else {
-                "text/event-stream"
+                decoder.push(&chunk)?
             };
-            if !response
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.starts_with(expected))
-            {
-                return Err(Error::Provider(format!("expected {expected} response")));
-            }
-            let mut stream = response.bytes_stream();
-            let mut decoder = SseDecoder::default();
-            let mut frames = crate::model::eventstream::Decoder::default();
-            let mut collector = Collector::new(self.protocol);
-            let mut bytes = 0;
-            loop {
-                let chunk = tokio::select! {
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    result = tokio::time::timeout(IDLE_TIMEOUT, stream.next()) =>
-                        result.map_err(|_| Error::Provider("stream idle timeout; result may be incomplete".into()))?,
-                };
-                let Some(chunk) = chunk else {
-                    break;
-                };
-                let chunk = chunk.map_err(|_| {
-                    Error::Provider(
-                        "stream disconnected; partial output is not a completed response".into(),
-                    )
-                })?;
-                bytes += chunk.len();
-                if bytes > RESPONSE_LIMIT {
-                    return Err(Error::Provider("response exceeds 8 MiB".into()));
+            for data in data {
+                let accepted = collector.accept(&data);
+                // Recorded before anything can fail: from here on the attempt is billed.
+                if collector.usage_reported {
+                    receipt.reported(&model, collector.usage);
                 }
-                // Bedrock wraps each Anthropic stream event in an event-stream frame.
-                let data = if self.runtime.is_some() {
-                    let mut data = Vec::new();
-                    for frame in frames.push(&chunk)? {
-                        data.extend(crate::model::eventstream::chunk_json(&frame)?);
-                    }
-                    data
-                } else {
-                    decoder.push(&chunk)?
-                };
-                for data in data {
-                    for event in collector.accept(&data)? {
-                        emit(&events, &cancel, event).await?;
-                    }
-                }
-                if collector.done {
-                    let mut response = collector.finish()?;
-                    if !supports_reported_cost(&self.endpoint) {
-                        response.reported_cost = None;
-                    }
-                    response.model = Some(model);
-                    return Ok(response);
+                for event in accepted? {
+                    emit(&events, &cancel, event).await?;
                 }
             }
-            Err(Error::Provider(
-                "stream ended without its terminal event; no tools were dispatched".into(),
-            ))
-        })
+            if collector.done {
+                let mut response = collector.finish()?;
+                if !supports_reported_cost(&self.endpoint) {
+                    response.reported_cost = None;
+                }
+                response.model = Some(model);
+                return Ok(response);
+            }
+        }
+        Err(Error::Provider(
+            "stream ended without its terminal event; no tools were dispatched".into(),
+        ))
     }
 }
 
@@ -2074,6 +2099,7 @@ mod tests {
             estimated_tokens: None,
             model: None,
             cache: Cache::Short,
+            receipt: Default::default(),
         }
     }
 

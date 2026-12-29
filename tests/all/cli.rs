@@ -965,7 +965,17 @@ async fn cli_help_is_available_without_credentials() {
         .await
         .unwrap();
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("--permission"));
+    let help = String::from_utf8_lossy(&output.stdout);
+    assert!(help.contains("--permission"));
+    // The defaults shown are the ones that apply (no limit, the model's own cap), and
+    // auto is described as allowing everything bypass does.
+    for stale in ["[default: 20]", "[default: 300]", "[default: 4096]"] {
+        assert!(!help.contains(stale), "{help}");
+    }
+    assert!(
+        help.contains("auto allows the same and never asks"),
+        "{help}"
+    );
 }
 
 #[tokio::test]

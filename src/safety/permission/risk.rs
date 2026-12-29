@@ -712,14 +712,13 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                 out.push("awk 程序可能写文件或执行命令".into());
             }
         }
-        "sort"
-            if has_prefix(&args, &["-o", "--output", "--compress-program"])
-                || has_any(&args, &["/o"]) =>
-        {
-            out.push("写入文件（sort -o）".into());
+        "sort" if classify::sort_writes(&args) => {
+            out.push("写入文件或运行程序（sort -o / --compress-program）".into());
         }
         "uniq" if pos.len() > 1 => out.push("写入文件（uniq 输出文件）".into()),
-        "tree" if has_prefix(&args, &["--output", "-o"]) => out.push("写入文件（tree -o）".into()),
+        "tree" if classify::tree_writes(&args) => {
+            out.push("写入文件（tree -o / -H / -R）".into());
+        }
         "rg" if has_prefix(&args, &["--pre"]) => out.push("rg --pre 会执行外部程序".into()),
         "find" => {
             if has_any(&args, &["-delete"]) {
@@ -1556,5 +1555,44 @@ mod tests {
         let cmd = |c| reasons(c, Dialect::Cmd);
         assert!(cmd("del /q x").contains(&"删除文件（del）".to_owned()));
         assert!(!cmd("if exist a (del a)").is_empty());
+    }
+
+    /// Clustered short options and abbreviated long options (both accepted by GNU
+    /// `sort`), and the HTML output of `tree`, ask like the spelled-out forms.
+    #[test]
+    fn sort_and_tree_writes_ask_in_every_spelling() {
+        let sort_reason = "写入文件或运行程序（sort -o / --compress-program）".to_owned();
+        for command in [
+            "sort -o out.txt in.txt",
+            "sort -uo src/main.rs x",
+            "sort -rno out x",
+            "sort --output=out x",
+            "sort --outp=out x",
+            "sort --o out x",
+            "sort --compress-program=sh x",
+            "sort --co=sh x",
+        ] {
+            assert!(posix(command).contains(&sort_reason), "{command}");
+        }
+        assert!(reasons("sort /O out in", Dialect::Cmd).contains(&sort_reason));
+        for command in [
+            "sort -rn x",
+            "sort -k2 x",
+            "sort -k2o x",
+            "sort -t, -k1 x",
+            "sort --check x",
+        ] {
+            assert_eq!(posix(command), Vec::<String>::new(), "{command}");
+        }
+        let tree_reason = "写入文件（tree -o / -H / -R）".to_owned();
+        for command in [
+            "tree -o out .",
+            "tree -Ho out .",
+            "tree -R -H . .",
+            "tree --output=x .",
+        ] {
+            assert!(posix(command).contains(&tree_reason), "{command}");
+        }
+        assert_eq!(posix("tree -L 2 src"), Vec::<String>::new());
     }
 }

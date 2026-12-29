@@ -674,6 +674,9 @@ impl Permissions {
         // A long inline script is folded; `v` shows it whole and asks again.
         let folded = fold(&description);
         let mut full = folded.is_none();
+        // Set after an answer that reads like a typo; it leads the answer line asked again.
+        let mut unclear_note = String::new();
+        let mut asked_again = false;
         let answer = loop {
             let shown = match (&folded, full) {
                 (Some(folded), false) => folded,
@@ -685,7 +688,7 @@ impl Permissions {
             }
             let mut prompt = crate::domain::Prompt::approval(
                 format!(
-                    "{head}\n{shown}{warnings}\n{}\n是否允许？[{}] ",
+                    "{head}\n{shown}{warnings}\n{}\n{unclear_note}是否允许？[{}] ",
                     options.join("\n"),
                     keys.join("/")
                 ),
@@ -693,6 +696,7 @@ impl Permissions {
                 option_items.clone(),
             );
             prompt.option_kinds = option_kinds.clone();
+            prompt.asked_again = std::mem::replace(&mut asked_again, true);
             let answer = input
                 .ask_or_fallback(prompt, "按拒绝处理".into(), cancel.clone())
                 .await
@@ -706,6 +710,10 @@ impl Permissions {
             };
             if !full && answer.trim().eq_ignore_ascii_case("v") {
                 full = true;
+                continue;
+            }
+            if unclear(&answer, options.len()) {
+                unclear_note = unclear_note_for(&answer);
                 continue;
             }
             break answer;
@@ -804,19 +812,30 @@ enum Reply {
     No(Option<String>),
 }
 
-/// An approval answer: y/yes/是/允许, s/session（本次会话）, a/always/总是; n/no/否/拒绝
+/// Whether a `[y/N]` approval asked outside this module (a background agent's) was
+/// allowed, taking the same words for yes as the approvals here.
+pub(crate) fn approves(answer: &str) -> bool {
+    matches!(reply(answer), Reply::Yes)
+}
+
+/// An approval answer: y/yes/ok/是/允许/好, s/session（本次会话）, a/always/总是; n/no/否/拒绝
 /// (with the reason after it) or any other text denies, the text being the reason.
 fn reply(answer: &str) -> Reply {
     let answer = answer.trim();
     match answer.to_lowercase().as_str() {
-        "y" | "yes" | "是" | "允许" => return Reply::Yes,
+        "y" | "yes" | "ok" | "是" | "允许" | "好" => return Reply::Yes,
         "s" | "session" | "本次会话" => return Reply::Session,
         "a" | "always" | "总是" => return Reply::Always,
         "" => return Reply::No(None),
         _ => {}
     }
     for word in ["no", "n", "否", "拒绝"] {
-        if let Some(rest) = answer.strip_prefix(word)
+        // `N` is the default the prompt shows (`[y/s/a/N]`): the words match in any case.
+        let rest = answer
+            .get(..word.len())
+            .filter(|head| head.eq_ignore_ascii_case(word))
+            .and_then(|_| answer.get(word.len()..));
+        if let Some(rest) = rest
             && (rest.is_empty() || rest.starts_with([' ', ',', ':', '，', '：']))
         {
             let reason = rest.trim_start_matches([' ', ',', ':', '，', '：']).trim();
@@ -825,6 +844,40 @@ fn reply(answer: &str) -> Reply {
     }
     // Anything else typed is what the user wants instead.
     Reply::No(Some(answer.to_owned()))
+}
+
+/// Whether an approval answer reads like a typo rather than a reply: one or two
+/// characters that are neither a known answer, an option number (1..=`options`)
+/// nor Chinese (`不行` is a reason). Such answers are asked again instead of being
+/// sent to the model as the reason for a refusal.
+fn unclear(answer: &str, options: usize) -> bool {
+    let answer = answer.trim();
+    if answer.is_empty() || answer.chars().count() > 2 {
+        return false;
+    }
+    if answer
+        .parse::<usize>()
+        .is_ok_and(|number| (1..=options).contains(&number))
+    {
+        return false;
+    }
+    let chinese = answer
+        .chars()
+        .any(|c| matches!(c, '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'));
+    if chinese {
+        return false;
+    }
+    // Only an answer `reply` would pass on whole as the refusal reason is unclear.
+    matches!(reply(answer), Reply::No(Some(reason)) if reason == answer)
+}
+
+/// The start of the answer line of an approval asked again after an unclear answer
+/// (it stays one line: the console shows the last line as the prompt).
+fn unclear_note_for(answer: &str) -> String {
+    format!(
+        "没看懂「{}」：y 允许、n 拒绝，或输入拒绝的理由。",
+        crate::text::visible_row(answer.trim())
+    )
 }
 
 /// An input channel that cannot ask (stdin is no terminal) means nobody can approve.
@@ -1211,30 +1264,35 @@ impl Authorizer for LocalAuthorizer {
             let Some(input) = &self.input else {
                 return Err(Error::Unattended(description));
             };
-            let answer = input
-                .ask_or_fallback(
-                    {
-                        let mut prompt = crate::domain::Prompt::approval(
-                            format!("需要批准\n{description}\n是否允许？[y/N] "),
-                            vec!['y'],
-                            vec![
-                                ("1".into(), "允许这一次 (y)".into()),
-                                ("2".into(), "拒绝 (n)".into()),
-                            ],
-                        );
-                        prompt.option_kinds = vec![
-                            crate::domain::ApprovalOptionKind::AllowOnce,
-                            crate::domain::ApprovalOptionKind::Reject,
-                        ];
-                        prompt
-                    },
-                    "按拒绝处理".into(),
-                    cancel,
-                )
-                .await
-                .map_err(|err| unattended(err, &description))?;
-            let Some(answer) = answer else {
-                return Err(crate::safety::unattended::denied(&description));
+            // Set after an answer that reads like a typo; it leads the answer line asked again.
+            let mut unclear_note = String::new();
+            let mut asked_again = false;
+            let answer = loop {
+                let mut prompt = crate::domain::Prompt::approval(
+                    format!("需要批准\n{description}\n{unclear_note}是否允许？[y/N] "),
+                    vec!['y'],
+                    vec![
+                        ("1".into(), "允许这一次 (y)".into()),
+                        ("2".into(), "拒绝 (n)".into()),
+                    ],
+                );
+                prompt.option_kinds = vec![
+                    crate::domain::ApprovalOptionKind::AllowOnce,
+                    crate::domain::ApprovalOptionKind::Reject,
+                ];
+                prompt.asked_again = std::mem::replace(&mut asked_again, true);
+                let answer = input
+                    .ask_or_fallback(prompt, "按拒绝处理".into(), cancel.clone())
+                    .await
+                    .map_err(|err| unattended(err, &description))?;
+                let Some(answer) = answer else {
+                    return Err(crate::safety::unattended::denied(&description));
+                };
+                if unclear(&answer, 2) {
+                    unclear_note = unclear_note_for(&answer);
+                    continue;
+                }
+                break answer;
             };
             let answer = match answer.trim() {
                 "1" => "y",
@@ -1255,6 +1313,42 @@ impl Authorizer for LocalAuthorizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unclear_answers_are_asked_again() {
+        // `N` is the default shown in the prompt: a refusal in any case, never a typo.
+        for refusal in ["N", "No", "NO", "n"] {
+            assert!(matches!(reply(refusal), Reply::No(None)), "{refusal:?}");
+            assert!(!unclear(refusal, 4), "{refusal:?}");
+        }
+        assert!(matches!(reply("N 用脚本"), Reply::No(Some(reason)) if reason == "用脚本"));
+        assert!(matches!(reply("Nope"), Reply::No(Some(reason)) if reason == "Nope"));
+        for typo in ["ㄚ", "yy", "k", "9", " k "] {
+            assert!(unclear(typo, 4), "{typo:?}");
+        }
+        for answer in [
+            "不行",
+            "先别推送",
+            "n 用脚本",
+            "y",
+            "1",
+            "4",
+            "",
+            "no",
+            "否",
+            "use x",
+        ] {
+            assert!(!unclear(answer, 4), "{answer:?}");
+        }
+        assert!(unclear("3", 2));
+        assert!(unclear_note_for("k").contains("没看懂「k」"));
+        // A short yes is a yes, not a typo or a refusal.
+        assert!(matches!(reply("OK"), Reply::Yes) && matches!(reply("好"), Reply::Yes));
+        assert!(!unclear("ok", 4));
+        // Background agents' approvals take the same words.
+        assert!(approves(" y ") && approves("好") && approves("YES"));
+        assert!(!approves("N") && !approves("s") && !approves("好的"));
+    }
 
     #[test]
     fn approval_replies_take_chinese_words_and_denial_reasons() {

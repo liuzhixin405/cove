@@ -445,7 +445,7 @@ impl Application {
 
     async fn set_fast(&mut self, raw: &str) -> Result<()> {
         let fast = match raw.trim() {
-            "off" | "none" | "" => None,
+            "off" | "none" => None,
             name => Some(normalize_model(name, &self.settings.provider)?),
         };
         self.change(Reload::Seeded, None, |root, settings| {
@@ -590,13 +590,21 @@ impl Application {
                     }
                 }
                 let name = (*name).to_owned();
+                let mut follows_root = false;
                 edit_file(&path, |root| {
                     profile.retain(|key, value| root.get(key) != Some(value));
+                    follows_root = profile.is_empty();
                     let profiles = object(root).entry("profiles").or_insert_with(|| json!({}));
                     object(profiles).insert(name.clone(), Value::Object(profile));
                     Ok(())
                 })?;
                 print_text(&format!("配置档已保存：{name}\n"), false)?;
+                if follows_root {
+                    print_text(
+                        "当前设置和根配置相同，这个配置档没有单独的设置，会跟随根配置变化；先改设置（如 /model <名称>）再保存，才会固定下来。\n",
+                        false,
+                    )?;
+                }
                 Ok(())
             }
             ["delete", name] => {
@@ -764,10 +772,17 @@ impl Application {
             ));
         }
         let path = config_target(&self.settings);
-        crate::app::setup::run(&path, "重新配置服务商、模型和密钥")
+        let current = crate::app::setup::Current {
+            profile: self.settings.profile.clone(),
+            saved_key: crate::app::setup::Current::saved_key_in(
+                &path,
+                self.settings.profile.as_deref(),
+            ),
+        };
+        crate::app::setup::run(&path, "重新配置服务商、模型和密钥", &current)
             .await
             .map_err(|err| Error::Session(format!("{err:#}")))?;
-        // The wizard wrote the active profile (or root); load it as written.
+        // The wizard wrote the session's profile (or root); load it as written.
         self.change(
             Reload::Profile,
             self.settings.profile.clone(),
@@ -895,9 +910,21 @@ pub(crate) async fn handle(
         (!rest.is_empty()).then(|| rest.to_owned())
     };
     match args {
-        ["/model"] => app.show_models()?,
+        ["/model"] | ["/model", "list"] => app.show_models()?,
+        // A bare `/model fast` shows how to set it: turning the fast model off takes `off`.
+        ["/model", "fast"] => {
+            return Err(Error::Session(format!(
+                "当前快速模型：{}。用法：/model fast <名称> 设置，/model fast off 关闭",
+                app.settings.model_fast.as_deref().unwrap_or("未设置")
+            )));
+        }
         ["/model", "fast", value @ ..] => app.set_fast(&value.join(" ")).await?,
         ["/model", "next", value @ ..] => app.pin_next(&value.join(" "))?,
+        ["/model", "provider"] => {
+            return Err(Error::Session(
+                "用法：/model provider <服务商> [模型]，例如 /model provider deepseek".into(),
+            ));
+        }
         ["/model", "provider", name] => app.set_provider(name, None).await?,
         ["/model", "provider", name, model] => app.set_provider(name, Some(model)).await?,
         ["/model", "profile", rest @ ..] => app.profile(rest).await?,

@@ -89,6 +89,18 @@ impl ReplyProblem {
             Self::InvalidToolCalls => "工具调用的 ID 或输入无效或重复，没有执行任何工具",
         }
     }
+
+    /// What the user can do once the retry also failed.
+    pub fn next_step(self) -> &'static str {
+        match self {
+            Self::Truncated => {
+                "可用 /config max_output_tokens <数值> 调大输出上限，再输入 /continue 重试"
+            }
+            Self::NotAssistant | Self::InvalidToolCalls => {
+                "输入 /continue 重试；反复出现时用 /model <名称> 换一个模型"
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -670,5 +682,21 @@ mod tests {
             machine.on_stream_error(false, false, Instant::now()),
             StreamErrorDecision::Abort
         );
+    }
+
+    #[test]
+    fn a_failed_reply_names_what_the_user_can_do() {
+        assert!(
+            ReplyProblem::Truncated
+                .next_step()
+                .contains("/config max_output_tokens")
+        );
+        for problem in [ReplyProblem::NotAssistant, ReplyProblem::InvalidToolCalls] {
+            let step = problem.next_step();
+            assert!(
+                step.contains("/continue") && step.contains("/model"),
+                "{step}"
+            );
+        }
     }
 }

@@ -424,7 +424,7 @@ impl HistoryView {
             ));
         }
         if let Some(cost) = summary.cost {
-            meta.push(format!("${cost:.2}"));
+            meta.push(crate::app::render::usd(cost));
         }
         if summary.compacted {
             meta.push("压缩过".into());

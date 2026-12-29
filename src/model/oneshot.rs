@@ -23,6 +23,7 @@ pub fn text_request(
         estimated_tokens: None,
         model: None,
         cache: crate::domain::Cache::Short,
+        receipt: Default::default(),
     }
 }
 
