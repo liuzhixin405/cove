@@ -1295,6 +1295,35 @@ impl State {
         }
     }
 
+    /// The countdown of the question being asked as the status row shows it:
+    /// `· 9:32 后按拒绝处理`. None when it waits for good, which it does outside the
+    /// unattended modes.
+    fn countdown_text(&self) -> Option<String> {
+        let (seconds, fallback) = self.countdown()?;
+        Some(format!(
+            "· {}:{:02} 后{fallback}",
+            seconds / 60,
+            seconds % 60
+        ))
+    }
+
+    /// The status row fitted to `columns`, dim, with the countdown in yellow when
+    /// it was not cut.
+    fn styled_status(&self, row: &str, columns: usize) -> String {
+        let fitted = crate::text::fit_width(row, columns);
+        if let Some(countdown) = self.countdown_text()
+            && let Some((before, after)) = fitted.split_once(countdown.as_str())
+        {
+            return format!(
+                "{}{}{}",
+                self.style("2", before),
+                self.style(COUNTDOWN_COLOR, &countdown),
+                self.style("2", after)
+            );
+        }
+        self.style("2", fitted)
+    }
+
     /// True when the countdown shows another number than the one last drawn.
     fn countdown_moved(&mut self) -> bool {
         let seconds = self.countdown().map(|(seconds, _)| seconds);
@@ -2149,7 +2178,7 @@ impl State {
             screen.newline();
         }
         if let Some(status) = self.status() {
-            screen.text(&self.style("2", crate::text::fit_width(&status, columns - 1)));
+            screen.text(&self.styled_status(&status, columns - 1));
             screen.newline();
         }
         let running = self.busy.then(|| self.started.elapsed().as_secs_f64());
@@ -2367,12 +2396,9 @@ impl State {
             parts.push("再按一次 Esc 中断任务（或按 Ctrl+C）".to_owned());
         } else if self.ask.is_some() {
             let mut waiting = "等待你的回答".to_owned();
-            if let Some((seconds, fallback)) = self.countdown() {
-                waiting.push_str(&format!(
-                    " · {}:{:02} 后{fallback}",
-                    seconds / 60,
-                    seconds % 60
-                ));
+            if let Some(countdown) = self.countdown_text() {
+                waiting.push(' ');
+                waiting.push_str(&countdown);
             }
             parts.push(waiting);
         } else if self.busy {
@@ -3139,6 +3165,10 @@ fn keeps(line: &str) -> bool {
 /// for every mode, so switching modes changes only the words, never the color.
 const MODE_LABEL_COLOR: &str = "93";
 
+/// The color (SGR) the countdown on the status row is drawn in, so it stands out
+/// from the dim rest of the row.
+const COUNTDOWN_COLOR: &str = "33";
+
 /// The permission mode as the project row shows it (what it means for a task left
 /// alone, and how to switch).
 /// `chosen` is the mode a plan the model or a workflow entered returns to.
@@ -3390,6 +3420,23 @@ mod tests {
             state.status().as_deref(),
             Some("  等待你的回答 · 2:59 后按拒绝处理")
         );
+        // Drawn on the status row, the countdown stands out in its own color while
+        // the rest of the row stays dim.
+        state.running = true;
+        state.pending.clear();
+        state.draw();
+        let row = state.pending.split("\r\n").next().unwrap().to_owned();
+        let countdown = state.countdown_text().expect("a countdown");
+        if *NO_COLOR {
+            assert!(
+                row.starts_with(&format!("  等待你的回答 {countdown}")),
+                "{row:?}"
+            );
+        } else {
+            let painted =
+                format!("\x1b[2m  等待你的回答 \x1b[0m\x1b[{COUNTDOWN_COLOR}m{countdown}\x1b[0m");
+            assert!(row.starts_with(&painted), "{row:?}");
+        }
 
         // Auto takes the question over after its own, short wait.
         permissions.set_chosen_mode(Mode::Auto);
