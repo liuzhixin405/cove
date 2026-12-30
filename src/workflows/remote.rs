@@ -109,8 +109,8 @@ impl crate::domain::SteerSource for Hub {
         Box::pin(async { self.steer_wake.notified().await })
     }
 
-    fn take(&self) -> Option<String> {
-        self.take_steer()
+    fn take(&self) -> Option<crate::domain::Message> {
+        self.take_steer().map(crate::domain::Message::steer)
     }
 }
 

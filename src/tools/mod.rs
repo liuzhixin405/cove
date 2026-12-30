@@ -378,6 +378,12 @@ enum Call {
 
 impl Call {
     fn parse(name: &str, input: Value) -> Result<Self> {
+        if let Some(field) = crate::engine::tool_output::masked_input_field(name, &input) {
+            return Err(Error::Tool(format!(
+                "`{field}` {} Read the file (or the saved input it names) and pass the actual text.",
+                crate::engine::tool_output::PLACEHOLDER_REFUSED
+            )));
+        }
         Ok(match name {
             "read" => Self::Read(serde_json::from_value(input)?),
             "write" => Self::Write(serde_json::from_value(input)?),
@@ -2045,6 +2051,27 @@ mod tests {
             stalled: None,
             encoding_warning: false,
         }
+    }
+
+    /// Review finding 2 (0110): a placeholder copied from an old masked call is not
+    /// written into a file, and nothing else is refused.
+    #[test]
+    fn the_placeholder_of_a_masked_input_is_refused() {
+        let placeholder = "[input masked: 900 bytes moved out of the context; the whole call input is saved to x.json]";
+        for (name, input) in [
+            ("write", json!({"path": "a.rs", "content": placeholder})),
+            (
+                "edit",
+                json!({"path": "a.rs", "old": "a", "new": placeholder}),
+            ),
+            ("shell", json!({"command": placeholder})),
+        ] {
+            let Err(Error::Tool(message)) = Call::parse(name, input) else {
+                panic!("{name} accepted the placeholder");
+            };
+            assert!(message.contains("placeholder"), "{message}");
+        }
+        assert!(Call::parse("write", json!({"path": "a.rs", "content": "fn main() {}"})).is_ok());
     }
 
     #[test]

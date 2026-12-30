@@ -719,6 +719,201 @@ struct TestSteer {
     wake: tokio::sync::Notify,
 }
 
+/// Steering that carries an image, delivered once after `push`.
+#[derive(Default)]
+struct ImageSteer {
+    pending: Mutex<Option<String>>,
+    wake: tokio::sync::Notify,
+}
+
+impl ImageSteer {
+    fn push(&self, text: &str) {
+        *self.pending.lock().unwrap() = Some(text.to_owned());
+        self.wake.notify_one();
+    }
+}
+
+impl cove::domain::SteerSource for ImageSteer {
+    fn wake(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async { self.wake.notified().await })
+    }
+
+    fn take(&self) -> Option<Message> {
+        let text = self.pending.lock().unwrap().take()?;
+        let mut message = Message::steer(text);
+        message.blocks.push(Block::Image {
+            media_type: "image/png".into(),
+            data_base64: "iVBORw0KGgo=".into(),
+        });
+        Some(message)
+    }
+
+    fn has_attachments(&self) -> bool {
+        self.pending.lock().unwrap().is_some()
+    }
+}
+
+/// Replies from `inner`, pushing the image steering while it answers the first call.
+struct TypesDuringFirstCall {
+    steer: Arc<ImageSteer>,
+    inner: FakeProvider,
+}
+
+impl Provider for TypesDuringFirstCall {
+    fn stream(
+        &self,
+        request: ModelRequest,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<'_, Result<ModelResponse>> {
+        if self.inner.requests.lock().unwrap().is_empty() {
+            *self.steer.pending.lock().unwrap() = Some("see the screenshot".into());
+        }
+        self.inner.stream(request, events, cancel)
+    }
+}
+
+/// Runs a task whose first reply is `first`, with image steering typed during it.
+async fn requests_after_image_steer(first: Vec<Block>) -> Vec<ModelRequest> {
+    let dir = tempfile::tempdir().unwrap();
+    let steer = Arc::new(ImageSteer::default());
+    let provider = Arc::new(TypesDuringFirstCall {
+        steer: steer.clone(),
+        inner: FakeProvider {
+            responses: Mutex::new(VecDeque::from([
+                response(first),
+                response(vec![Block::Text("done".into())]),
+            ])),
+            requests: Mutex::new(Vec::new()),
+        },
+    });
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(tools(dir.path(), Mode::Auto)),
+        limits(),
+    )
+    .unwrap()
+    .with_steer(steer);
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    agent
+        .run("do the work".into(), tx, CancellationToken::new())
+        .await
+        .unwrap();
+    drain.await.unwrap();
+    std::mem::take(&mut *provider.inner.requests.lock().unwrap())
+}
+
+fn is_image_steer(message: &Message) -> bool {
+    message.origin == cove::domain::Origin::Steer
+        && matches!(message.blocks.first(), Some(Block::Text(text)) if text.contains("screenshot"))
+        && matches!(message.blocks.last(), Some(Block::Image { .. }))
+}
+
+#[tokio::test]
+async fn image_steering_follows_the_tool_results() {
+    let requests = requests_after_image_steer(vec![Block::ToolUse {
+        id: "1".into(),
+        name: "glob".into(),
+        input: serde_json::json!({"pattern": "*"}),
+        extra: None,
+    }])
+    .await;
+    assert_eq!(requests.len(), 2);
+    let messages = &requests[1].messages;
+    assert!(is_image_steer(messages.last().unwrap()));
+    let before = &messages[messages.len() - 2];
+    assert!(matches!(
+        before.blocks.first(),
+        Some(Block::ToolResult { .. })
+    ));
+}
+
+#[tokio::test]
+async fn attachments_do_not_take_another_sources_text_with_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(FakeProvider {
+        responses: Mutex::new(VecDeque::from([
+            response(vec![Block::Text("done".into())]),
+            // The other source's text is delivered after the first reply.
+            response(vec![Block::Text("noted".into())]),
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let images = Arc::new(ImageSteer::default());
+    // Waiting before the task starts, without a wake: only the attachment delivery runs.
+    *images.pending.lock().unwrap() = Some("see the screenshot".into());
+    let text_only = Arc::new(TestSteer {
+        text: Mutex::new(vec!["from the operator".into()]),
+        wake: tokio::sync::Notify::new(),
+    });
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(tools(dir.path(), Mode::Auto)),
+        limits(),
+    )
+    .unwrap()
+    .with_steer(text_only.clone())
+    .with_steer(images);
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    agent
+        .run("do the work".into(), tx, CancellationToken::new())
+        .await
+        .unwrap();
+    drain.await.unwrap();
+    let requests = provider.requests.lock().unwrap();
+    let delivered = requests[0].messages.last().unwrap();
+    assert!(is_image_steer(delivered));
+    assert!(
+        !delivered
+            .blocks
+            .iter()
+            .any(|block| matches!(block, Block::Text(text) if text.contains("from the operator")))
+    );
+}
+
+#[tokio::test]
+async fn image_steering_during_the_last_reply_stays_in_the_task() {
+    let requests = requests_after_image_steer(vec![Block::Text("finished".into())]).await;
+    assert_eq!(requests.len(), 2);
+    assert!(is_image_steer(requests[1].messages.last().unwrap()));
+}
+
+#[tokio::test]
+async fn image_steering_aborts_the_in_flight_model_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let provider = Arc::new(HangOnce {
+        first: true.into(),
+        inner: FakeProvider {
+            responses: Mutex::new(VecDeque::from([response(vec![Block::Text("done".into())])])),
+            requests: Mutex::new(Vec::new()),
+        },
+    });
+    let steer = Arc::new(ImageSteer::default());
+    let agent = Agent::new(
+        provider.clone(),
+        Arc::new(tools(dir.path(), Mode::Auto)),
+        limits(),
+    )
+    .unwrap()
+    .with_steer(steer.clone());
+    let (tx, mut rx) = mpsc::channel(64);
+    let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let (result, _) = tokio::join!(
+        agent.run("write a function".into(), tx, CancellationToken::new()),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            steer.push("see the screenshot");
+        }
+    );
+    drain.await.unwrap();
+    result.unwrap();
+    let requests = provider.inner.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(is_image_steer(requests[0].messages.last().unwrap()));
+}
+
 impl TestSteer {
     fn push(&self, text: &str) {
         self.text.lock().unwrap().push(text.to_owned());
@@ -731,9 +926,9 @@ impl cove::domain::SteerSource for TestSteer {
         Box::pin(async { self.wake.notified().await })
     }
 
-    fn take(&self) -> Option<String> {
+    fn take(&self) -> Option<Message> {
         let mut text = self.text.lock().unwrap();
-        (!text.is_empty()).then(|| text.drain(..).collect::<Vec<_>>().join("\n"))
+        (!text.is_empty()).then(|| Message::steer(text.drain(..).collect::<Vec<_>>().join("\n")))
     }
 }
 

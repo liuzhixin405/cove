@@ -815,13 +815,16 @@ async fn million_window_compaction_preserves_history_on_truncation_and_persists_
 }
 
 #[tokio::test]
-async fn million_window_does_not_compact_below_the_slow_threshold() {
+async fn million_window_does_not_compact_a_continued_task_below_the_slow_threshold() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let store = Store::open(data.path()).unwrap();
     let (_, tools) = setup(root.path(), &store);
     let mut session = session(root.path());
     million_window_history(&mut session, 100);
+    // AC-2 (0110): `/continue` goes on with the same task, nothing is compacted
+    // below the threshold. Only a new task compacts the tasks before it early.
+    session.state = State::Interrupted("stopped".into());
     let budget = cove::model::models::context_budget(1_000_000, 64_000);
     let before = cove::engine::context::tokens(&session.messages);
     assert!(
@@ -832,6 +835,149 @@ async fn million_window_does_not_compact_below_the_slow_threshold() {
         response(vec![Block::Text("Task finished".into())]),
         response(vec![Block::Text("Unexpected extra request".into())]),
     ]);
+    let agent = agent(provider.clone(), tools, 3)
+        .with_context_tokens(budget)
+        .unwrap();
+    let (tx, drain) = events();
+    agent
+        .run_in(&mut session, None, &store, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    drain.await.unwrap();
+    assert_eq!(session.compactions, 0);
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+/// `cove::engine::agent::BOUNDARY_TOKENS`, written out so the tests build without it.
+const NEW_TASK_COMPACTS_FROM: usize = 100_000;
+
+/// An earlier task that wrote `src/first.rs`, `filler` (odd) messages of about 2.7K
+/// tokens each, then the latest finished task of `long_history`.
+fn finished_tasks_history(session: &mut Session, filler: usize) {
+    assert!(
+        filler % 2 == 1,
+        "the filler starts and ends with the assistant"
+    );
+    long_history(session);
+    let latest = session.messages.to_vec();
+    let mut messages = vec![
+        Message::user("first task"),
+        Message {
+            role: Role::Assistant,
+            blocks: vec![Block::ToolUse {
+                id: "w".into(),
+                name: "write".into(),
+                input: json!({"path": "src/first.rs", "content": "fn main() {}"}),
+                extra: None,
+            }],
+            origin: cove::domain::Origin::Unknown,
+        },
+        Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult {
+                id: "w".into(),
+                content: "wrote".into(),
+                is_error: false,
+            }],
+            origin: cove::domain::Origin::Unknown,
+        },
+    ];
+    messages.extend((0..filler).map(|index| Message {
+        role: if index % 2 == 0 {
+            Role::Assistant
+        } else {
+            Role::User
+        },
+        blocks: vec![Block::Text("context ".repeat(1000))],
+        origin: cove::domain::Origin::Unknown,
+    }));
+    messages.extend(latest);
+    session.messages = messages.into();
+}
+
+/// AC-1 (0110).
+#[tokio::test]
+async fn a_new_task_compacts_finished_tasks_first() {
+    use cove::engine::agent::compaction_mode;
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let (_, tools) = setup(root.path(), &store);
+    let mut session = session(root.path());
+    finished_tasks_history(&mut session, 45);
+    let before = cove::engine::context::tokens(&session.messages);
+    assert!(
+        before > NEW_TASK_COMPACTS_FROM && before < NEW_TASK_COMPACTS_FROM * 3 / 2,
+        "{before}"
+    );
+    let provider = Fake::new(vec![
+        response(vec![Block::Text("Earlier tasks summary".into())]),
+        response(vec![Block::Text("Task finished".into())]),
+    ]);
+    let budget = cove::model::models::context_budget(1_000_000, 64_000);
+    let agent = agent(provider.clone(), tools, 3)
+        .with_context_tokens(budget)
+        .unwrap();
+    let (tx, notices) = notices();
+    agent
+        .run_in(
+            &mut session,
+            Some("next task".into()),
+            &store,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let notices = notices.await.unwrap();
+    assert_eq!(session.compactions, 1);
+    assert!(
+        notices.iter().any(|text| text.contains("开始新任务前")),
+        "{notices:?}"
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(compaction_mode(&requests[0]).is_some());
+    let task = &requests[1];
+    assert_eq!(compaction_mode(task), None);
+    assert!(
+        task.estimated_tokens.unwrap() < 30_000,
+        "{:?}",
+        task.estimated_tokens
+    );
+    let text = serde_json::to_string(&task.messages).unwrap();
+    // The summary, with what cove recorded of the summarized part.
+    assert!(text.contains("Earlier tasks summary"));
+    assert!(
+        text.contains("Files changed with write/edit: src/first.rs"),
+        "{text}"
+    );
+    // The end of the previous task and the new task stay verbatim.
+    assert!(text.contains("recent response"));
+    assert!(text.contains("next task"));
+    assert!(!text.contains("first task"));
+    session.validate().unwrap();
+}
+
+/// AC-2 (0110).
+#[tokio::test]
+async fn a_new_task_below_the_boundary_does_not_compact() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let (_, tools) = setup(root.path(), &store);
+    let mut session = session(root.path());
+    finished_tasks_history(&mut session, 25);
+    let before = cove::engine::context::tokens(&session.messages);
+    assert!(
+        before > 60_000 && before < NEW_TASK_COMPACTS_FROM,
+        "{before}"
+    );
+    let provider = Fake::new(vec![
+        response(vec![Block::Text("Task finished".into())]),
+        response(vec![Block::Text("Unexpected extra request".into())]),
+    ]);
+    let budget = cove::model::models::context_budget(1_000_000, 64_000);
     let agent = agent(provider.clone(), tools, 3)
         .with_context_tokens(budget)
         .unwrap();
@@ -849,6 +995,85 @@ async fn million_window_does_not_compact_below_the_slow_threshold() {
     drain.await.unwrap();
     assert_eq!(session.compactions, 0);
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+/// Review finding 5 (0110): a new request that is large itself, on a short history,
+/// has nothing before it to compact.
+#[tokio::test]
+async fn a_large_new_request_on_a_short_history_does_not_compact() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let (_, tools) = setup(root.path(), &store);
+    let mut session = session(root.path());
+    long_history(&mut session);
+    let provider = Fake::new(vec![
+        response(vec![Block::Text("Task finished".into())]),
+        response(vec![Block::Text("Unexpected extra request".into())]),
+    ]);
+    let budget = cove::model::models::context_budget(1_000_000, 64_000);
+    let agent = agent(provider.clone(), tools, 3)
+        .with_context_tokens(budget)
+        .unwrap();
+    let (tx, notices) = notices();
+    agent
+        .run_in(
+            &mut session,
+            Some(format!("check this log: {}", "log line ".repeat(40_000))),
+            &store,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let notices = notices.await.unwrap();
+    assert_eq!(session.compactions, 0);
+    assert!(
+        !notices.iter().any(|text| text.contains("开始新任务前")),
+        "{notices:?}"
+    );
+    assert_eq!(provider.requests.lock().unwrap().len(), 1);
+}
+
+/// AC-3 (0110).
+#[tokio::test]
+async fn a_failed_boundary_compaction_still_runs_the_task() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let (_, tools) = setup(root.path(), &store);
+    let mut session = session(root.path());
+    finished_tasks_history(&mut session, 45);
+    let provider = Fake::new(vec![
+        // No summary: the compaction fails.
+        response(Vec::new()),
+        response(vec![Block::Text("Task finished".into())]),
+    ]);
+    let budget = cove::model::models::context_budget(1_000_000, 64_000);
+    let agent = agent(provider.clone(), tools, 3)
+        .with_context_tokens(budget)
+        .unwrap();
+    let (tx, notices) = notices();
+    agent
+        .run_in(
+            &mut session,
+            Some("next task".into()),
+            &store,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let notices = notices.await.unwrap();
+    assert_eq!(session.compactions, 0);
+    assert!(
+        notices.iter().any(|text| text.contains("按原上下文继续")),
+        "{notices:?}"
+    );
+    let requests = provider.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    let text = serde_json::to_string(&requests[1].messages).unwrap();
+    assert!(text.contains("first task") && text.contains("next task"));
 }
 
 #[tokio::test]
@@ -1015,6 +1240,9 @@ async fn summary_written_ahead(
     if cached {
         session.task_request_at = Some(cove::session::now());
     }
+    // An interrupted task goes on: a new task this size would first compact the
+    // finished tasks before it (0110), before the summary could be written ahead.
+    session.state = State::Interrupted("stopped".into());
     // The read result then pushes the context past the threshold.
     std::fs::write(
         root.path().join("big.txt"),
@@ -1061,13 +1289,7 @@ async fn summary_written_ahead(
         notices
     });
     agent
-        .run_in(
-            &mut session,
-            Some("next task".into()),
-            &store,
-            tx,
-            CancellationToken::new(),
-        )
+        .run_in(&mut session, None, &store, tx, CancellationToken::new())
         .await
         .unwrap();
     let notices = notices.await.unwrap();

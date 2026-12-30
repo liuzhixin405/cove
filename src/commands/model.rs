@@ -848,7 +848,7 @@ async fn ask_key(prompt: &str) -> Result<String> {
 
 /// Removes the `@path` tokens `wanted` accepts (an @ starting a word, optionally
 /// quoted) with one adjacent space; line breaks and other text stay as typed.
-fn extract_inline(input: &str, wanted: impl Fn(&str) -> bool) -> (String, Vec<String>) {
+pub(crate) fn extract_inline(input: &str, wanted: impl Fn(&str) -> bool) -> (String, Vec<String>) {
     static TOKEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let token = TOKEN.get_or_init(|| {
         regex::Regex::new(r#"(^|\s)@("[^"]+"|'[^']+'|\S+)"#).expect("valid token pattern")

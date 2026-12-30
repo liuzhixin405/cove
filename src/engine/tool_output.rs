@@ -32,6 +32,75 @@ const DEDUPE_MIN_SAVED_TOKENS: usize = 2_000;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const MASKED_PREFIX: &str = "[tool output masked:";
 const DEDUPED_PREFIX: &str = "[same content as the later result of call";
+/// What an old tool-call input field is replaced with (0110).
+const INPUT_MASKED_PREFIX: &str = "[input masked:";
+/// Tool-call input fields worth masking once old, with the size (bytes) from which
+/// they are: what was written or edited is on disk, the command already ran. In
+/// large sessions these were 16-39% of the context and never masked (0110).
+const MASKABLE_INPUTS: [(&str, &str, usize); 4] = [
+    ("write", "content", 512),
+    ("edit", "old", 512),
+    ("edit", "new", 512),
+    ("shell", "command", 1024),
+];
+
+/// The fields of a `name` call's `input` to mask: large and not masked yet. A command
+/// that commits or pushes stays: `handoff::facts` reads it to list the commits.
+fn maskable_inputs<'a>(
+    name: &'a str,
+    input: &'a serde_json::Value,
+) -> impl Iterator<Item = (&'static str, &'a str)> + 'a {
+    MASKABLE_INPUTS
+        .iter()
+        .filter(move |(tool, _, _)| *tool == name)
+        .filter_map(move |&(_, field, min_bytes)| {
+            let value = input.get(field)?.as_str()?;
+            let keep = value.starts_with(INPUT_MASKED_PREFIX)
+                || (name == "shell" && crate::engine::handoff::is_commit_command(value));
+            (value.len() > min_bytes && !keep).then_some((field, value))
+        })
+}
+
+/// What the tools answer a call that passes the placeholder of a masked input; the
+/// call did nothing.
+pub const PLACEHOLDER_REFUSED: &str = "is the placeholder of an old call input that was moved out of the context, not real content; nothing was done.";
+
+/// The field of a `name` call's `input` that holds the placeholder of a masked input:
+/// a model copying it from the history would write it into a file or run it.
+pub fn masked_input_field(name: &str, input: &serde_json::Value) -> Option<&'static str> {
+    MASKABLE_INPUTS
+        .iter()
+        .filter(|(tool, _, _)| *tool == name)
+        .map(|&(_, field, _)| field)
+        .find(|field| {
+            input
+                .get(*field)
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|value| value.starts_with(INPUT_MASKED_PREFIX))
+        })
+}
+
+/// The whole call input a masked input `field` was saved with, while the file is kept.
+pub fn saved_input(field: &str) -> Option<serde_json::Value> {
+    let file = field
+        .strip_prefix(INPUT_MASKED_PREFIX)?
+        .rsplit_once("saved to ")?
+        .1
+        .strip_suffix(']')?;
+    serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()
+}
+
+/// The file under `dir` an old output or input of tool `name` is saved to, named
+/// by the hash of `bytes` (`prune` deletes `output_*` files after seven days).
+fn saved_file(dir: &std::path::Path, name: &str, suffix: &str, bytes: &[u8]) -> PathBuf {
+    let sum = Sha256::digest(bytes);
+    let safe: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let hash: String = sum[..8].iter().map(|b| format!("{b:02x}")).collect();
+    dir.join(format!("output_{hash}_{safe}{suffix}"))
+}
 
 const WITHDRAWN_PREFIX: &str = "[tool output withdrawn:";
 
@@ -173,7 +242,7 @@ impl OutputPolicy {
                 break;
             }
         }
-        let prunable: usize = messages[..cutoff]
+        let prunable_results: usize = messages[..cutoff]
             .iter()
             .flat_map(|message| &message.blocks)
             .filter_map(|block| match block {
@@ -185,7 +254,19 @@ impl OutputPolicy {
                 _ => None,
             })
             .sum();
-        let disk = prunable >= MIN_PRUNABLE_TOKENS;
+        let prunable_inputs: usize = messages[..cutoff]
+            .iter()
+            .flat_map(|message| &message.blocks)
+            .filter_map(|block| match block {
+                Block::ToolUse { name, input, .. } => Some(
+                    maskable_inputs(name, input)
+                        .map(|(_, value)| text_tokens(value))
+                        .sum::<usize>(),
+                ),
+                _ => None,
+            })
+            .sum();
+        let disk = prunable_results + prunable_inputs >= MIN_PRUNABLE_TOKENS;
 
         // Repeated identical results: earlier copies point at the latest one, which
         // compaction keeps longest, so a stub never outlives its content.
@@ -249,53 +330,71 @@ impl OutputPolicy {
                 }
             }
         }
-        let (mut masked, mut saved) = (0, 0);
+        let (mut masked, mut saved, mut inputs) = (0, 0, 0);
         if disk && std::fs::create_dir_all(dir).is_ok() {
             for (index, message) in messages[..cutoff].iter_mut().enumerate() {
                 for block in &mut message.blocks {
-                    let Block::ToolResult { id, content, .. } = block else {
-                        continue;
-                    };
-                    let name = name_of(id);
-                    if !maskable(content) || exempt(&name) {
-                        continue;
+                    match block {
+                        Block::ToolResult { id, content, .. } => {
+                            let name = name_of(id);
+                            if !maskable(content) || exempt(&name) {
+                                continue;
+                            }
+                            let file = saved_file(dir, &name, ".txt", content.as_bytes());
+                            let mut bytes = content.as_bytes().to_vec();
+                            if !bytes.ends_with(b"\n") {
+                                bytes.push(b'\n');
+                            }
+                            if std::fs::write(&file, &bytes).is_err() {
+                                continue;
+                            }
+                            let estimate = text_tokens(content);
+                            saved += estimate;
+                            masked += 1;
+                            note_change(index);
+                            *content = format!(
+                                "{MASKED_PREFIX} {name} result, ~{estimate} tokens, saved to {}; read it with the read tool (offset and limit) if it is needed again]",
+                                crate::paths::display(&file)
+                            );
+                        }
+                        Block::ToolUse { name, input, .. } => {
+                            let fields: Vec<&'static str> = maskable_inputs(name, input)
+                                .map(|(field, _)| field)
+                                .collect();
+                            if fields.is_empty() {
+                                continue;
+                            }
+                            // The whole input, so the file shows the call as it was made.
+                            let whole = serde_json::to_string_pretty(input).unwrap_or_default();
+                            let file = saved_file(dir, name, "_input.json", whole.as_bytes());
+                            if std::fs::write(&file, format!("{whole}\n")).is_err() {
+                                continue;
+                            }
+                            for field in fields {
+                                let Some(value) = input.get_mut(field) else {
+                                    continue;
+                                };
+                                let bytes = value.as_str().map_or(0, str::len);
+                                saved += value.as_str().map_or(0, text_tokens);
+                                inputs += 1;
+                                *value = serde_json::Value::String(format!(
+                                    "{INPUT_MASKED_PREFIX} {bytes} bytes moved out of the context; the whole call input is saved to {}]",
+                                    crate::paths::display(&file)
+                                ));
+                            }
+                            note_change(index);
+                        }
+                        _ => {}
                     }
-                    let sum = Sha256::digest(content.as_bytes());
-                    let safe: String = name
-                        .chars()
-                        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                        .collect();
-                    let file = dir.join(format!(
-                        "output_{}_{safe}.txt",
-                        sum[..8]
-                            .iter()
-                            .map(|b| format!("{b:02x}"))
-                            .collect::<String>()
-                    ));
-                    let mut bytes = content.as_bytes().to_vec();
-                    if !bytes.ends_with(b"\n") {
-                        bytes.push(b'\n');
-                    }
-                    if std::fs::write(&file, &bytes).is_err() {
-                        continue;
-                    }
-                    let estimate = text_tokens(content);
-                    saved += estimate;
-                    masked += 1;
-                    note_change(index);
-                    *content = format!(
-                        "{MASKED_PREFIX} {name} result, ~{estimate} tokens, saved to {}; read it with the read tool (offset and limit) if it is needed again]",
-                        crate::paths::display(&file)
-                    );
                 }
             }
         }
         if let Some(first) = first_changed {
             crate::engine::context::drop_signed_thinking(messages, first);
         }
-        (masked + deduped > 0).then(|| {
+        (masked + inputs + deduped > 0).then(|| {
             format!(
-                "Context: {masked} old tool outputs moved to disk (~{saved} tokens), {deduped} repeated results collapsed."
+                "Context: {masked} old tool outputs and {inputs} old tool inputs moved to disk (~{saved} tokens), {deduped} repeated results collapsed."
             )
         })
     }
@@ -350,12 +449,16 @@ mod tests {
     use serde_json::json;
 
     fn call(id: &str, name: &str) -> Message {
+        call_with(id, name, json!({}))
+    }
+
+    fn call_with(id: &str, name: &str, input: serde_json::Value) -> Message {
         Message {
             role: Role::Assistant,
             blocks: vec![Block::ToolUse {
                 id: id.into(),
                 name: name.into(),
-                input: json!({}),
+                input,
                 extra: None,
             }],
             origin: crate::domain::Origin::Unknown,
@@ -460,6 +563,103 @@ mod tests {
             !content(&messages[9]).starts_with(MASKED_PREFIX),
             "the latest stays"
         );
+    }
+
+    /// AC-4 (0110).
+    #[test]
+    fn old_write_edit_and_long_shell_inputs_are_masked_keeping_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = OutputPolicy::new(BASE_WINDOW, Some(dir.path().join("tool-outputs")));
+        let input = |message: &Message| match &message.blocks[0] {
+            Block::ToolUse { input, .. } => input.clone(),
+            _ => unreachable!(),
+        };
+        let written = "a".repeat(40_000);
+        let mut messages = History::new();
+        messages.push(Message::user("task"));
+        messages.push(call_with(
+            "w",
+            "write",
+            json!({"path": "src/a.rs", "content": written}),
+        ));
+        messages.push(result("w", "ok".into()));
+        messages.push(call_with(
+            "e",
+            "edit",
+            json!({"path": "src/b.rs", "old": "o".repeat(40_000), "new": "n".repeat(40_000)}),
+        ));
+        messages.push(result("e", "ok".into()));
+        messages.push(call_with(
+            "s",
+            "shell",
+            json!({"command": "x".repeat(2_000)}),
+        ));
+        messages.push(result("s", "ok".into()));
+        messages.push(call_with("t", "shell", json!({"command": "cargo test"})));
+        messages.push(result("t", "ok".into()));
+        // A long commit command stays: the facts list the commits from it.
+        let commit = format!("git commit -m \"{}\"", "m".repeat(2_000));
+        messages.push(call_with("g", "shell", json!({"command": commit})));
+        messages.push(result("g", "ok".into()));
+        // About 53K tokens: the protected recent window starts here.
+        let recent = "c".repeat(160_000);
+        messages.push(call_with(
+            "r",
+            "write",
+            json!({"path": "src/c.rs", "content": recent}),
+        ));
+        messages.push(result("r", "ok".into()));
+
+        assert!(policy.mask(&mut messages).is_some());
+        // The written content is masked, the path stays, the whole input is on disk.
+        let write = input(&messages[1]);
+        assert_eq!(write["path"], "src/a.rs");
+        let stub = write["content"].as_str().unwrap();
+        assert!(stub.starts_with(INPUT_MASKED_PREFIX), "{stub}");
+        let file = stub
+            .split("saved to ")
+            .nth(1)
+            .unwrap()
+            .trim_end_matches(']');
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(file).unwrap()).unwrap();
+        assert_eq!(saved["content"], written);
+        let edit = input(&messages[3]);
+        assert_eq!(edit["path"], "src/b.rs");
+        assert!(
+            edit["old"]
+                .as_str()
+                .unwrap()
+                .starts_with(INPUT_MASKED_PREFIX)
+        );
+        assert!(
+            edit["new"]
+                .as_str()
+                .unwrap()
+                .starts_with(INPUT_MASKED_PREFIX)
+        );
+        assert!(
+            input(&messages[5])["command"]
+                .as_str()
+                .unwrap()
+                .starts_with(INPUT_MASKED_PREFIX)
+        );
+        // A short command and the recent write stay as they were.
+        assert_eq!(input(&messages[7])["command"], "cargo test");
+        assert_eq!(input(&messages[9])["command"], commit);
+        assert_eq!(input(&messages[11])["content"], recent);
+        // What cove reports about the work still lists every file and the commit.
+        let facts = crate::engine::handoff::facts(&messages, std::path::Path::new("/w"));
+        assert_eq!(facts.files, ["src/a.rs", "src/b.rs", "src/c.rs"]);
+        assert_eq!(facts.commits.len(), 1);
+        // The placeholder is recognised in a new call, and leads back to the input.
+        assert_eq!(masked_input_field("write", &write), Some("content"));
+        assert_eq!(masked_input_field("edit", &edit), Some("old"));
+        assert_eq!(masked_input_field("write", &input(&messages[11])), None);
+        assert_eq!(saved_input(stub).unwrap()["content"], written);
+        assert_eq!(saved_input("plain text"), None);
+        // Nothing left to mask.
+        assert!(policy.mask(&mut messages).is_none());
     }
 
     fn signed_call(id: &str) -> Message {

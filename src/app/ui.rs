@@ -49,6 +49,7 @@ impl UserInput for ConsoleInput {
             if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
                 return Err(Error::Approval("console input requires a terminal".into()));
             }
+            crate::app::focus::bring_terminal_forward();
             let text = prompt.text;
             let masked = prompt.masked;
             tokio::task::spawn_blocking(move || read_answer(&text, &cancel, masked))

@@ -20,7 +20,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::{
     app::completion::{self, Candidate, Completer},
-    domain::{Error, Result, Usage},
+    domain::{Block, Error, Message, Result, Usage},
     engine::turn::TurnHook,
     session::Session,
     tools::ToolOutput,
@@ -40,6 +40,8 @@ const HISTORY_FILE_LIMIT: u64 = 2 * 1024 * 1024;
 const INPUT_ROWS: usize = 12;
 /// Steering messages waiting for the running task.
 const STEER_LIMIT: usize = 16;
+/// How long keys are ignored after a question brought the window forward.
+const FOCUS_KEY_HOLD: Duration = Duration::from_millis(700);
 /// What the user typed, in the transcript: bright bold text on a shaded band, so a
 /// question stands apart from replies in the default colour. Yellow while queued.
 const USER_TEXT: &str = "1;96;48;5;237";
@@ -463,18 +465,18 @@ impl Console {
         state.redraw();
     }
 
-    /// Steering text the task has not taken; the REPL runs it as the next task.
-    pub fn take_steer(&self) -> Option<String> {
-        let mut state = self.lock();
-        if state.steer.is_empty() {
-            return None;
-        }
-        Some(state.steer.drain(..).collect::<Vec<_>>().join("\n"))
+    /// Steering the task has not taken; the REPL runs it as the next task.
+    pub fn take_steer(&self) -> Option<PendingSteer> {
+        self.lock().drain_steer()
     }
 
     /// Asks a structured `Prompt` on the input line; the draft being typed is kept for later.
     pub async fn ask_prompt(&self, prompt: crate::domain::Prompt) -> Result<String> {
         let receiver = self.lock().ask_prompt(prompt);
+        // The task waits for this answer: fetch whoever went to another window.
+        if crate::app::focus::bring_terminal_forward() {
+            self.lock().hold_answer_keys();
+        }
         receiver.await.unwrap_or(Err(Error::Cancelled))
     }
 
@@ -617,6 +619,54 @@ impl Console {
     }
 }
 
+/// A line typed while a task ran, waiting to reach it.
+pub struct PendingSteer {
+    pub text: String,
+    /// Files to send with it, read only when it is delivered.
+    pub attachments: Vec<PathBuf>,
+}
+
+impl PendingSteer {
+    /// Reads the attachments. One that cannot be read is named in the text, so the
+    /// model knows it is missing, and in the failures shown to the user.
+    fn load(self) -> (String, Vec<(PathBuf, Block)>, Vec<String>) {
+        let mut text = self.text;
+        let mut loaded = Vec::new();
+        let mut failures = Vec::new();
+        for path in self.attachments {
+            match crate::model::images::attachment(&path) {
+                Ok(block) => loaded.push((path, block)),
+                Err(err) => {
+                    let failure = format!(
+                        "附件 {} 读取失败，没有附上：{err}",
+                        crate::paths::display(&path)
+                    );
+                    text.push_str(&format!("\n[{failure}]"));
+                    failures.push(failure);
+                }
+            }
+        }
+        (text, loaded, failures)
+    }
+
+    /// The message that steers the running task, and what could not be attached.
+    fn into_message(self) -> (Message, Vec<String>) {
+        let (text, loaded, failures) = self.load();
+        let mut message = Message::steer(format!("{STEER_PREFIX}\n{text}"));
+        message
+            .blocks
+            .extend(loaded.into_iter().map(|(_, block)| block));
+        (message, failures)
+    }
+
+    /// Text, readable files and failures, for a task that ended before taking it.
+    pub fn into_next_line(self) -> (String, Vec<PathBuf>, Vec<String>) {
+        let (text, loaded, failures) = self.load();
+        let paths = loaded.into_iter().map(|(path, _)| path).collect();
+        (text, paths, failures)
+    }
+}
+
 /// Wakes the agent the moment steering text arrives mid-task.
 static STEER_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
@@ -629,8 +679,18 @@ impl crate::domain::SteerSource for ConsoleSteer {
         Box::pin(async { STEER_WAKE.notified().await })
     }
 
-    fn take(&self) -> Option<String> {
-        SteerHook::take()
+    fn take(&self) -> Option<Message> {
+        let (message, failures) = active()?.take_steer()?.into_message();
+        for failure in failures {
+            let notice = crate::text::visible(&format!("[steer] {failure}\n"));
+            // A notice that cannot be written must not lose the message.
+            let _ = write(false, &notice);
+        }
+        Some(message)
+    }
+
+    fn has_attachments(&self) -> bool {
+        active().is_some_and(|console| console.lock().has_steer_attachments())
     }
 }
 
@@ -667,10 +727,10 @@ impl TurnHook for GoalHook {
 pub struct SteerHook;
 
 impl SteerHook {
+    /// Waiting text to ride on a tool result or nudge; `None` while attachments wait.
     fn take() -> Option<String> {
-        active()?
-            .take_steer()
-            .map(|text| format!("{STEER_PREFIX}\n{text}"))
+        let text = active()?.lock().drain_text_steer()?;
+        Some(format!("{STEER_PREFIX}\n{text}"))
     }
 }
 
@@ -800,7 +860,9 @@ fn keyboard(console: &'static Arc<Console>) {
                     }
                 }
                 Event::Paste(text) => {
-                    state.paste_text(&text);
+                    if !state.answer_keys_held() {
+                        state.paste_text(&text);
+                    }
                     Action::None
                 }
                 Event::Mouse(mouse) => {
@@ -938,6 +1000,8 @@ struct Ask {
     countdown: Option<crate::domain::Countdown>,
     /// The countdown's seconds as last drawn.
     seconds_drawn: Option<u64>,
+    /// Keys are ignored until then: see `State::hold_answer_keys`.
+    held_until: Option<Instant>,
 }
 
 struct Search {
@@ -958,7 +1022,7 @@ struct State {
     search: Option<Search>,
     ask: Option<Ask>,
     lines: mpsc::UnboundedSender<Input>,
-    steer: VecDeque<String>,
+    steer: VecDeque<PendingSteer>,
     busy: bool,
     queued: usize,
     steered: usize,
@@ -1147,6 +1211,47 @@ impl State {
         }
     }
 
+    /// Everything waiting to steer the task, as one.
+    fn drain_steer(&mut self) -> Option<PendingSteer> {
+        self.steer.drain(..).reduce(|mut joined, next| {
+            joined.text.push('\n');
+            joined.text.push_str(&next.text);
+            for path in next.attachments {
+                if !joined.attachments.contains(&path) {
+                    joined.attachments.push(path);
+                }
+            }
+            joined
+        })
+    }
+
+    fn has_steer_attachments(&self) -> bool {
+        self.steer.iter().any(|steer| !steer.attachments.is_empty())
+    }
+
+    fn drain_text_steer(&mut self) -> Option<String> {
+        if self.has_steer_attachments() {
+            return None;
+        }
+        self.drain_steer().map(|steer| steer.text)
+    }
+
+    /// Queues a line for the running task, with the staged files and any `@path` in it.
+    /// Returns how many files go with it.
+    fn push_steer(&mut self, text: &str) -> usize {
+        let (mut text, inline) =
+            crate::commands::model::extract_inline(text, |raw| self.cwd.join(raw).is_file());
+        let mut attachments: Vec<PathBuf> =
+            self.attachments.drain(..).map(|(path, _)| path).collect();
+        attachments.extend(inline.iter().map(|raw| self.cwd.join(raw)));
+        if text.trim().is_empty() && !attachments.is_empty() {
+            text = "See the attached files.".to_owned();
+        }
+        let count = attachments.len();
+        self.steer.push_back(PendingSteer { text, attachments });
+        count
+    }
+
     fn attach(&mut self, path: PathBuf) {
         if self.attachments.iter().any(|(known, _)| *known == path) {
             return;
@@ -1246,10 +1351,26 @@ impl State {
             draft,
             countdown: prompt.countdown,
             seconds_drawn: None,
+            held_until: None,
         });
         self.candidates.clear();
         self.redraw();
         receiver
+    }
+
+    /// The window was just brought forward for this question: what the user was
+    /// typing into another one must not answer it. An approval takes a single key.
+    fn hold_answer_keys(&mut self) {
+        if let Some(ask) = &mut self.ask {
+            ask.held_until = Some(Instant::now() + FOCUS_KEY_HOLD);
+        }
+    }
+
+    fn answer_keys_held(&self) -> bool {
+        self.ask
+            .as_ref()
+            .and_then(|ask| ask.held_until)
+            .is_some_and(|until| Instant::now() < until)
     }
 
     /// Answers (or withdraws) the question and puts the draft back.
@@ -1540,6 +1661,11 @@ impl State {
         }
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        // Stopping the task stays possible.
+        let stops = key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('c'));
+        if self.answer_keys_held() && !stops {
+            return Action::None;
+        }
         #[cfg(windows)]
         if control && !alt && matches!(key.code, KeyCode::Char('v' | 'V')) {
             return Action::Paste;
@@ -1808,8 +1934,7 @@ impl State {
             }
             return Action::None;
         }
-        // Attachments cannot join a running task; such a message queues.
-        if self.busy && !line.trim_start().starts_with('/') && self.attachments.is_empty() {
+        if self.busy && !line.trim_start().starts_with('/') {
             if self.steer.len() >= STEER_LIMIT {
                 self.notice(&format!(
                     "[steer] 已有 {STEER_LIMIT} 条消息在等待，这条没有送达；等任务结束后再发送\n"
@@ -1818,16 +1943,21 @@ impl State {
                 let trimmed = line.trim();
                 let immediate = trimmed.starts_with('!') && trimmed.len() > 1;
                 let text = if immediate {
-                    trimmed[1..].trim().to_owned()
+                    trimmed[1..].trim()
                 } else {
-                    trimmed.to_owned()
+                    trimmed
                 };
-                self.steer.push_back(text);
+                let files = self.push_steer(text);
                 self.steered += 1;
                 if immediate {
                     STEER_WAKE.notify_one();
                 }
-                let echo = self.user_echo(&line, "33", "");
+                let tag = if files > 0 {
+                    format!("  [带 {files} 个附件]")
+                } else {
+                    String::new()
+                };
+                let echo = self.user_echo(&line, "33", &tag);
                 let how = if immediate {
                     "  ↳ 插话已提交"
                 } else {
@@ -3651,7 +3781,7 @@ mod tests {
         typed(&mut state, "continue with this");
         press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
-            state.steer.front().map(String::as_str),
+            state.steer.front().map(|steer| steer.text.as_str()),
             Some("continue with this")
         );
 
@@ -3748,6 +3878,145 @@ mod tests {
         state.editor.buffer.iter().collect()
     }
 
+    /// A busy console whose directory holds `a.png` and `notes.txt`.
+    fn busy_with_files() -> (State, mpsc::UnboundedReceiver<Input>, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbImage::new(4, 4)
+            .save(dir.path().join("a.png"))
+            .unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "from the notes").unwrap();
+        let (mut state, lines) = state();
+        state.cwd = dir.path().to_path_buf();
+        state.busy = true;
+        (state, lines, dir)
+    }
+
+    fn submit(state: &mut State, text: &str) {
+        typed(state, text);
+        press(state, KeyCode::Enter, KeyModifiers::NONE);
+    }
+
+    fn image_blocks(message: &Message) -> usize {
+        let is_image = |block: &&Block| matches!(block, Block::Image { .. });
+        message.blocks.iter().filter(is_image).count()
+    }
+
+    fn all_text(message: &Message) -> String {
+        let texts = message.blocks.iter().filter_map(|block| match block {
+            Block::Text(text) => Some(text.as_str()),
+            _ => None,
+        });
+        texts.collect()
+    }
+
+    #[test]
+    fn a_message_with_an_image_steers_the_running_task() {
+        let (mut state, mut lines, dir) = busy_with_files();
+        state.attach(dir.path().join("a.png"));
+        submit(&mut state, "look at this");
+        assert!(lines.try_recv().is_err(), "it was queued");
+        assert!(state.attachments.is_empty());
+        assert!(state.has_steer_attachments());
+        // A tool result cannot carry an image, so the text waits with it.
+        assert_eq!(state.drain_text_steer(), None);
+        let (message, failures) = state.drain_steer().unwrap().into_message();
+        assert_eq!(failures, Vec::<String>::new());
+        assert_eq!(message.origin, crate::domain::Origin::Steer);
+        assert!(all_text(&message).ends_with("look at this"));
+        assert_eq!(image_blocks(&message), 1);
+    }
+
+    #[test]
+    fn an_image_alone_steers_with_the_default_text() {
+        let (mut state, mut lines, dir) = busy_with_files();
+        state.attach(dir.path().join("a.png"));
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(lines.try_recv().is_err());
+        let (message, _) = state.drain_steer().unwrap().into_message();
+        assert!(all_text(&message).contains("Please analyze these attachments."));
+        assert_eq!(image_blocks(&message), 1);
+    }
+
+    #[test]
+    fn at_paths_in_steering_text_are_attached() {
+        let (mut state, _lines, _dir) = busy_with_files();
+        submit(&mut state, "compare @a.png with @notes.txt and @missing");
+        let (message, _) = state.drain_steer().unwrap().into_message();
+        assert_eq!(image_blocks(&message), 1);
+        let text = all_text(&message);
+        assert!(text.contains("compare with and @missing"), "{text}");
+        assert!(text.contains("from the notes"), "{text}");
+    }
+
+    #[test]
+    fn a_vanished_attachment_leaves_the_text_to_be_delivered() {
+        let (mut state, _lines, dir) = busy_with_files();
+        state.attach(dir.path().join("a.png"));
+        submit(&mut state, "still send this");
+        std::fs::remove_file(dir.path().join("a.png")).unwrap();
+        let (message, failures) = state.drain_steer().unwrap().into_message();
+        assert_eq!(failures.len(), 1);
+        assert!(all_text(&message).contains("still send this"));
+        assert!(all_text(&message).contains("a.png"));
+        assert_eq!(image_blocks(&message), 0);
+    }
+
+    #[test]
+    fn untaken_attachments_go_with_the_next_message() {
+        let (mut state, _lines, dir) = busy_with_files();
+        state.attach(dir.path().join("a.png"));
+        submit(&mut state, "first");
+        submit(&mut state, "second @notes.txt");
+        let (text, paths, failures) = state.drain_steer().unwrap().into_next_line();
+        assert_eq!(text, "first\nsecond");
+        assert_eq!(
+            paths,
+            [dir.path().join("a.png"), dir.path().join("notes.txt")]
+        );
+        assert!(failures.is_empty());
+    }
+
+    #[test]
+    fn keys_typed_as_the_window_appears_do_not_answer() {
+        let (mut state, _lines) = state();
+        let mut reply = state.ask_prompt(crate::domain::Prompt::approval(
+            "run? [y/a/n] ",
+            vec!['y', 'a', 'n'],
+            Vec::new(),
+        ));
+        state.hold_answer_keys();
+        press(&mut state, KeyCode::Char('a'), KeyModifiers::NONE);
+        press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
+        assert!(reply.try_recv().is_err(), "a stray key answered");
+        assert_eq!(line(&state), "");
+        state.ask.as_mut().unwrap().held_until = Some(Instant::now());
+        press(&mut state, KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(reply.try_recv().unwrap().unwrap(), "y");
+    }
+
+    #[tokio::test]
+    async fn a_question_brings_the_terminal_forward() {
+        let (state, _lines) = state();
+        let console = Console {
+            state: Mutex::new(state),
+            interrupt: Notify::new(),
+            panel_wake: Notify::new(),
+            lines: tokio::sync::Mutex::new(mpsc::unbounded_channel().1),
+        };
+        let before = crate::app::focus::RAISED.load(std::sync::atomic::Ordering::SeqCst);
+        let answered = async {
+            tokio::task::yield_now().await;
+            assert_eq!(
+                crate::app::focus::RAISED.load(std::sync::atomic::Ordering::SeqCst),
+                before + 1
+            );
+            console.cancel_ask();
+        };
+        let prompt = crate::domain::Prompt::line("continue? ");
+        let (answer, ()) = tokio::join!(console.ask_prompt(prompt), answered);
+        assert!(answer.is_err());
+    }
+
     #[test]
     fn lines_queue_steer_and_interrupt_while_busy() {
         let (mut state, mut lines) = state();
@@ -3762,7 +4031,7 @@ mod tests {
         press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
         assert!(lines.try_recv().is_err());
         assert_eq!(
-            state.steer.front().map(String::as_str),
+            state.steer.front().map(|steer| steer.text.as_str()),
             Some("use the v2 API")
         );
         // A `!` prefix steers immediately; the bang is stripped from the text.
@@ -3770,7 +4039,7 @@ mod tests {
         press(&mut state, KeyCode::Enter, KeyModifiers::NONE);
         assert!(lines.try_recv().is_err());
         assert_eq!(
-            state.steer.back().map(String::as_str),
+            state.steer.back().map(|steer| steer.text.as_str()),
             Some("stop this now")
         );
         typed(&mut state, "/status");

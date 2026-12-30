@@ -260,8 +260,12 @@ impl cove::domain::SteerSource for EvaluationSteer {
         Box::pin(async { self.wake.notified().await })
     }
 
-    fn take(&self) -> Option<String> {
-        self.text.lock().unwrap().take()
+    fn take(&self) -> Option<cove::domain::Message> {
+        self.text
+            .lock()
+            .unwrap()
+            .take()
+            .map(cove::domain::Message::steer)
     }
 }
 

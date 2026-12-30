@@ -203,7 +203,7 @@ llama-server.exe ^
 | 项目自己的审查 | `.cove.json` 里写 `review_commands`，改完自动跑，有问题交回模型修 | [完成闸门](docs/reference.md#完成闸门) |
 | 改动影响 | 收尾时查改动的函数被谁调用、有没有测试，删除或改了签名、调用方又没测试时交给模型核对（不显示给你）；`/changes impact` 手动查看，`/changes impact origin/main...HEAD` 审 MR | [完成闸门](docs/reference.md#完成闸门) |
 | 先出方案再改 | `/mode review` 让每个任务先提交计划，批准后才改 | [计划模式与审阅流程](docs/reference.md#计划模式与审阅流程) |
-| 长会话 | 旧工具输出外置，上下文到 40 万 token 前自动压缩；`/compact` 手动压缩 | [上下文与回退边界](docs/reference.md#上下文与回退边界) |
+| 长会话 | 旧工具输出和旧的写入参数外置；新任务开始时上下文超过 10 万 token 就先压缩之前的任务，否则到 40 万 token 前自动压缩；`/compact` 手动压缩 | [上下文与回退边界](docs/reference.md#上下文与回退边界) |
 | 记忆与偏好 | 项目约定自动记下；所有项目都遵守的做法放进全局偏好 | [记忆](docs/reference.md#记忆)、[全局偏好](docs/reference.md#全局偏好) |
 | 交互式浏览器 | 零依赖直接拉起可见 Chrome/Edge，你扫码或过验证后 AI 按无障碍树 `[ref]` 接力点按、填表、传图，也支持联调 localhost | [draw_image 与 browser 工具](docs/reference.md#draw_image-与-browser-工具) |
 | MCP | 在配置里加 `mcp_servers`，需要登录的用 `/mcp login <名字>` | [MCP](docs/reference.md#mcp) |

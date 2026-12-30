@@ -30,10 +30,14 @@ pub struct Facts {
     pub files: Vec<String>,
     /// Shell commands that committed or pushed.
     pub commits: Vec<String>,
+    /// An earlier summary listed only the latest files or commands.
+    pub earlier_not_listed: bool,
 }
 
 /// The files `write`/`edit` changed and the `git commit`/`git push` commands that
-/// succeeded, in first-seen order; calls whose result failed are left out.
+/// succeeded, the most recently used last; calls whose result failed are left out. Facts that
+/// cove appended to an earlier compaction summary in `messages` come first, so they
+/// survive any number of compactions (0110).
 pub fn facts(messages: &[Message], cwd: &Path) -> Facts {
     let failed: HashSet<&str> = messages
         .iter()
@@ -45,7 +49,7 @@ pub fn facts(messages: &[Message], cwd: &Path) -> Facts {
             _ => None,
         })
         .collect();
-    let mut facts = Facts::default();
+    let mut facts = summarized_facts(messages);
     for message in messages.iter().filter(|m| m.role == Role::Assistant) {
         for block in &message.blocks {
             let Block::ToolUse {
@@ -66,24 +70,78 @@ pub fn facts(messages: &[Message], cwd: &Path) -> Facts {
                     else {
                         continue;
                     };
-                    let shown = relative(cwd, path);
-                    if !facts.files.contains(&shown) {
-                        facts.files.push(shown);
-                    }
+                    push_latest(&mut facts.files, relative(cwd, path));
                 }
                 "shell" => {
                     let Some(command) = input.get("command").and_then(serde_json::Value::as_str)
                     else {
                         continue;
                     };
-                    if command.contains("git commit") || command.contains("git push") {
-                        let shown = crate::text::short(command, 200);
-                        if !facts.commits.contains(&shown) {
-                            facts.commits.push(shown);
-                        }
+                    if is_commit_command(command) {
+                        push_latest(&mut facts.commits, crate::text::short(command, 200));
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+    facts
+}
+
+/// Adds `item` at the end of `items`, moving it there when it is already listed: the
+/// end holds what was used most recently, which [`fact_lines`] keeps when it cuts.
+fn push_latest(items: &mut Vec<String>, item: String) {
+    items.retain(|known| *known != item);
+    items.push(item);
+}
+
+/// Whether a shell command commits or pushes (what [`facts`] lists).
+pub fn is_commit_command(command: &str) -> bool {
+    command.contains("git commit") || command.contains("git push")
+}
+
+/// What precedes the facts cove appends to a compaction summary.
+pub const SUMMARY_FACTS: &str =
+    "Facts collected by cove from the summarized part (not written by the model):";
+const FILES_LINE: &str = "- Files changed with write/edit: ";
+const COMMANDS_LINE: &str = "- Git commit/push commands run:";
+const COMMAND_ITEM: &str = "  - ";
+/// Written after the lists when earlier files or commands were left out of them.
+const EARLIER_NOT_LISTED: &str =
+    "- Only the latest files and commands are listed; earlier ones were not kept.";
+
+/// The facts cove appended to the compaction summaries in `messages`, read back from
+/// the lines [`fact_lines`] wrote. Only the summary messages count, and in them only
+/// the block after the last [`SUMMARY_FACTS`] before the retained request: the
+/// model's summary before it may quote an older one, the request after it is the
+/// user's text.
+fn summarized_facts(messages: &[Message]) -> Facts {
+    let mut facts = Facts::default();
+    let texts = messages
+        .iter()
+        .filter(|message| message.origin == Origin::Summary)
+        .flat_map(|message| &message.blocks)
+        .filter_map(|block| match block {
+            Block::Text(text) => Some(text.as_str()),
+            _ => None,
+        });
+    for text in texts {
+        let summary = text
+            .split_once(crate::engine::context::RETAINED_REQUEST)
+            .map_or(text, |(summary, _)| summary);
+        let Some((_, block)) = summary.rsplit_once(SUMMARY_FACTS) else {
+            continue;
+        };
+        // The block: the line of the title, then the fact lines up to a blank line.
+        for line in block.lines().skip(1).take_while(|line| !line.is_empty()) {
+            if line == EARLIER_NOT_LISTED {
+                facts.earlier_not_listed = true;
+            } else if let Some(list) = line.strip_prefix(FILES_LINE) {
+                for file in list.split(", ").filter(|file| *file != "none") {
+                    push_latest(&mut facts.files, file.to_owned());
+                }
+            } else if let Some(command) = line.strip_prefix(COMMAND_ITEM) {
+                push_latest(&mut facts.commits, command.to_owned());
             }
         }
     }
@@ -155,6 +213,50 @@ pub fn clip_tokens(text: &str, max: usize) -> (String, bool) {
     )
 }
 
+/// The facts as `- …` lines: the files changed and the commit and push commands run;
+/// `None` when there are neither.
+pub fn fact_lines(facts: &Facts) -> Option<String> {
+    if facts.files.is_empty() && facts.commits.is_empty() {
+        return None;
+    }
+    let mut text = String::new();
+    // The latest ones: the facts add up over compactions, the recent work matters most.
+    let latest = |items: &[String], max: usize| items[items.len().saturating_sub(max)..].to_vec();
+    if facts.files.is_empty() {
+        text.push_str(&format!("{FILES_LINE}none\n"));
+    } else {
+        let shown = latest(&facts.files, MAX_FILES).join(", ");
+        text.push_str(&format!("{FILES_LINE}{shown}\n"));
+    }
+    if !facts.commits.is_empty() {
+        text.push_str(&format!("{COMMANDS_LINE}\n"));
+        for command in latest(&facts.commits, MAX_COMMANDS) {
+            text.push_str(&format!("{COMMAND_ITEM}{command}\n"));
+        }
+    }
+    if facts.earlier_not_listed
+        || facts.files.len() > MAX_FILES
+        || facts.commits.len() > MAX_COMMANDS
+    {
+        text.push_str(&format!("{EARLIER_NOT_LISTED}\n"));
+    }
+    Some(text)
+}
+
+/// A compaction `summary` followed by what cove itself recorded in the `summarized`
+/// messages (files written or edited, commit and push commands, and the facts of
+/// earlier summaries), so they survive a summary that leaves them out (0110).
+pub fn summary_with_facts(summary: String, summarized: &[Message], cwd: &Path) -> String {
+    // The model may copy the heading of the retained request from an earlier summary;
+    // the facts are read back up to the first one, so it must be cove's.
+    let retained = crate::engine::context::RETAINED_REQUEST;
+    let summary = summary.replace(retained, &retained.replace(':', " (quoted):"));
+    match fact_lines(&facts(summarized, cwd)) {
+        Some(lines) => format!("{summary}\n\n{SUMMARY_FACTS}\n{lines}"),
+        None => summary,
+    }
+}
+
 /// The message that opens the new session: the model's note, then cove's facts.
 /// `status` is `git status --short` of the workspace (`None` outside git).
 pub fn assemble(note: &str, facts: &Facts, status: Option<&str>, origin: &str) -> Message {
@@ -166,32 +268,9 @@ pub fn assemble(note: &str, facts: &Facts, status: Option<&str>, origin: &str) -
         "- Previous session: {} (the user can return to it with /back)\n",
         crate::text::head(origin, 8)
     ));
-    let list = |items: &[String], max: usize| {
-        let mut shown = items
-            .iter()
-            .take(max)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        if items.len() > max {
-            shown.push_str(&format!(" … and {} more", items.len() - max));
-        }
-        shown
-    };
-    if facts.files.is_empty() {
-        text.push_str("- Files changed with write/edit: none\n");
-    } else {
-        text.push_str(&format!(
-            "- Files changed with write/edit: {}\n",
-            list(&facts.files, MAX_FILES)
-        ));
-    }
-    if !facts.commits.is_empty() {
-        text.push_str("- Git commit/push commands run:\n");
-        for command in facts.commits.iter().take(MAX_COMMANDS) {
-            text.push_str(&format!("  - {command}\n"));
-        }
-    }
+    text.push_str(
+        &fact_lines(facts).unwrap_or_else(|| "- Files changed with write/edit: none\n".into()),
+    );
     match status.map(str::trim_end) {
         Some("") => text.push_str("- Working tree: clean\n"),
         Some(status) => {
@@ -304,7 +383,8 @@ mod tests {
             result("8", false),
         ];
         let facts = facts(&messages, cwd);
-        assert_eq!(facts.files, ["billing/tax.py", "src/Lib.rs"]);
+        // billing/tax.py was edited again after src/Lib.rs: the latest comes last.
+        assert_eq!(facts.files, ["src/Lib.rs", "billing/tax.py"]);
         assert_eq!(facts.commits, ["git add -A && git commit -m \"修复税率\""]);
         // A path outside the workspace is shown whole, without the verbatim prefix.
         let outside = if cfg!(windows) {
@@ -317,6 +397,95 @@ mod tests {
             !shown.contains(r"\\?\") && shown.ends_with("a.txt"),
             "{shown}"
         );
+    }
+
+    /// Review findings 3 and r2-1, r2-2 (0110): the facts outlive more than one
+    /// compaction, are read from cove's block only, and keep the latest.
+    #[test]
+    fn facts_appended_to_a_summary_survive_the_next_compaction() {
+        let cwd = Path::new("/w");
+        let first = vec![
+            Message::human("task one"),
+            call("1", "write", json!({"path": "a.rs", "content": "x"})),
+            result("1", false),
+            call("2", "shell", json!({"command": "git commit -m one"})),
+            result("2", false),
+        ];
+        // The model's summary quotes an older facts block; the retained request has
+        // list items of its own. Neither is a fact.
+        let summary = format!("Summary quoting {SUMMARY_FACTS}\n{FILES_LINE}made-up.rs\n");
+        let request =
+            format!("do this:\n{COMMAND_ITEM}not a commit\n{SUMMARY_FACTS}\n{FILES_LINE}x.rs");
+        // ...and the model's summary copies the heading of the retained request.
+        let summary = format!(
+            "{}{}old request",
+            summary,
+            crate::engine::context::RETAINED_REQUEST
+        );
+        let summary = summary_with_facts(summary, &first, cwd);
+        let compacted = crate::engine::context::assemble(summary, &request, Vec::new());
+        let mut second = compacted.clone();
+        second.extend([
+            Message::human("task two"),
+            call("3", "edit", json!({"path": "b.rs", "old": "a", "new": "b"})),
+            result("3", false),
+            call("4", "write", json!({"path": "a.rs", "content": "y"})),
+            result("4", false),
+        ]);
+        // a.rs was written again after b.rs: it is the latest.
+        let facts = facts(&second, cwd);
+        assert_eq!(facts.files, ["b.rs", "a.rs"]);
+        assert_eq!(facts.commits, ["git commit -m one"]);
+        assert!(!facts.earlier_not_listed);
+        let again = summary_with_facts("Summary two".into(), &second, cwd);
+        assert!(again.ends_with(&format!(
+            "{SUMMARY_FACTS}\n{FILES_LINE}b.rs, a.rs\n{COMMANDS_LINE}\n{COMMAND_ITEM}git commit -m one\n"
+        )));
+        // Text outside a summary message is not read back.
+        let quoted = [Message::human(format!(
+            "{SUMMARY_FACTS}\n{FILES_LINE}q.rs\n"
+        ))];
+        assert_eq!(super::facts(&quoted, cwd), Facts::default());
+        // Nothing recorded: the summary stays as written.
+        assert_eq!(
+            summary_with_facts("Only".into(), &[Message::human("hi")], cwd),
+            "Only"
+        );
+    }
+
+    #[test]
+    fn too_many_facts_keep_the_latest_and_say_so_across_compactions() {
+        let cwd = Path::new("/w");
+        let mut messages = vec![Message::human("work")];
+        for index in 0..MAX_COMMANDS + 2 {
+            let id = format!("c{index}");
+            let command = format!("git commit -m c{index}");
+            messages.push(call(&id, "shell", json!({ "command": command })));
+            messages.push(result(&id, false));
+        }
+        let summary = summary_with_facts("S".into(), &messages, cwd);
+        assert!(!summary.contains("git commit -m c1\n"), "{summary}");
+        assert!(summary.contains(&format!("git commit -m c{}\n", MAX_COMMANDS + 1)));
+        assert!(summary.contains(EARLIER_NOT_LISTED));
+        // Read back with nothing new: still marked as incomplete.
+        let compacted = crate::engine::context::assemble(summary, "next", Vec::new());
+        let facts = facts(&compacted, cwd);
+        assert_eq!(facts.commits.len(), MAX_COMMANDS);
+        assert!(facts.earlier_not_listed);
+        let again = summary_with_facts("S2".into(), &compacted, cwd);
+        assert!(again.contains(EARLIER_NOT_LISTED));
+        // The first command, run again, is the latest and stays listed.
+        let mut later = compacted.clone();
+        later.push(call(
+            "again",
+            "shell",
+            json!({"command": "git commit -m c0"}),
+        ));
+        later.push(result("again", false));
+        let summary = summary_with_facts("S3".into(), &later, cwd);
+        assert!(summary.ends_with(&format!(
+            "{COMMAND_ITEM}git commit -m c0\n{EARLIER_NOT_LISTED}\n"
+        )));
     }
 
     #[test]
@@ -339,6 +508,7 @@ mod tests {
         let facts = Facts {
             files: vec!["billing/tax.py".into()],
             commits: vec!["git commit -m fix".into()],
+            earlier_not_listed: false,
         };
         let message = assemble(
             "修好了税率。\n没做完：README 未更新。",

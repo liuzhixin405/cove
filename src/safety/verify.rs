@@ -771,6 +771,10 @@ const TEST_MARKERS: &[&str] = &[
     "\"xunit.v3.core.mtp-v1\"",
     "\"xunit.v3.core.mtp-v2\"",
     "\"xunit.v3.core.mtp-off\"",
+    "\"xunit.v3.aot\"",
+    "\"xunit.v3.aot.mtp-v2\"",
+    "\"xunit.v3.core.aot\"",
+    "\"xunit.v3.core.aot.mtp-v2\"",
     "MSTest.Sdk",
     "\"MSTest\"",
     "\"NUnit\"",
@@ -2628,11 +2632,17 @@ mod tests {
             "xunit.v3.core.mtp-v1",
             "xunit.v3.core.mtp-v2",
             "xunit.v3.core.mtp-off",
+            "xunit.v3.aot",
+            "xunit.v3.aot.mtp-v2",
+            "xunit.v3.core.aot",
+            "xunit.v3.core.aot.mtp-v2",
         ];
         let helpers = [
             "xunit.v3.assert",
             "xunit.v3.extensibility.core",
             "xunit.v3.common",
+            "xunit.v3.assert.aot",
+            "xunit.v3.extensibility.core.aot",
         ];
 
         let cases = frameworks

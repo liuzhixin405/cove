@@ -641,8 +641,14 @@ impl SkipChecks {
 pub trait SteerSource: Send + Sync {
     /// Resolves when steering text may be waiting; must not fire spuriously in a loop.
     fn wake(&self) -> BoxFuture<'_, ()>;
-    /// Drains the waiting text, already prefixed for the model; `None` on a lost race.
-    fn take(&self) -> Option<String>;
+    /// Drains what is waiting as one steering message, its text (already prefixed for
+    /// the model) in the first block and any attachments after it; `None` on a lost race.
+    fn take(&self) -> Option<Message>;
+    /// Whether something waiting carries attachments. Those cannot ride on a tool
+    /// result or a nudge, so the agent takes them as a message of their own.
+    fn has_attachments(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Debug)]

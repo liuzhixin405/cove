@@ -81,6 +81,14 @@ fn retry_notice(
 /// Input tokens from which every model call is markedly slower; automatic compaction
 /// starts here at the latest.
 pub const SLOW_TOKENS: usize = 400_000;
+/// Context (calibrated tokens) from which a new task first compacts the tasks before
+/// it, when that is below the compaction threshold: a large window otherwise carries
+/// every earlier task into each call up to [`SLOW_TOKENS`], and a session of small
+/// follow-ups after a commit paid ~300K tokens of cache reads per call (0110).
+pub const BOUNDARY_TOKENS: usize = 100_000;
+/// What that compaction keeps verbatim at most (calibrated tokens): the end of the
+/// previous task, its final answer, and the new request.
+const BOUNDARY_KEEP: usize = 20_000;
 /// How far below the compaction threshold the summary starts in the background, so
 /// it is usually ready when needed (OpenCode: 60K).
 pub const PRECOMPUTE_LEAD: usize = 60_000;
@@ -124,6 +132,9 @@ enum Trigger {
     Manual,
     /// The context passed the threshold: a failed continuation is retried standalone.
     Auto,
+    /// A new task starts on a context over [`BOUNDARY_TOKENS`]: one attempt; when it
+    /// fails, the task runs on the context as it is.
+    Boundary,
     /// The server refused the conversation as too long.
     Overflow,
 }
@@ -368,6 +379,13 @@ fn is_sticky_failure_tool(name: &str, input: &serde_json::Value) -> bool {
         let Some(command) = input.get("command").and_then(serde_json::Value::as_str) else {
             return true;
         };
+        // A long command masked out of the context is judged by the one saved (0110);
+        // when that file is gone, it is not known to be harmless.
+        let saved = crate::engine::tool_output::saved_input(command);
+        let command = match saved.as_ref().and_then(|input| input.get("command")) {
+            Some(serde_json::Value::String(saved)) => saved.as_str(),
+            _ => command,
+        };
         let dialect = crate::safety::permission::shell::Dialect::for_command(command);
         let healable = crate::safety::permission::classify::auto_approvable(command, dialect)
             && !crate::safety::permission::classify::may_rewrite_sources(command, dialect);
@@ -381,9 +399,11 @@ fn is_sticky_failure_tool(name: &str, input: &serde_json::Value) -> bool {
     crate::tools::meta::needs_snapshot(name, input)
 }
 
-/// A `write` the read-first check refused: the file was not touched.
+/// A `write` the read-first check refused, or a call that passed the placeholder of a
+/// masked input (0110): nothing was touched.
 fn changed_nothing(name: &str, content: &str) -> bool {
-    name == "write" && crate::tools::rejected_before_writing(content)
+    (name == "write" && crate::tools::rejected_before_writing(content))
+        || content.contains(crate::engine::tool_output::PLACEHOLDER_REFUSED)
 }
 
 fn is_refusal_result_text(content: &str) -> bool {
@@ -706,6 +726,21 @@ fn retry_note(progress: &Progress) -> String {
 
 /// Wakes without text after which a model call stops listening for steering.
 const EMPTY_WAKES: u32 = 8;
+
+/// Two sources' steering as one message: the texts stay together in the first block,
+/// attachments follow.
+fn join_steering(mut joined: Message, next: Message) -> Message {
+    let mut blocks = next.blocks.into_iter();
+    match (joined.blocks.first_mut(), blocks.next()) {
+        (Some(Block::Text(text)), Some(Block::Text(more))) => {
+            text.push('\n');
+            text.push_str(&more);
+        }
+        (_, first) => joined.blocks.extend(first),
+    }
+    joined.blocks.extend(blocks);
+    joined
+}
 
 /// Resolves when any steering source has text waiting.
 fn steer_waiting(
@@ -1543,6 +1578,11 @@ impl Agent {
         if !unchanged {
             return Ok(Ahead::Unused);
         }
+        let summary = crate::engine::handoff::summary_with_facts(
+            summary,
+            &session.messages[..pre.boundary],
+            &session.cwd,
+        );
         let mut messages = context::assemble(
             summary,
             &session.current_request,
@@ -1635,7 +1675,7 @@ impl Agent {
             .await?;
         let task_cap = self.limits.max_output_tokens;
         let retry_wider = matches!(first, Err(Incomplete::Truncated))
-            && trigger != Trigger::Manual
+            && matches!(trigger, Trigger::Auto | Trigger::Overflow)
             && task_cap > summary_cap;
         if !retry_wider {
             return Ok(first.map_err(|why| (why, summary_cap)));
@@ -1675,6 +1715,58 @@ impl Agent {
             .await
     }
 
+    /// Before the first call of a new task: compacts the tasks before it when the
+    /// context is over [`BOUNDARY_TOKENS`] but below the compaction threshold (over
+    /// it, the task loop compacts as usual). A failed compaction is reported and the
+    /// task runs on the context as it is: compacting early saves money, it is never
+    /// needed to go on (0110).
+    async fn compact_before_task(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        events: &mpsc::Sender<Event>,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        // Old outputs masked first, so the size is what the first call would carry.
+        if self.output.mask(&mut session.messages).is_some() {
+            persistence.save(session)?;
+        }
+        // What came before the new request: there is nothing to compact when the
+        // request itself is what is large.
+        let Some((_request, earlier)) = session.messages.split_last() else {
+            return Ok(());
+        };
+        let earlier = self.calibrated_tokens(earlier);
+        if earlier <= BOUNDARY_TOKENS
+            || self.calibrated_tokens(&session.messages) > self.compaction_threshold()
+        {
+            return Ok(());
+        }
+        let compacted = self
+            .compact_as(
+                session,
+                persistence,
+                events.clone(),
+                cancel.clone(),
+                Trigger::Boundary,
+            )
+            .await;
+        match compacted {
+            Ok(()) => Ok(()),
+            Err(Error::Cancelled) => Err(Error::Cancelled),
+            Err(err) => {
+                emit(
+                    events,
+                    cancel,
+                    Event::Notice(format!(
+                        "开始新任务前压缩之前的任务没有成功（{err}），按原上下文继续。"
+                    )),
+                )
+                .await
+            }
+        }
+    }
+
     async fn compact_as(
         &self,
         session: &mut Session,
@@ -1688,24 +1780,44 @@ impl Agent {
                 "工具批次尚未完成，无法压缩；先输入 /continue 让任务跑完".into(),
             ));
         }
-        let ahead = self
-            .apply_precompute(session, persistence, &events, &cancel)
-            .await?;
+        // A summary written ahead covers up to where it started (about the threshold
+        // less the lead) and keeps the rest; a new task keeps far less, so it is not
+        // used there: it is stopped and what it was billed counted, and the boundary
+        // summary continues on the conversation's cache.
+        let ahead = if trigger == Trigger::Boundary {
+            let written_ahead = self.precompute.lock().ok().and_then(|mut slot| slot.take());
+            if let Some(pre) = written_ahead {
+                self.discard_precompute(pre, session);
+                persistence.save(session)?;
+            }
+            Ahead::Unused
+        } else {
+            self.apply_precompute(session, persistence, &events, &cancel)
+                .await?
+        };
         if ahead == Ahead::Applied {
             return Ok(());
         }
+        // A new task keeps the end of the tasks before it and the new request;
+        // otherwise the recent half of the threshold stays.
+        let keep = match (trigger, session.messages.last()) {
+            (Trigger::Boundary, Some(request)) => {
+                BOUNDARY_KEEP + self.calibrated_tokens(std::slice::from_ref(request))
+            }
+            _ => self.compaction_threshold() / 2,
+        };
         let plan = context::prepare(
             &session.messages,
             &session.current_request,
             self.context_limit(),
-            self.raw_tokens(self.compaction_threshold() / 2),
+            self.raw_tokens(keep),
         )?;
-        emit(
-            &events,
-            &cancel,
-            Event::Notice("正在压缩上下文（计费一次模型请求；压缩前的原始内容会归档）。".into()),
-        )
-        .await?;
+        let notice = if trigger == Trigger::Boundary {
+            "开始新任务前，先压缩之前已完成的任务，最近的对话原样保留（计费一次模型请求；压缩前的原始内容会归档）。"
+        } else {
+            "正在压缩上下文（计费一次模型请求；压缩前的原始内容会归档）。"
+        };
+        emit(&events, &cancel, Event::Notice(notice.into())).await?;
         let summary_cap = self.limits.max_output_tokens.min(8192);
         let incomplete = |why, cap: u32| {
             use crate::model::oneshot::Incomplete;
@@ -1774,6 +1886,11 @@ impl Agent {
                 .await?
                 .map_err(|(why, cap)| incomplete(why, cap))?,
         };
+        let summary = crate::engine::handoff::summary_with_facts(
+            summary,
+            &session.messages[..plan.boundary],
+            &session.cwd,
+        );
         let mut messages = context::assemble(summary, &session.current_request, plan.suffix);
         context::strip_old_thinking(&mut messages);
         // The summary in front invalidates every signed thinking kept (0104).
@@ -2113,6 +2230,8 @@ impl Agent {
                     cancel.clone(),
                 )
                 .await?;
+                self.compact_before_task(session, persistence, &events, &cancel)
+                    .await?;
             }
             self.run_loop(
                 session,
@@ -2644,6 +2763,12 @@ impl Agent {
             // Background shell commands that ended report before the next call.
             self.deliver_jobs(session, persistence, &events, &cancel)
                 .await?;
+            // Attachments typed while the tools ran follow their results.
+            if let Some(message) = self.attached_meanwhile() {
+                progress.user_input();
+                session.messages.push(message);
+                persistence.save(session)?;
+            }
             // What the hooks handed the model since the last call, told to the user now.
             for hook in &self.turn_hooks {
                 for line in hook.delivered_notices() {
@@ -2759,7 +2884,7 @@ impl Agent {
                         futures_util::future::Either::Left((result, _wait)) => break Ok(result),
                         futures_util::future::Either::Right(((), rest)) => {
                             match self.typed_meanwhile() {
-                                Some(text) => break Err(text),
+                                Some(message) => break Err(message),
                                 // A wake whose text a tool result already delivered: keep
                                 // this reply. A source that keeps waking with nothing
                                 // must not spin: past a few, the reply is awaited alone.
@@ -2778,11 +2903,11 @@ impl Agent {
                     Ok(result) => result,
                     // Interrupted by the user: not charged against the call quota, but
                     // what the provider billed for the dropped reply still counts.
-                    Err(text) => {
+                    Err(message) => {
                         report.model_calls += 1;
                         progress.user_input();
                         self.add_unanswered(session, &start.receipt);
-                        session.messages.push(Message::steer(text));
+                        session.messages.push(message);
                         persistence.save(session)?;
                         emit(
                             &events,
@@ -2937,9 +3062,9 @@ impl Agent {
                     == crate::engine::turn_machine::IdleGate::AwaitBackgroundJobs
                     && let Some(jobs) = self.tools.jobs()
                 {
-                    if let Some(text) = self.await_jobs(&jobs, &events, &cancel).await? {
+                    if let Some(message) = self.await_jobs(&jobs, &events, &cancel).await? {
                         progress.user_input();
-                        session.messages.push(Message::steer(text));
+                        session.messages.push(message);
                         persistence.save(session)?;
                     }
                     continue;
@@ -2948,12 +3073,21 @@ impl Agent {
                 if let Some(ledger) = &self.ledger {
                     ledger.start();
                 }
-                let mut nudge = None;
+                // Typed attachments come first; the hooks' nudges are text only.
+                let mut nudge = self.attached_meanwhile();
                 for hook in &self.turn_hooks {
-                    nudge = hook.finish_nudge(session).await;
                     if nudge.is_some() {
                         break;
                     }
+                    // The steer hook hands over what the user typed; other nudges are
+                    // notices.
+                    nudge = hook.finish_nudge(session).await.map(|text| {
+                        if crate::session::is_steer(&text) {
+                            Message::steer(text)
+                        } else {
+                            Message::notice(text)
+                        }
+                    });
                 }
                 if let Some(spent) = self.ledger.as_ref().and_then(|ledger| ledger.take()) {
                     // All of it, cache tokens and per-model records included.
@@ -2964,12 +3098,11 @@ impl Agent {
                     == crate::engine::turn_machine::IdleGate::SendNudge
                     && let Some(message) = nudge
                 {
-                    // The steer hook hands over what the user typed; other nudges are notices.
-                    let (message, verdict) = if crate::session::is_steer(&message) {
+                    let verdict = if message.origin == crate::domain::Origin::Steer {
                         progress.user_input();
-                        (Message::steer(message), Verdict::Progress)
+                        Verdict::Progress
                     } else {
-                        (Message::notice(message), progress.nudged())
+                        progress.nudged()
                     };
                     report.idle_max = progress.idle_max();
                     if self
@@ -3316,7 +3449,7 @@ impl Agent {
         jobs: &crate::tools::jobs::Jobs,
         events: &mpsc::Sender<Event>,
         cancel: &CancellationToken,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<Message>> {
         let mut changed = jobs.watch();
         let mut announced = false;
         let result = loop {
@@ -3355,8 +3488,8 @@ impl Agent {
                 () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
             }
             // Text typed meanwhile is due now: the reply is done (`!` wakes at once).
-            if let Some(text) = self.typed_meanwhile() {
-                break Some(text);
+            if let Some(message) = self.typed_meanwhile() {
+                break Some(message);
             }
         };
         emit(events, cancel, Event::Activity("思考中".into())).await?;
@@ -3396,14 +3529,22 @@ impl Agent {
     /// task, if any), with the warning when one is due; a stall is confirmed against the
     /// work tree, then put to the user when there is one. `true` when the task should stop.
     #[allow(clippy::too_many_arguments)]
-    /// What the user typed meanwhile, from every steering source.
-    fn typed_meanwhile(&self) -> Option<String> {
-        let texts: Vec<String> = self
-            .steer
+    /// What the user typed meanwhile, from every steering source, as one message.
+    fn typed_meanwhile(&self) -> Option<Message> {
+        self.steer
             .iter()
             .filter_map(|source| source.take())
-            .collect();
-        (!texts.is_empty()).then(|| texts.join("\n"))
+            .reduce(join_steering)
+    }
+
+    /// Waiting attachments, taken only from the sources that have them: another
+    /// source's text goes its usual way, through its own hook.
+    fn attached_meanwhile(&self) -> Option<Message> {
+        self.steer
+            .iter()
+            .filter(|source| source.has_attachments())
+            .filter_map(|source| source.take())
+            .reduce(join_steering)
     }
 
     /// Hands text typed during the end-of-task checks to this task instead of leaving it
@@ -3416,11 +3557,11 @@ impl Agent {
         cancel: &CancellationToken,
         progress: &mut Progress,
     ) -> Result<bool> {
-        let Some(text) = self.typed_meanwhile() else {
+        let Some(message) = self.typed_meanwhile() else {
             return Ok(false);
         };
         progress.user_input();
-        session.messages.push(Message::steer(text));
+        session.messages.push(message);
         persistence.save(session)?;
         emit(
             events,
@@ -3724,6 +3865,40 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review finding 6 (0110): a failed command masked out of the context is judged
+    /// by the command saved, not by its placeholder.
+    #[test]
+    fn a_masked_failed_command_is_judged_by_the_saved_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input.json");
+        let long_test = format!("cargo test {}", "x".repeat(1_100));
+        std::fs::write(&file, serde_json::json!({"command": long_test}).to_string()).unwrap();
+        let masked = |file: &std::path::Path| {
+            serde_json::json!({"command": format!(
+                "[input masked: 1111 bytes moved out of the context; the whole call input is saved to {}]",
+                crate::paths::display(file)
+            )})
+        };
+        assert!(!is_sticky_failure_tool(
+            "shell",
+            &serde_json::json!({"command": long_test})
+        ));
+        assert!(!is_sticky_failure_tool("shell", &masked(&file)));
+        // A call refused for passing a placeholder did nothing.
+        let refused = format!(
+            "`content` {}",
+            crate::engine::tool_output::PLACEHOLDER_REFUSED
+        );
+        assert!(changed_nothing("write", &refused));
+        assert!(changed_nothing("shell", &refused));
+        assert!(!changed_nothing("edit", "old text not found"));
+        // The file is gone (pruned): not known to be harmless.
+        assert!(is_sticky_failure_tool(
+            "shell",
+            &masked(&dir.path().join("gone.json"))
+        ));
+    }
 
     #[test]
     fn a_failed_save_does_not_hide_a_request_error_worth_retrying() {

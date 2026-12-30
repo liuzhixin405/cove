@@ -1,17 +1,32 @@
-//! Brings the terminal window forward when a task ends while the user is in another
-//! window. Windows only; `COVE_FOCUS_ON_DONE=0` turns it off.
+//! Brings the terminal window forward when a task ends, or waits for an answer,
+//! while the user is in another window. Windows only; `COVE_FOCUS_ON_DONE=0` turns
+//! both off.
 
 /// Makes the window that shows this console the active one, unless it already is.
 /// Where Windows refuses the switch, its taskbar button flashes instead.
-pub fn bring_terminal_forward() {
+/// Returns whether the window did change, so keys now land in it.
+#[cfg(not(test))]
+pub fn bring_terminal_forward() -> bool {
     if std::env::var("COVE_FOCUS_ON_DONE").is_ok_and(|value| value.trim() == "0") {
-        return;
+        return false;
     }
     #[cfg(windows)]
-    windows::bring_console_forward();
+    return windows::bring_console_forward();
+    #[cfg(not(windows))]
+    false
 }
 
-#[cfg(windows)]
+/// How often tests asked for the window; no window is touched in tests.
+#[cfg(test)]
+pub(crate) static RAISED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+pub fn bring_terminal_forward() -> bool {
+    RAISED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    false
+}
+
+#[cfg(all(windows, not(test)))]
 mod windows {
     use windows_sys::Win32::{
         Foundation::HWND,
@@ -27,20 +42,20 @@ mod windows {
         },
     };
 
-    pub(super) fn bring_console_forward() {
+    pub(super) fn bring_console_forward() -> bool {
         // SAFETY: plain window calls on handles the system returned; a handle that
         // went stale in between makes the call fail, nothing more.
         unsafe {
             let console = GetConsoleWindow();
             if console.is_null() {
-                return;
+                return false;
             }
             // Windows Terminal hosts the console in a hidden pseudo window owned by
             // the terminal's own window. A host that sets no owner (an editor's
             // terminal, ssh) leaves it hidden: there is no window to bring forward.
             let window = GetAncestor(console, GA_ROOTOWNER);
             if window.is_null() || IsWindowVisible(window) == 0 || GetForegroundWindow() == window {
-                return;
+                return false;
             }
             if IsIconic(window) != 0 {
                 ShowWindow(window, SW_RESTORE);
@@ -48,8 +63,10 @@ mod windows {
             switch_to(window);
             if GetForegroundWindow() != window {
                 flash(window);
+                return false;
             }
         }
+        true
     }
 
     /// Windows lets only the foreground input queue change the foreground window, so

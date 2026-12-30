@@ -735,8 +735,13 @@ impl Application {
             // cove continues the interrupted task by itself (`resume_at` came).
             let mut resuming = false;
             // Steering the last task ended before taking runs as the next task.
-            let line = if let Some(text) = console.and_then(|console| console.take_steer()) {
+            let line = if let Some(steer) = console.and_then(|console| console.take_steer()) {
                 print_text("[steer] 任务已先结束，这条内容作为新消息发送\n", true)?;
+                let (text, attachments, failures) = steer.into_next_line();
+                for failure in failures {
+                    print_text(&format!("[steer] {failure}\n"), true)?;
+                }
+                reader.attachments = attachments;
                 format!("[sent while the previous task was running]\n{text}")
             } else if let Some(text) = self.typed.take() {
                 text
