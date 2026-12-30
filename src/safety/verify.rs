@@ -756,11 +756,21 @@ fn dotnet_tests(root: &Path, changed: &[PathBuf]) -> Vec<String> {
 
 /// Text marking test projects: VSTest's SDK package, the MSBuild property, and the
 /// Microsoft.Testing.Platform frameworks, which no longer reference Microsoft.NET.Test.Sdk.
+/// xUnit v3's are named whole, in quotes as a `PackageReference` writes them: its helper
+/// packages (`xunit.v3.assert`, `xunit.v3.extensibility.core`) start with the same name and
+/// are referenced by shared test-helper libraries, which are no test projects.
 const TEST_MARKERS: &[&str] = &[
     "Microsoft.NET.Test.Sdk",
     "<IsTestProject>true",
     "Microsoft.Testing.Platform",
-    "xunit.v3",
+    "\"xunit.v3\"",
+    "\"xunit.v3.core\"",
+    "\"xunit.v3.mtp-v1\"",
+    "\"xunit.v3.mtp-v2\"",
+    "\"xunit.v3.mtp-off\"",
+    "\"xunit.v3.core.mtp-v1\"",
+    "\"xunit.v3.core.mtp-v2\"",
+    "\"xunit.v3.core.mtp-off\"",
     "MSTest.Sdk",
     "\"MSTest\"",
     "\"NUnit\"",
@@ -2608,6 +2618,39 @@ mod tests {
     }
 
     #[test]
+    fn each_xunit_v3_framework_package_marks_a_test_project_and_its_helpers_do_not() {
+        let frameworks = [
+            "xunit.v3",
+            "xunit.v3.core",
+            "xunit.v3.mtp-v1",
+            "xunit.v3.mtp-v2",
+            "xunit.v3.mtp-off",
+            "xunit.v3.core.mtp-v1",
+            "xunit.v3.core.mtp-v2",
+            "xunit.v3.core.mtp-off",
+        ];
+        let helpers = [
+            "xunit.v3.assert",
+            "xunit.v3.extensibility.core",
+            "xunit.v3.common",
+        ];
+
+        let cases = frameworks
+            .iter()
+            .map(|package| (*package, true))
+            .chain(helpers.iter().map(|package| (*package, false)));
+
+        for (package, is_test) in cases {
+            let project = format!(r#"<PackageReference Include="{package}" />"#);
+            assert_eq!(
+                is_test_project(Path::new("."), Path::new("Checks.csproj"), &project),
+                is_test,
+                "{package}"
+            );
+        }
+    }
+
+    #[test]
     fn slnx_and_microsoft_testing_platform_projects_are_verified() {
         // The layout of a .NET 10 repository: a .slnx, MTP selected in global.json, and
         // the test framework added by tests/Directory.Build.props, not by each csproj.
@@ -2634,11 +2677,14 @@ mod tests {
             r#"<ProjectReference Include="..\..\src\Lib\Lib.csproj" />
                <ProjectReference Include="..\Lib.TestSupport\Lib.TestSupport.csproj" />"#,
         );
-        // A helper library under tests/ is no test project.
+        // A helper library under tests/ is no test project, though it references xUnit's
+        // assertions and extensibility, whose package names start like the framework's.
         write(
             root,
             "tests/Lib.TestSupport/Lib.TestSupport.csproj",
-            r#"<ProjectReference Include="..\..\src\Lib\Lib.csproj" />"#,
+            r#"<PackageReference Include="xunit.v3.assert" />
+               <PackageReference Include="xunit.v3.extensibility.core" />
+               <ProjectReference Include="..\..\src\Lib\Lib.csproj" />"#,
         );
         assert_eq!(
             test_commands(root, &[PathBuf::from("src/Lib/A.cs")]),
