@@ -2382,7 +2382,12 @@ impl State {
             let placeholder = if self.ask.is_some() {
                 ""
             } else if self.busy {
-                "(! 插话；文字引导任务；/命令排队)"
+                // Steering goes first: a narrow terminal cuts the end off.
+                if cfg!(windows) {
+                    "(! 插话；文字引导任务；/命令排队；@路径 或 Alt+V 添加附件)"
+                } else {
+                    "(! 插话；文字引导任务；/命令排队；@路径 添加附件)"
+                }
             } else {
                 // Without the keyboard enhancement protocol most Unix terminals send the
                 // same byte for Ctrl+Enter and Enter; Ctrl+J is what works there.
@@ -4252,6 +4257,7 @@ mod tests {
             assert!(output.contains("! 插话"), "{output}");
             if columns == 80 {
                 assert!(output.contains("! 插话") && output.contains("/命令排队"));
+                assert!(output.contains("添加附件"), "{output}");
             }
         }
     }
