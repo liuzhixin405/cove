@@ -353,14 +353,14 @@ impl Snapshots {
                 .output(&CancellationToken::new())
                 .await
                 .map_err(|err| {
-                    invalid(format!(
-                        "快照需要 git：{}",
+                    invalid(crate::trf!(
+                        "storage.snapshot_git",
                         crate::process::git::error_text(&err)
                     ))
                 })?;
             if !output.ok {
-                return Err(invalid(format!(
-                    "git init failed: {}",
+                return Err(invalid(crate::trf!(
+                    "storage.git_init",
                     output.stderr_text().trim()
                 )));
             }
@@ -989,14 +989,14 @@ impl Snapshots {
             return None;
         }
         let request = if state.task_request.is_empty() {
-            "(untitled)"
+            crate::tr!("storage.untitled")
         } else {
             state.task_request.as_str()
         };
         Some(if state.task_taken {
-            format!("任务内 {}（任务：{request}）", label(name, input))
+            crate::trf!("storage.snapshot_step", label(name, input))
         } else {
-            format!("任务：{request}")
+            crate::trf!("storage.snapshot_task")
         })
     }
 
@@ -1012,14 +1012,14 @@ impl Snapshots {
         if let Some(number) = reference.strip_prefix('#') {
             let index: usize = number
                 .parse()
-                .map_err(|_| invalid("快照编号的格式应为 #3"))?;
+                .map_err(|_| invalid(crate::tr!("storage.snapshot_index")))?;
             return list
                 .get(index.wrapping_sub(1))
                 .cloned()
-                .ok_or_else(|| invalid("没有这个编号的回滚点；输入 /undo 查看"));
+                .ok_or_else(|| invalid(crate::tr!("storage.snapshot_unknown")));
         }
         if reference.len() < 4 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(invalid("未知的回滚点；请使用 /undo 列出的 #n 或哈希前缀"));
+            return Err(invalid(crate::tr!("storage.snapshot_ref")));
         }
         let lower = reference.to_ascii_lowercase();
         let matches: Vec<_> = list
@@ -1028,10 +1028,8 @@ impl Snapshots {
             .collect();
         match matches.as_slice() {
             [one] => Ok(one.clone()),
-            [] => Err(invalid(
-                "本项目的回滚点中找不到它（可能已被清理）；输入 /undo 查看现有的回滚点",
-            )),
-            _ => Err(invalid("快照前缀有歧义；请多输入几位哈希")),
+            [] => Err(invalid(crate::tr!("storage.snapshot_missing"))),
+            _ => Err(invalid(crate::tr!("storage.snapshot_ambiguous"))),
         }
     }
 
@@ -1069,8 +1067,8 @@ impl Snapshots {
             args.extend(paths.iter().map(String::as_str));
         }
         let raw = self.git_bytes(&args).await?;
-        let raw = std::str::from_utf8(&raw)
-            .map_err(|_| invalid("快照包含非 UTF-8 路径，无法安全预览恢复"))?;
+        let raw =
+            std::str::from_utf8(&raw).map_err(|_| invalid(crate::tr!("storage.snapshot_utf8")))?;
         let mut fields = raw.split('\0').filter(|field| !field.is_empty());
         let mut planned = Vec::new();
         let excluded = self.excluded();
@@ -1082,7 +1080,7 @@ impl Snapshots {
             let mut parts = meta.trim_start_matches(':').split_whitespace();
             let modes = (parts.next(), parts.next());
             let (Some(target_blob), Some(current_blob)) = (parts.next(), parts.next()) else {
-                return Err(invalid("快照差异缺少文件版本"));
+                return Err(invalid(crate::tr!("storage.snapshot_version")));
             };
             planned.push(Planned {
                 action: match (modes, parts.next_back()) {
@@ -1121,7 +1119,7 @@ impl Snapshots {
         let tree = self.stage().await?;
         let (planned, current) = self.plan_staged(&target.hash, paths, &tree).await?;
         if current != token {
-            return Err(invalid("预览之后工作区发生了变化；请重新预览"));
+            return Err(invalid(crate::tr!("storage.snapshot_changed")));
         }
         let (backup, _) = self
             .commit_staged(&format!("before restore to {}", target.short()), tree)
@@ -1151,8 +1149,8 @@ impl Snapshots {
                 .await;
             let _ = std::fs::remove_file(&list);
             if let Err(err) = result {
-                return Err(invalid(format!(
-                    "{err}；恢复前的状态已保存为快照 {}",
+                return Err(invalid(crate::trf!(
+                    "storage.snapshot_before",
                     &backup[..10]
                 )));
             }
@@ -1173,20 +1171,17 @@ impl Snapshots {
             match std::fs::remove_file(&full) {
                 Ok(()) => prune_empty(&self.work, full.parent()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => errors.push(format!("remove {path}: {err}")),
+                Err(err) => errors.push(crate::trf!("storage.snapshot_remove")),
             }
         }
         if !nested.is_empty() {
-            errors.push(format!(
-                "嵌套的 Git 仓库不在快照范围内，保持原样：{}",
-                nested.join(", ")
-            ));
+            errors.push(crate::trf!("storage.snapshot_nested", nested.join(", ")));
         }
         if errors.is_empty() {
             Ok(backup)
         } else {
-            Err(invalid(format!(
-                "{}；恢复前的状态已保存为快照 {}",
+            Err(invalid(crate::trf!(
+                "storage.snapshot_saved",
                 errors.join("; "),
                 &backup[..10]
             )))
@@ -1245,9 +1240,7 @@ fn safe_relative(path: &str) -> Result<PathBuf> {
                 .eq_ignore_ascii_case(".git")
         })
     {
-        return Err(invalid(format!(
-            "无效路径 {path:?}；请使用相对于项目目录的路径"
-        )));
+        return Err(invalid(crate::trf!("storage.snapshot_invalid")));
     }
     Ok(relative.to_path_buf())
 }

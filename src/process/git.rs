@@ -234,14 +234,14 @@ impl Git {
         let output = run_argv(argv, cancel).await.map_err(|err| match err {
             Error::Cancelled => Error::Cancelled,
             Error::Io(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                Error::Tool(format!("找不到 git（{err}）；请安装 git 并加入 PATH"))
+                Error::Tool(crate::trf!("storage.git_missing"))
             }
-            Error::Io(err) => Error::Tool(format!("运行 git {label} 失败：{err}")),
+            Error::Io(err) => Error::Tool(crate::trf!("storage.git_run")),
             other => other,
         })?;
         if output.timed_out {
-            return Err(Error::Tool(format!(
-                "git {label} 超时（{} 秒）",
+            return Err(Error::Tool(crate::trf!(
+                "storage.git_timeout",
                 self.timeout.as_secs()
             )));
         }
@@ -268,7 +268,7 @@ impl Git {
         let limit = self.limit;
         let (label, output) = self.run(cancel).await?;
         if output.truncated {
-            return Err(Error::Tool(format!("git {label} 输出超过 {} 字节", limit)));
+            return Err(Error::Tool(crate::trf!("storage.git_limit", limit)));
         }
         Ok(GitOutput {
             ok: output.success(),
@@ -288,8 +288,8 @@ impl Git {
             } else {
                 stderr
             };
-            return Err(Error::Tool(format!(
-                "git {label} 失败：{}",
+            return Err(Error::Tool(crate::trf!(
+                "storage.git_failed",
                 crate::text::clip(detail.trim(), 2000, "…")
             )));
         }

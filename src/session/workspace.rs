@@ -485,7 +485,7 @@ impl Workspace {
             let change = &mut cp.changes[index];
             if change.state != ChangeState::Applied {
                 return Err(Error::Workspace(
-                    "上次编辑结果未确定，请手动核对文件，用 /status 和 /resolve <call-id> executed|not-run 处理，重读不能解除未决状态".into(),
+                    "The previous edit outcome is uncertain. Inspect the file manually and use /status and /resolve <call-id> executed|not-run. Rereading cannot clear this state.".into(),
                 ));
             }
             if change.after != before {
@@ -494,7 +494,7 @@ impl Workspace {
                     || change.reread != expected.map(|bytes| Sha256::digest(bytes).into())
                 {
                     return Err(Error::Workspace(
-                        "文件在上次编辑后又被改动；请用 read 重读当前版本、保留外部改动，edit 的 old 需精确匹配".into(),
+                        "The file changed after the last edit. Use read to read the current version, preserve external changes and match old exactly in edit.".into(),
                     ));
                 }
                 change.external = true;
@@ -584,7 +584,7 @@ impl Workspace {
         );
         let relative = target
             .strip_prefix(&self.root)
-            .map_err(|_| Error::Workspace("resolution outside workspace".into()))?;
+            .map_err(|_| Error::Workspace(crate::tr!("storage.resolution_workspace").into()))?;
         let resolved = self.resolve(relative)?;
         let actual = image(&resolved)?;
         let mut guard = self
@@ -605,8 +605,7 @@ impl Workspace {
                     || actual.as_ref().map(|image| image.bytes().into_owned()) != intended
                 {
                     return Err(Error::Workspace(
-                        "current file does not match the recorded edit intent; inspect manually"
-                            .into(),
+                        crate::tr!("storage.intent_mismatch").into(),
                     ));
                 }
                 change.after = actual;
@@ -615,10 +614,7 @@ impl Workspace {
                 change.set_intended(None);
             } else {
                 if actual != change.after {
-                    return Err(Error::Workspace(
-                        "cannot declare not-run: file differs from the pre-execution snapshot"
-                            .into(),
-                    ));
+                    return Err(Error::Workspace(crate::tr!("storage.not_run").into()));
                 }
                 if !change.external && change.before == change.after {
                     cp.changes.remove(index);
@@ -629,7 +625,7 @@ impl Workspace {
             }
         } else if !executed || change.state != ChangeState::Applied || actual != change.after {
             return Err(Error::Workspace(
-                "checkpoint contradicts this resolution; inspect manually".into(),
+                crate::tr!("storage.resolution_mismatch").into(),
             ));
         }
         self.persist(cp)
@@ -761,15 +757,15 @@ impl Workspace {
             .lock()
             .map_err(|_| Error::Workspace("checkpoint lock poisoned".into()))?;
         let Some(cp) = guard.as_ref() else {
-            return Ok("本任务还没有检查点（文件工具未改动任何文件）。\n".into());
+            return Ok(crate::tr!("storage.no_checkpoint").into());
         };
-        let mut result = String::from("文件工具记录的改动（不是完整的 Git/工作区 diff）：\n");
+        let mut result = String::from(crate::tr!("storage.checkpoint"));
         for change in &cp.changes {
             let path = self.resolve(&change.path)?;
             let current = image(&path)?;
             if change.external || current != change.after {
-                result.push_str(&format!(
-                    "注意：{} 含外部改动，以下差异不全是文件工具产生的。\n",
+                result.push_str(&crate::trf!(
+                    "storage.external",
                     crate::paths::display(&change.path)
                 ));
             }
@@ -785,8 +781,8 @@ impl Workspace {
                         format!("{} bytes", image.bytes().len())
                     })
                 };
-                result.push_str(&format!(
-                    "Binary file {} changed: {} -> {}\n",
+                result.push_str(&crate::trf!(
+                    "storage.binary",
                     change.path.to_string_lossy(),
                     size(&change.before),
                     size(&current)
@@ -816,24 +812,24 @@ impl Workspace {
             }
         }
         if cp.changes.is_empty() {
-            result.push_str("没有记录到改动。\n");
+            result.push_str(crate::tr!("storage.no_changes"));
         }
         if cp.shell_effects {
-            result.push_str("警告：Shell 命令的效果没有完整记录，也不会回滚。请另外检查 git diff 和未跟踪文件。\n");
+            result.push_str(crate::tr!("storage.shell_diff"));
         }
         Ok(result)
     }
 
     fn check_clean(&self, change: &Change) -> Result<()> {
         if change.state != ChangeState::Applied {
-            return Err(Error::Workspace(format!(
-                "{} 的编辑未确认或已撤销；请手动核对文件，未决调用用 /status 和 /resolve 处理",
+            return Err(Error::Workspace(crate::trf!(
+                "storage.edit_unknown",
                 crate::paths::display(&change.path)
             )));
         }
         if change.external || image(&self.resolve(&change.path)?)? != change.after {
-            return Err(Error::Workspace(format!(
-                "{} 含无法与工具编辑分离的外部改动；请手动核对，不自动回滚或用作改前基准",
+            return Err(Error::Workspace(crate::trf!(
+                "storage.edit_external",
                 crate::paths::display(&change.path)
             )));
         }
@@ -908,8 +904,8 @@ impl Workspace {
                         if stamp.blob != item.current_blob
                             || stamp.disk != self.restore_digest(&change.path)?
                         {
-                            return Err(Error::Workspace(format!(
-                                "{} 在 Git 恢复后又有外部改动；请手动核对，不自动回滚",
+                            return Err(Error::Workspace(crate::trf!(
+                                "storage.restore_external",
                                 crate::paths::display(&change.path)
                             )));
                         }
@@ -961,7 +957,9 @@ impl Workspace {
                     .changes
                     .iter_mut()
                     .find(|c| c.path == path)
-                    .ok_or_else(|| Error::Workspace("恢复期间检查点已变更".into()))?;
+                    .ok_or_else(|| {
+                        Error::Workspace(crate::tr!("storage.checkpoint_changed").into())
+                    })?;
                 change.restored = Some(RestoreStamp {
                     blob,
                     disk: self.restore_digest(&path)?,
@@ -979,7 +977,7 @@ impl Workspace {
     fn preflight(&self, cp: &Checkpoint) -> Result<()> {
         if cp.undone {
             return Err(Error::Workspace(
-                "这个检查点已经撤销过了；/undo list 可查看更早的 Git 快照".into(),
+                crate::tr!("storage.checkpoint_undone").into(),
             ));
         }
         for change in &cp.changes {
@@ -997,26 +995,26 @@ impl Workspace {
             .map_err(|_| Error::Workspace("checkpoint lock poisoned".into()))?;
         let cp = guard
             .as_ref()
-            .ok_or_else(|| Error::Workspace("本任务没有可撤销的文件工具改动".into()))?;
+            .ok_or_else(|| Error::Workspace(crate::tr!("storage.no_undo").into()))?;
         self.preflight(cp)?;
-        let mut output = format!("回滚检查点 {}：\n", cp.id);
+        let mut output = crate::trf!("storage.rollback", cp.id);
         for change in &cp.changes {
             if change.state == ChangeState::Applied {
                 output.push_str(&format!(
                     "  {} {}\n",
                     if change.before.is_some() {
-                        "恢复"
+                        crate::tr!("storage.restore")
                     } else {
-                        "删除新建的文件"
+                        crate::tr!("storage.delete_new")
                     },
                     change.path.to_string_lossy()
                 ));
             }
         }
         if cp.shell_effects {
-            output.push_str("警告：Shell 命令的效果不会恢复，这里只回滚文件工具的改动。\n");
+            output.push_str(crate::tr!("storage.shell_undo"));
         }
-        output.push_str("输入 /undo confirm 执行回滚（执行前会再次核对当前文件内容）。\n");
+        output.push_str(crate::tr!("storage.undo_confirm"));
         Ok(output)
     }
 
@@ -1048,18 +1046,18 @@ impl Workspace {
             return None;
         }
         let kept = |why: String| {
-            Some(format!(
-                "旧版本的回归检查中断时留下了基线交换记录，{why}；请手动核对后删除 {}",
+            Some(crate::trf!(
+                "storage.legacy_baseline",
                 crate::paths::display(&journal_path)
             ))
         };
         let journal: Journal = match read_json(&journal_path) {
             Ok(journal) => journal,
-            Err(err) => return kept(format!("无法读取（{err}）")),
+            Err(err) => return kept(crate::trf!("storage.legacy_read")),
         };
         if journal.version != 1 || crate::paths::key(&journal.root) != crate::paths::key(&self.root)
         {
-            return kept("记录不属于当前工作区".into());
+            return kept(crate::tr!("storage.legacy_workspace").into());
         }
         let mut drifted = Vec::new();
         let mut restored = 0;
@@ -1081,18 +1079,12 @@ impl Workspace {
             }
         }
         if !drifted.is_empty() {
-            return kept(format!(
-                "{} 已被改动，未自动恢复（另恢复了 {restored} 个文件）",
-                drifted.join("、")
-            ));
+            return kept(crate::trf!("storage.legacy_skipped", drifted.join("、")));
         }
         if let Err(err) = std::fs::remove_file(&journal_path) {
-            return kept(format!("已恢复 {restored} 个文件，但记录删除失败（{err}）"));
+            return kept(crate::trf!("storage.legacy_delete"));
         }
-        Some(format!(
-            "已恢复旧版本回归检查中断时留在基线内容的 {restored} 个文件（共记录 {} 个）",
-            journal.files.len()
-        ))
+        Some(crate::trf!("storage.legacy_restored", journal.files.len()))
     }
 
     /// Content of `relative` before the current task first changed it: `Ok(None)` when the
@@ -1190,7 +1182,7 @@ impl Workspace {
             .map_err(|_| Error::Workspace("checkpoint lock poisoned".into()))?;
         let cp = guard
             .as_mut()
-            .ok_or_else(|| Error::Workspace("本任务没有可撤销的文件工具改动".into()))?;
+            .ok_or_else(|| Error::Workspace(crate::tr!("storage.no_undo").into()))?;
         self.preflight(cp)?;
         for index in (0..cp.changes.len()).rev() {
             let change = &cp.changes[index];
@@ -1199,9 +1191,7 @@ impl Workspace {
             }
             let path = self.resolve(&change.path)?;
             if image(&path)? != change.after {
-                return Err(Error::Workspace(
-                    "回滚过程中文件被改动；已完成的恢复都有记录，请检查后重试 /undo".into(),
-                ));
+                return Err(Error::Workspace(crate::tr!("storage.undo_changed").into()));
             }
             replace_file_bytes(
                 &path,

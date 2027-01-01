@@ -348,9 +348,7 @@ pub fn parse_period(arg: Option<&str>, now: u64) -> Result<Period> {
                 .filter(|(y, m)| y.len() == 4 && m.len() == 2)
                 .and_then(|(y, m)| Some((y.parse::<i64>().ok()?, m.parse::<u32>().ok()?)))
                 .filter(|(_, m)| (1..=12).contains(m))
-                .ok_or_else(|| {
-                    Error::Tool("时间段只能是 month、YYYY-MM、30d、24h、today 或 all".into())
-                })?;
+                .ok_or_else(|| Error::Tool(crate::tr!("storage.period").into()))?;
             let (ny, nm) = next_month(y, m);
             period(
                 format!("{y:04}-{m:02}"),
@@ -433,16 +431,19 @@ pub fn by_source(entries: &[UsageEntry]) -> Option<String> {
         .into_iter()
         .map(|key| {
             let label = match key {
-                "session" => "任务",
-                "agent" => "子 Agent",
-                "background" => "后台",
+                "session" => crate::tr!("storage.task"),
+                "agent" => crate::tr!("storage.agent"),
+                "background" => crate::tr!("storage.background"),
                 other => other,
             };
             let row = &sources[key];
-            format!("{label} {} 次 {}", row.calls, cost(row))
+            crate::trf!("storage.source_cost", row.calls, cost(row))
         })
         .collect();
-    Some(format!("  按来源：{}\n", parts.join("；")))
+    Some(crate::trf!(
+        "storage.sources",
+        parts.join(crate::tr!("storage.separator"))
+    ))
 }
 
 fn tokens(n: u64) -> String {
@@ -456,7 +457,7 @@ fn tokens(n: u64) -> String {
 fn cost(row: &UsageRow) -> String {
     match (row.unpriced, row.calls) {
         (0, _) => format!("${:.4}", row.cost),
-        (unpriced, calls) if unpriced == calls => "未知".into(),
+        (unpriced, calls) if unpriced == calls => crate::tr!("storage.unknown").into(),
         _ => format!(">=${:.4}", row.cost),
     }
 }
@@ -464,31 +465,30 @@ fn cost(row: &UsageRow) -> String {
 pub fn render(period: &Period, rows: &[UsageRow], total: &UsageRow) -> String {
     // The label also names export files, so it stays ASCII; only the heading is localized.
     let label = match period.label.as_str() {
-        "today (UTC)" => "今天",
-        "last 24 hours" => "最近 24 小时",
-        "last 30 days" => "最近 30 天",
-        "all kept months" => "所有保留的月份",
+        "today (UTC)" => crate::tr!("storage.today"),
+        "last 24 hours" => crate::tr!("storage.day"),
+        "last 30 days" => crate::tr!("storage.month"),
+        "all kept months" => crate::tr!("storage.all_months"),
         other => other,
     };
-    let mut out = format!("{label} 的用量（估算，UTC）：\n");
+    let mut out = crate::trf!("storage.usage");
     if rows.is_empty() {
-        out.push_str("  没有记录到模型调用\n");
+        out.push_str(crate::tr!("storage.no_calls"));
         return out;
     }
-    out.push_str(&format!(
-        "  {:<34} {:>6} {:>9} {:>9} {:>9} {:>12}\n",
-        "provider/model", "calls", "input", "output", "cache_rd", "cost"
-    ));
-    for row in rows.iter().chain(std::iter::once(total)) {
-        let name = if row.model.is_empty() {
+    out.push_str(crate::tr!("storage.usage_columns"));
+    for (index, row) in rows.iter().chain(std::iter::once(total)).enumerate() {
+        let name = if index == rows.len() {
+            crate::tr!("storage.total").to_owned()
+        } else if row.model.is_empty() {
             row.provider.clone()
         } else {
             format!("{}/{}", row.provider, row.model)
         };
-        let name: String = name.chars().take(34).collect();
+        let name = crate::text::fit_width(&name, 34);
+        let pad = " ".repeat(34 - crate::text::width(name));
         out.push_str(&format!(
-            "  {:<34} {:>6} {:>9} {:>9} {:>9} {:>12}\n",
-            name,
+            "  {name}{pad} {:>6} {:>9} {:>9} {:>9} {:>12}\n",
             row.calls,
             tokens(row.input),
             tokens(row.output),
@@ -497,10 +497,7 @@ pub fn render(period: &Period, rows: &[UsageRow], total: &UsageRow) -> String {
         ));
     }
     if total.unpriced > 0 {
-        out.push_str(&format!(
-            "  有 {} 次调用的价格未知；设置 input_price/output_price 可得到准确估算。\n",
-            total.unpriced
-        ));
+        out.push_str(&crate::trf!("storage.no_price", total.unpriced));
     }
     out
 }

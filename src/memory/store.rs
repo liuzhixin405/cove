@@ -119,8 +119,8 @@ impl Usage {
 
     /// `212 条，224 KiB / 300 KiB，已用 83%`.
     pub fn summary(&self) -> String {
-        format!(
-            "{} 条（上限 {ENTRIES_LIMIT}），{} KiB / {} KiB，已用 {:.0}%",
+        crate::trf!(
+            "storage.memory_usage",
             self.entries,
             self.bytes / 1024,
             TOTAL_LIMIT / 1024,
@@ -501,22 +501,18 @@ impl Memory {
         let backup_path = backup.join(format!("{id}.json"));
         let metadata = std::fs::symlink_metadata(&backup_path)?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(Error::Tool("backup entry must be a regular file".into()));
+            return Err(Error::Tool(crate::tr!("storage.backup_regular").into()));
         }
         let backup_text = text(&backup_path, 128 * 1024)?;
         let entry: Entry = serde_json::from_str(&backup_text)?;
         if entry.version != 1 || entry.id != id {
-            return Err(Error::Tool(
-                "backup memory identity/version mismatch".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.backup_identity").into()));
         }
         let (current, current_hash) = if current_path.try_exists()? {
             let current_text = text(&current_path, 128 * 1024)?;
             let entry: Entry = serde_json::from_str(&current_text)?;
             if entry.version != 1 || entry.id != id {
-                return Err(Error::Tool(
-                    "current memory identity/version mismatch".into(),
-                ));
+                return Err(Error::Tool(crate::tr!("storage.memory_identity").into()));
             }
             (Some(entry), Some(content_hash(&current_text)))
         } else {
@@ -547,9 +543,7 @@ impl Memory {
         if current.backup_hash != preview.backup_hash
             || current.current_hash != preview.current_hash
         {
-            return Err(
-                Error::Tool("memory or backup changed since preview; review again".into()).into(),
-            );
+            return Err(Error::Tool(crate::tr!("storage.memory_changed").into()).into());
         }
         let entry = &current.entry;
         if entry.title.trim().is_empty()
@@ -559,7 +553,7 @@ impl Memory {
             || entry.source.trim().is_empty()
             || entry.source.len() > 1024
         {
-            return Err(Error::Tool("backup memory exceeds limits or is invalid".into()).into());
+            return Err(Error::Tool(crate::tr!("storage.backup_invalid").into()).into());
         }
         screen(&entry.title)?;
         screen(&entry.content)?;
@@ -567,7 +561,7 @@ impl Memory {
         let mut bytes = entry.content.len();
         for (scanned, file) in std::fs::read_dir(self.directory(scope))?.enumerate() {
             if scanned >= 512 {
-                return Err(Error::Tool("memory directory exceeds 512 files".into()).into());
+                return Err(Error::Tool(crate::tr!("storage.memory_files").into()).into());
             }
             let path = file?.path();
             if path.extension().is_none_or(|extension| extension != "json") {
@@ -576,7 +570,7 @@ impl Memory {
             let other_id = path
                 .file_stem()
                 .and_then(|name| name.to_str())
-                .ok_or_else(|| Error::Tool("invalid memory filename".into()))?;
+                .ok_or_else(|| Error::Tool(crate::tr!("storage.memory_filename").into()))?;
             let other = self.read(scope, other_id)?;
             if other_id != id {
                 count += 1;
@@ -584,7 +578,7 @@ impl Memory {
             }
         }
         if count >= ENTRIES_LIMIT || bytes > TOTAL_LIMIT {
-            return Err(Error::Tool("restored memory would exceed scope limits".into()).into());
+            return Err(Error::Tool(crate::tr!("storage.memory_limits").into()).into());
         }
         atomic_json(&self.path(scope, id)?, entry).map_err(RestoreFailure::Write)?;
         Ok(())
@@ -666,9 +660,7 @@ impl Memory {
     /// Resolves a full ID or a unique prefix (at least 4 characters) in either scope.
     pub fn find(&self, reference: &str) -> Result<(Scope, Entry)> {
         if reference.len() < 4 {
-            return Err(Error::Tool(
-                "memory ID prefix needs at least 4 characters".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.prefix_short").into()));
         }
         let matches: Vec<_> = self
             .all()?
@@ -677,8 +669,10 @@ impl Memory {
             .collect();
         match <[_; 1]>::try_from(matches) {
             Ok([one]) => Ok(one),
-            Err(matches) if matches.is_empty() => Err(Error::Tool("no memory with that ID".into())),
-            Err(_) => Err(Error::Tool("ambiguous memory ID prefix".into())),
+            Err(matches) if matches.is_empty() => {
+                Err(Error::Tool(crate::tr!("storage.memory_missing").into()))
+            }
+            Err(_) => Err(Error::Tool(crate::tr!("storage.memory_ambiguous").into())),
         }
     }
 

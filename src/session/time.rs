@@ -25,15 +25,23 @@ pub fn relative(secs: u64) -> String {
     let age = Local::now().timestamp() - i64::try_from(secs).unwrap_or(i64::MAX);
     let time = local(secs);
     match (age, days_ago(secs)) {
-        (..60, _) => "刚刚".into(),
-        (60..3600, _) => format!("{} 分钟前", age / 60),
+        (..60, _) => crate::tr!("storage.now").into(),
+        (60..3600, _) => crate::trf!("storage.minutes_ago", age / 60),
         (_, ..=0) => time.format("%H:%M").to_string(),
-        (_, 1) => format!("昨天 {}", time.format("%H:%M")),
+        (_, 1) => crate::trf!("storage.yesterday_at", time.format("%H:%M")),
         (_, 2..=6) => {
-            const WEEK: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+            let week = [
+                crate::tr!("storage.monday"),
+                crate::tr!("storage.tuesday"),
+                crate::tr!("storage.wednesday"),
+                crate::tr!("storage.thursday"),
+                crate::tr!("storage.friday"),
+                crate::tr!("storage.saturday"),
+                crate::tr!("storage.sunday"),
+            ];
             format!(
                 "{} {}",
-                WEEK[time.weekday().num_days_from_monday() as usize],
+                week[time.weekday().num_days_from_monday() as usize],
                 time.format("%H:%M")
             )
         }
@@ -46,20 +54,20 @@ pub fn relative(secs: u64) -> String {
 pub fn ago(secs: u64) -> String {
     let age = super::now().saturating_sub(secs);
     match age {
-        0..60 => "刚刚".into(),
-        60..3600 => format!("{} 分钟前", age / 60),
-        3600..86400 => format!("{} 小时前", age / 3600),
-        _ => format!("{} 天前", age / 86400),
+        0..60 => crate::tr!("storage.now").into(),
+        60..3600 => crate::trf!("storage.minutes_ago", age / 60),
+        3600..86400 => crate::trf!("storage.hours_ago", age / 3600),
+        _ => crate::trf!("storage.days_ago", age / 86400),
     }
 }
 
 /// The group a list puts a session under.
 pub fn group(secs: u64) -> &'static str {
     match days_ago(secs) {
-        ..=0 => "今天",
-        1 => "昨天",
-        2..=6 => "最近 7 天",
-        _ => "更早",
+        ..=0 => crate::tr!("storage.today"),
+        1 => crate::tr!("storage.yesterday"),
+        2..=6 => crate::tr!("storage.week"),
+        _ => crate::tr!("storage.earlier"),
     }
 }
 

@@ -546,7 +546,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(workspace.diff().unwrap().contains("Binary file"));
+        assert!(workspace.diff().unwrap().contains("二进制文件"));
         assert!(workspace.fingerprint().unwrap().is_some());
         workspace.undo().unwrap();
         assert_eq!(std::fs::read(root.path().join("old.png")).unwrap(), first);

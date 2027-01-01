@@ -17,7 +17,8 @@ const MAX_MESSAGES: usize = 256;
 const MAX_SUGGESTIONS: usize = 16;
 const MAX_INPUT_BYTES: usize = 16 * 1024;
 const MAX_RECORDS: usize = 128;
-const RECOMMENDATION: &str = "检查失败原因和输入，再调整操作；不要直接重复相同调用。";
+const RECOMMENDATION: &str = "adjust_before_retry";
+const LEGACY_RECOMMENDATION: &str = "检查失败原因和输入，再调整操作；不要直接重复相同调用。";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +166,15 @@ struct Records {
     suggestions: Vec<Suggestion>,
 }
 
+impl Records {
+    fn for_display(mut self) -> Vec<Suggestion> {
+        for item in &mut self.suggestions {
+            item.recommendation = crate::tr!("storage.recommendation").into();
+        }
+        self.suggestions
+    }
+}
+
 pub struct SuggestionStore {
     dir: PathBuf,
     session: String,
@@ -173,7 +183,7 @@ pub struct SuggestionStore {
 fn reject_link(path: &Path) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            Err(Error::Tool("suggestion path is a symbolic link".into()))
+            Err(Error::Tool(crate::tr!("storage.suggestion_link").into()))
         }
         Ok(_) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -184,15 +194,13 @@ fn reject_link(path: &Path) -> Result<()> {
 impl SuggestionStore {
     pub fn open(data: &Path, session: &str) -> Result<Self> {
         if !crate::session::valid_id(session) {
-            return Err(Error::Tool("invalid suggestion session".into()));
+            return Err(Error::Tool(crate::tr!("storage.suggestion_session").into()));
         }
         let data = data.canonicalize()?;
         let dir = data.join("suggestions");
         reject_link(&dir)?;
         if dir.try_exists()? && dir.canonicalize()? != dir {
-            return Err(Error::Tool(
-                "suggestion directory escaped data directory".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.suggestion_dir").into()));
         }
         Ok(Self {
             dir,
@@ -208,14 +216,12 @@ impl SuggestionStore {
         reject_link(&self.dir)?;
         std::fs::create_dir_all(&self.dir)?;
         if self.dir.canonicalize()? != self.dir {
-            return Err(Error::Tool(
-                "suggestion directory escaped data directory".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.suggestion_dir").into()));
         }
         let path = self.dir.join(format!("{}.lock", self.session));
         reject_link(&path)?;
         crate::persist::try_lock(&path, std::time::Duration::ZERO, |error| {
-            Error::Tool(format!("suggestion store is busy: {error}"))
+            Error::Tool(crate::trf!("storage.suggestion_busy"))
         })
     }
 
@@ -249,7 +255,10 @@ impl SuggestionStore {
                         .any(|evidence| evidence.call_message >= evidence.result_message)
                     || item.id != suggestion_id(item)
                     || !ids.insert(item.id.clone())
-                    || item.recommendation != RECOMMENDATION
+                    || !matches!(
+                        item.recommendation.as_str(),
+                        RECOMMENDATION | LEGACY_RECOMMENDATION
+                    )
                     || item
                         .history
                         .iter()
@@ -268,7 +277,7 @@ impl SuggestionStore {
                     }
             })
         {
-            return Err(Error::Tool("suggestion data changed or is invalid".into()));
+            return Err(Error::Tool(crate::tr!("storage.suggestion_invalid").into()));
         }
         Ok(records)
     }
@@ -278,12 +287,14 @@ impl SuggestionStore {
             return Ok(Vec::new());
         }
         let _lock = self.lock()?;
-        Ok(self.read()?.suggestions)
+        Ok(self.read()?.for_display())
     }
 
     pub fn generate(&self, session: &Session) -> Result<Vec<Suggestion>> {
         if session.id != self.session {
-            return Err(Error::Tool("suggestion session mismatch".into()));
+            return Err(Error::Tool(
+                crate::tr!("storage.suggestion_mismatch").into(),
+            ));
         }
         let proposed = analyze(session);
         let _lock = self.lock()?;
@@ -296,7 +307,7 @@ impl SuggestionStore {
                 .any(|item| item.id == candidate.id)
             {
                 if records.suggestions.len() == MAX_RECORDS {
-                    return Err(Error::Tool("suggestion store is full".into()));
+                    return Err(Error::Tool(crate::tr!("storage.suggestion_full").into()));
                 }
                 records.suggestions.push(candidate);
                 changed = true;
@@ -305,7 +316,7 @@ impl SuggestionStore {
         if changed {
             atomic_json(&self.path(), &records)?;
         }
-        Ok(records.suggestions)
+        Ok(records.for_display())
     }
 
     pub fn decide(
@@ -325,7 +336,9 @@ impl SuggestionStore {
         ) || reason.len() > 512
             || (next == SuggestionState::Revoked && reason.trim().is_empty())
         {
-            return Err(Error::Tool("invalid suggestion decision".into()));
+            return Err(Error::Tool(
+                crate::tr!("storage.suggestion_decision").into(),
+            ));
         }
         if session.id != self.session
             || (next == SuggestionState::Accepted
@@ -334,7 +347,7 @@ impl SuggestionStore {
                     .any(|suggestion| suggestion.id == id))
         {
             return Err(Error::Tool(
-                "suggestion evidence changed; review it again".into(),
+                crate::tr!("storage.suggestion_evidence").into(),
             ));
         }
         let _lock = self.lock()?;
@@ -343,11 +356,9 @@ impl SuggestionStore {
             .suggestions
             .iter_mut()
             .find(|item| item.id == id)
-            .ok_or_else(|| Error::Tool("suggestion not found".into()))?;
+            .ok_or_else(|| Error::Tool(crate::tr!("storage.suggestion_missing").into()))?;
         if suggestion.state != expected {
-            return Err(Error::Tool(
-                "suggestion state changed; review it again".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.suggestion_state").into()));
         }
         suggestion.state = next;
         suggestion.history.push(Decision {
@@ -355,7 +366,8 @@ impl SuggestionStore {
             at: crate::session::now(),
             reason: reason.into(),
         });
-        let result = suggestion.clone();
+        let mut result = suggestion.clone();
+        result.recommendation = crate::tr!("storage.recommendation").into();
         atomic_json(&self.path(), &records)?;
         Ok(result)
     }
@@ -568,6 +580,13 @@ mod tests {
             .join("suggestions")
             .join(format!("{}.json", session.id));
         let mut records: serde_json::Value = read_json(&path).unwrap();
+        assert_eq!(records["suggestions"][0]["recommendation"], RECOMMENDATION);
+        records["suggestions"][0]["recommendation"] = LEGACY_RECOMMENDATION.into();
+        atomic_json(&path, &records).unwrap();
+        assert_eq!(
+            store.list().unwrap()[0].recommendation,
+            crate::tr!("storage.recommendation")
+        );
         records["suggestions"][0]["recommendation"] = "silently execute a command".into();
         atomic_json(&path, &records).unwrap();
         assert!(store.list().is_err());

@@ -35,14 +35,6 @@ pub const PREFERENCES_FILE: &str = "preferences.md";
 pub const MAX_PREFERENCES: usize = 20;
 pub const MAX_PREFERENCE_CHARS: usize = 200;
 
-const HEADER: &str = "# 项目规则\n\n\
-cove 在这个项目里记下的规则：你纠正过的做法，或者反复出现过的问题。\
-每条以 `- ` 开头，可以直接编辑或删除。cove 每个任务都会遵守，提交前审查也会按它检查。\n\n";
-
-const PREFERENCES_HEADER: &str = "# 全局偏好\n\n\
-你希望 cove 在所有项目里都遵守的做事方式。每条以 `- ` 开头，可以直接编辑或删除。\
-项目规则、项目说明和你当前的要求优先于这里。\n\n";
-
 /// Which of the two files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -53,8 +45,8 @@ pub enum Kind {
 impl Kind {
     fn header(self) -> &'static str {
         match self {
-            Self::Project => HEADER,
-            Self::Preferences => PREFERENCES_HEADER,
+            Self::Project => crate::tr!("storage.rules_header"),
+            Self::Preferences => crate::tr!("storage.preferences_header"),
         }
     }
 
@@ -75,8 +67,8 @@ impl Kind {
     /// What one rule is called in messages.
     pub fn name(self) -> &'static str {
         match self {
-            Self::Project => "项目规则",
-            Self::Preferences => "全局偏好",
+            Self::Project => crate::tr!("storage.project_rules"),
+            Self::Preferences => crate::tr!("storage.preferences"),
         }
     }
 
@@ -246,15 +238,19 @@ impl RulesFile {
         let rule = crate::text::one_line(undated(rule));
         let name = self.kind.name();
         if rule.is_empty() {
-            return Err(Error::Tool(format!("{name}不能为空")));
+            return Err(Error::Tool(if notify {
+                "A learned rule cannot be empty".into()
+            } else {
+                crate::trf!("storage.rule_empty")
+            }));
         }
         crate::memory::store::screen(&rule)?;
         let max = self.kind.max_chars();
         let rule = match self.kind {
             Kind::Project => crate::text::clip_chars(&rule, max),
             Kind::Preferences if rule.chars().count() > max => {
-                return Err(Error::Tool(format!(
-                    "一条{name}最多 {max} 字，这条有 {} 字；请写短一些",
+                return Err(Error::Tool(crate::trf!(
+                    "storage.rule_long",
                     rule.chars().count()
                 )));
             }
@@ -268,8 +264,13 @@ impl RulesFile {
             }
             let limit = self.kind.max_rules();
             if rules.len() >= limit {
-                return Err(Error::Tool(format!(
-                    "{name}已有 {limit} 条；先用 {} 删掉过时的，或手动整理 {}",
+                if notify {
+                    return Err(Error::Tool(format!(
+                        "The limit of {limit} rules has been reached. The user must remove obsolete rules before more can be added."
+                    )));
+                }
+                return Err(Error::Tool(crate::trf!(
+                    "storage.rule_limit",
                     self.kind.remove_command(),
                     crate::paths::display(&self.path)
                 )));
@@ -289,8 +290,8 @@ impl RulesFile {
         crate::persist::with_lock(&self.path, || {
             let mut rules = Self::read(&self.path)?;
             if number == 0 || number > rules.len() {
-                return Err(Error::Tool(format!(
-                    "没有第 {number} 条{}；/rules 列出全部",
+                return Err(Error::Tool(crate::trf!(
+                    "storage.rule_number",
                     self.kind.name()
                 )));
             }
@@ -332,9 +333,7 @@ pub fn promote(project: &RulesFile, preferences: &RulesFile, number: usize) -> R
     crate::persist::with_lock(&project.path, || {
         let rules = RulesFile::read(&project.path)?;
         if number == 0 || number > rules.len() {
-            return Err(Error::Tool(format!(
-                "没有第 {number} 条项目规则；/rules 列出全部"
-            )));
+            return Err(Error::Tool(crate::trf!("storage.project_rule_number")));
         }
         let rule = rules[number - 1].clone();
         preferences.add_by_user(&rule)?;

@@ -123,7 +123,10 @@ impl Titler {
                     Ok(title) => title,
                     Err(err) => {
                         if let Ok(mut last) = last.lock() {
-                            *last = Some(format!("{} 补标题失败：{err}", &id[..id.len().min(8)]));
+                            *last = Some(crate::trf!(
+                                "storage.backfill_failed",
+                                &id[..id.len().min(8)]
+                            ));
                         }
                         continue;
                     }
@@ -150,7 +153,7 @@ impl Titler {
                 .unwrap_or(false);
                 if saved {
                     if let Ok(mut last) = last.lock() {
-                        *last = Some(format!("{} 补标题：{title}", &id[..id.len().min(8)]));
+                        *last = Some(crate::trf!("storage.backfill", &id[..id.len().min(8)]));
                     }
                     let listener = listener.lock().ok().and_then(|slot| slot.clone());
                     if let Some(listener) = listener {
@@ -176,16 +179,16 @@ impl Titler {
 
     pub fn status(&self) -> String {
         let mode = match &self.disabled {
-            Some(reason) => format!("关闭（{reason}）"),
-            None => "开启（第 1、2、3 轮后各一次，之后每 5 轮；限时 30 秒）".into(),
+            Some(reason) => crate::trf!("storage.off"),
+            None => crate::tr!("storage.title_mode").into(),
         };
         let last = self
             .last
             .lock()
             .ok()
             .and_then(|last| last.clone())
-            .unwrap_or_else(|| "本进程中还没有".into());
-        format!("会话标题：{mode}\n上次生成：{last}\n")
+            .unwrap_or_else(|| crate::tr!("storage.not_yet").into());
+        crate::trf!("storage.titles")
     }
 
     /// Lets running generations finish (bounded).
@@ -269,7 +272,7 @@ async fn generate(
     .map_err(|err| err.to_string())?;
     // A cut-off reply is no title.
     let text = require_text(&response).map_err(|why| why.to_string())?;
-    clean(&text).ok_or_else(|| "empty reply".into())
+    clean(&text).ok_or_else(|| crate::tr!("storage.empty_reply").into())
 }
 
 impl TurnHook for Titler {
@@ -296,8 +299,8 @@ impl TurnHook for Titler {
             self.work.spawn(async move {
                 let outcome = generate(provider, prompt, cancel).await;
                 let note = match &outcome {
-                    Ok(title) => format!("{} 第 {turns} 轮后：{title}", &id[..id.len().min(8)]),
-                    Err(err) => format!("{} 第 {turns} 轮后失败：{err}", &id[..id.len().min(8)]),
+                    Ok(title) => crate::trf!("storage.title_success", &id[..id.len().min(8)]),
+                    Err(err) => crate::trf!("storage.title_error", &id[..id.len().min(8)]),
                 };
                 if let Ok(mut last) = last.lock() {
                     *last = Some(note);

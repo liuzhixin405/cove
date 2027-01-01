@@ -1015,7 +1015,7 @@ impl CheckRun {
                 | Error::Uncertain(_)),
             ) => Err(err),
             Err(err) => Ok(ToolOutput {
-                content: format!("check could not run: {err}"),
+                content: format!("check could not run: {}", crate::tools::model_error(&err)),
                 failed: true,
                 ..Default::default()
             }),

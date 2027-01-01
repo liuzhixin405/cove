@@ -54,42 +54,36 @@ pub fn render(
     now: u64,
 ) -> String {
     let usage = Usage::of(entries);
-    let mut text = format!("{scope}记忆：{}\n", usage.summary());
+    let mut text = crate::trf!("storage.memory", usage.summary());
     if entries.is_empty() {
-        text.push_str("没有记忆条目。\n");
+        text.push_str(crate::tr!("storage.empty_memory"));
         return text;
     }
     let listed = candidates(entries, injected, LISTED);
-    text.push_str(&format!(
-        "最久没有用到的 {} 条（按最近一次注入任务的时间，没有注入记录的按最后更新时间）：\n",
-        listed.len()
-    ));
+    text.push_str(&crate::trf!("storage.oldest", listed.len()));
     for candidate in &listed {
         let entry = candidate.entry;
         let when = match candidate.injected {
-            Some(at) => format!("{} 天前注入", now.saturating_sub(at) / 86_400),
-            None => format!(
-                "台账里没有注入记录，最后更新于 {}",
+            Some(at) => crate::trf!("storage.injected", now.saturating_sub(at) / 86_400),
+            None => crate::trf!(
+                "storage.not_injected",
                 crate::session::time::stamp(entry.updated)
             ),
         };
-        text.push_str(&format!(
-            "  {}  {}  ({} 字节，{when})\n",
+        text.push_str(&crate::trf!(
+            "storage.memory_row",
             crate::text::head(&entry.id, 8),
             crate::text::clip_width(&crate::text::visible_row(&entry.title), 60),
             entry.content.len()
         ));
     }
     let freed: usize = listed.iter().map(|c| c.entry.content.len()).sum();
-    text.push_str(&format!(
-        "全部删除可腾出 {} KiB。{}\n删除一条：/config memory remove <id>；删前可用 /config memory source <id> 查看出处。\n",
+    text.push_str(&crate::trf!(
+        "storage.memory_remove",
         freed / 1024,
         match ledger_since {
-            Some(since) => format!(
-                "注入记录从 {} 开始，之前的注入不计。",
-                crate::session::time::stamp(since)
-            ),
-            None => "还没有任务台账，暂按最后更新时间排序。".into(),
+            Some(since) => crate::trf!("storage.ledger_start", crate::session::time::stamp(since)),
+            None => crate::tr!("storage.no_ledger").into(),
         }
     ));
     text

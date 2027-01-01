@@ -349,14 +349,14 @@ impl Preferences {
                 .unwrap_or(false),
             None => false,
         };
-        let mut text = format!(
-            "已记成全局偏好（{}），所有项目都会遵守",
+        let mut text = crate::trf!(
+            "storage.preference_saved",
             crate::paths::display(self.file.path())
         );
         if removed {
-            text.push_str("；项目规则里的同一条已删掉");
+            text.push_str(crate::tr!("storage.removed_rule"));
         }
-        text.push_str("。/rules 查看或删除。\n");
+        text.push_str(crate::tr!("storage.view_rules"));
         Ok(text)
     }
 
@@ -396,13 +396,13 @@ pub fn question(candidate: &Candidate, here: &str) -> String {
     let from = if candidate.project.is_empty() || candidate.project == here {
         String::new()
     } else {
-        format!(
-            "（在 {} 里说的）",
+        crate::trf!(
+            "storage.preference_source",
             crate::text::visible_row(&candidate.project)
         )
     };
-    format!(
-        "[偏好] 这条要求看起来不只适用于这个项目{from}：\n  {}\n在所有项目里都这样做吗？ y 记成全局偏好 · n 只留在本项目 · 回车 以后再说 [y/n]",
+    crate::trf!(
+        "storage.preference_prompt",
         crate::text::visible_row(&candidate.text)
     )
 }
@@ -432,11 +432,7 @@ pub fn answer(text: &str) -> Reply {
 
 /// The line `-p` prints at exit when it queued proposals.
 pub fn unattended_notice(queued: usize) -> Option<String> {
-    (queued > 0).then(|| {
-        format!(
-            "[偏好] 有 {queued} 条候选等待确认，下次交互运行 cove 时会询问；或用 /rules pending 查看\n"
-        )
-    })
+    (queued > 0).then(|| crate::trf!("storage.pending"))
 }
 
 /// Names that tie a text to the project at `cwd`: the directory names of `cwd` and its
@@ -536,7 +532,7 @@ pub fn migrate_language(
             .map_err(|err| crate::persist::io_context("create", &backup, err))?;
         crate::persist::write_atomic(&backup.join(format!("{}.json", entry.id)), &original, true)?;
         if let Err(err) = preferences.add_by_user(&text) {
-            kept.push(format!("{}（{err}）", entry.title));
+            kept.push(crate::trf!("storage.kept", entry.title));
             continue;
         }
         memory.remove(Scope::Global, &entry.id)?;
@@ -561,16 +557,16 @@ pub fn migrate_language(
     crate::persist::write_atomic(&marker, record.as_bytes(), false)?;
     let mut notice = String::new();
     if !moved.is_empty() {
-        notice.push_str(&format!(
-            "[偏好] 已把全局记忆里的语言偏好（{}）移到全局偏好 {}，原条目备份在 {}；/rules 查看。\n",
+        notice.push_str(&crate::trf!(
+            "storage.migrated",
             crate::text::visible_row(&moved.join("、")),
             crate::paths::display(preferences.path()),
             crate::paths::display(&backup)
         ));
     }
     if !kept.is_empty() {
-        notice.push_str(&format!(
-            "[偏好] 全局记忆 {} 太长或写不进全局偏好，没有移动；需要时用 /rules add global <文字> 自己写一条。\n",
+        notice.push_str(&crate::trf!(
+            "storage.migration_skipped",
             crate::text::visible_row(&kept.join("、"))
         ));
     }

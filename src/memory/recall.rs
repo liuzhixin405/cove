@@ -387,7 +387,7 @@ fn query(session: &Session) -> String {
         .map(|turn| turn.input.trim())
         .find(|input| *input != request)
         .unwrap_or_default();
-    format!("{} {previous} {request}", session.display_title())
+    format!("{} {previous} {request}", session.model_title())
 }
 
 fn entry_block(scope: Scope, entry: &Entry, limit: usize) -> String {

@@ -484,6 +484,32 @@ fn failed(content: String) -> ToolOutput {
     }
 }
 
+/// `Error`'s Display implementation is for the UI, not the next model request.
+pub(crate) fn model_error(err: &Error) -> String {
+    match err {
+        Error::InputClosed => "Input closed".into(),
+        Error::Cancelled => "Cancelled".into(),
+        Error::Limit(detail) => format!("Limit reached: {detail}"),
+        Error::Stopped(stopped) => match stopped.stop {
+            crate::engine::agent::Stop::Limit(_) => "Model call limit reached".into(),
+            crate::engine::agent::Stop::Stalled(_) => "Stopped for lack of progress".into(),
+        },
+        Error::Verification { .. } => "Automatic verification failed".into(),
+        Error::Approval(detail) => format!("Approval required: {detail}"),
+        Error::Denied(detail) => format!("Denied: {detail}"),
+        Error::Unattended(detail) => format!("No terminal for approval: {detail}"),
+        Error::Provider(_) if crate::model::provider::refused(err) => {
+            "The model refused the request (stop_reason=refusal)".into()
+        }
+        Error::Provider(detail) => format!("Model service: {detail}"),
+        Error::ConsumerClosed => "Event receiver disconnected".into(),
+        Error::Workspace(detail) => format!("Workspace: {detail}"),
+        Error::Uncertain(detail) => format!("Uncertain side effects: {detail}"),
+        Error::Tool(detail) | Error::Session(detail) => detail.clone(),
+        Error::Io(_) | Error::Json(_) => err.to_string(),
+    }
+}
+
 impl LocalTools {
     pub fn new(root: PathBuf, authorizer: Arc<dyn Authorizer>) -> Result<Self> {
         let root = root.canonicalize()?;

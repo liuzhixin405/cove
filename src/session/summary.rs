@@ -134,26 +134,35 @@ impl Store {
 /// `--list-sessions`).
 pub fn history_lines(sessions: &[SessionSummary], current: Option<&str>, show_cwd: bool) -> String {
     let mut out = String::new();
+    let states = [
+        crate::tr!("storage.interrupted"),
+        crate::tr!("storage.unfinished"),
+        crate::tr!("storage.completed"),
+    ];
+    let width = states
+        .iter()
+        .map(|s| crate::text::width(s))
+        .max()
+        .unwrap_or(0);
     for (index, session) in sessions.iter().enumerate() {
         let state = if session.interrupted {
-            "已中断"
+            states[0]
         } else if session.unfinished {
-            "未完成"
+            states[1]
         } else {
-            "已完成"
+            states[2]
         };
-        out.push_str(&format!(
-            "{:>3}. {}  {}{} {:>3} 轮  {}  [{}]{}{}\n",
+        out.push_str(&crate::trf!(
+            "storage.history",
             index + 1,
             time::stamp(session.updated),
             state,
-            // CJK characters take two columns; pad to the widest state word.
-            " ".repeat(6 - 2 * state.chars().count()),
+            " ".repeat(width - crate::text::width(state)),
             session.turns.len(),
             session.title,
             &session.id[..session.id.len().min(8)],
             if Some(session.id.as_str()) == current {
-                " (current)"
+                crate::tr!("storage.current")
             } else {
                 ""
             },
@@ -165,7 +174,7 @@ pub fn history_lines(sessions: &[SessionSummary], current: Option<&str>, show_cw
         ));
     }
     if out.is_empty() {
-        out.push_str("没有保存的会话。\n");
+        out.push_str(crate::tr!("storage.empty_history"));
     }
     out
 }

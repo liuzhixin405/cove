@@ -175,38 +175,38 @@ impl Watch {
             tree.cpu.saturating_sub(self.active.1)
         });
         let mut text = format!(
-            "已运行 {}，最近 {} 没有任何活动，已中止：没有输出，整个进程树的 CPU 时间只增加了 {:.2}s，没有读写，没有进程启动或退出。\n",
+            "Stopped after running for {} with no activity for the last {}: no output, only {:.2}s of CPU time across the process tree, no reads or writes, and no processes started or exited.\n",
             clock(now.duration_since(started)),
             clock(self.quiet_for(now)),
             cpu.as_secs_f64()
         );
         match self.output {
             Some(at) => text.push_str(&format!(
-                "最后一次输出在 {} 前。\n",
+                "Last output {} ago.\n",
                 clock(now.duration_since(at))
             )),
-            None => text.push_str("启动以来没有新的输出。\n"),
+            None => text.push_str("No output since launch.\n"),
         }
         if !processes.is_empty() {
             let list: Vec<String> = processes
                 .iter()
                 .take(8)
                 .map(|(pid, name, cpu)| {
-                    format!("{name}（pid {pid}，CPU 共 {:.1}s）", cpu.as_secs_f64())
+                    format!("{name} (pid {pid}, total CPU {:.1}s)", cpu.as_secs_f64())
                 })
                 .collect();
             let more = processes.len().saturating_sub(8);
             text.push_str(&format!(
-                "仍在运行：{}{}。\n",
-                list.join("、"),
+                "Still running: {}{}.\n",
+                list.join(", "),
                 if more > 0 {
-                    format!(" 等 {} 个进程", processes.len())
+                    format!(" ({} processes total)", processes.len())
                 } else {
                     String::new()
                 }
             ));
         }
-        text.push_str("可能原因：在等网络、数据库、容器、锁或输入，或者死锁。");
+        text.push_str("Possible causes: waiting on the network, a database, a container, a lock or input, or a deadlock.");
         if let Some(hint) = stall_hint(script) {
             text.push_str(hint);
         }
@@ -222,13 +222,15 @@ fn stall_hint(script: &str) -> Option<&'static str> {
             .any(|part| part.trim_start().starts_with(tool))
     };
     if has("dotnet test") {
-        Some("dotnet test（VSTest）加 --blame-hang --blame-hang-timeout 2m 可以打印卡住的测试名。")
+        Some(
+            " Add --blame-hang --blame-hang-timeout 2m to dotnet test (VSTest) to identify the stuck test.",
+        )
     } else if has("pytest") || script.contains("-m pytest") {
-        Some("装 pytest-timeout 后加 --timeout=120，可以打印卡住的测试和调用栈。")
+        Some(" Install pytest-timeout and add --timeout=120 to show the stuck test and its stack.")
     } else if has("go test") {
-        Some("go test -timeout 2m 超时时会打印所有 goroutine 的调用栈。")
+        Some(" go test -timeout 2m prints all goroutine stacks on timeout.")
     } else if has("npm test") || has("npx jest") || has("jest") {
-        Some("jest 加 --detectOpenHandles 可以找出没有关闭的句柄。")
+        Some(" Add --detectOpenHandles to jest to find open handles.")
     } else {
         None
     }
@@ -1177,9 +1179,9 @@ async fn run(
                 if let Some((progress, label)) = &limit.status {
                     let state = match quiet {
                         Some(quiet) if quiet >= SAMPLE_EVERY * 2 => {
-                            format!("已 {} 无活动", clock(quiet))
+                            crate::trf!("storage.idle", clock(quiet))
                         }
-                        Some(_) => "活跃".to_owned(),
+                        Some(_) => crate::tr!("storage.active").to_owned(),
                         None => String::new(),
                     };
                     let elapsed = clock(now.duration_since(started));
@@ -1698,13 +1700,13 @@ mod tests {
             &[(2, "testhost.exe".into(), Duration::from_secs(41))],
         );
         assert!(
-            reason.contains("已运行 42s，最近 10s 没有任何活动"),
+            reason.contains("running for 42s with no activity for the last 10s"),
             "{reason}"
         );
         assert!(reason.contains("0.03s"), "{reason}");
-        assert!(reason.contains("最后一次输出在 34s 前"), "{reason}");
+        assert!(reason.contains("Last output 34s ago"), "{reason}");
         assert!(
-            reason.contains("testhost.exe（pid 2，CPU 共 41.0s）"),
+            reason.contains("testhost.exe (pid 2, total CPU 41.0s)"),
             "{reason}"
         );
         assert!(reason.contains("--blame-hang-timeout"), "{reason}");
@@ -1741,7 +1743,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(20), "{reason}");
         assert!(!output.timed_out && output.code.is_none(), "{reason}");
         assert!(
-            reason.contains("没有任何活动") && reason.contains("仍在运行："),
+            reason.contains("with no activity") && reason.contains("Still running:"),
             "{reason}"
         );
         let name = if cfg!(windows) { "powershell" } else { "sleep" };

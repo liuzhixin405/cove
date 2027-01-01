@@ -315,12 +315,10 @@ impl Session {
 
     pub fn validate(&self) -> Result<()> {
         if self.version != 1 || !valid_id(&self.id) {
-            return Err(Error::Session(
-                "unsupported session version or invalid ID".into(),
-            ));
+            return Err(Error::Session(crate::tr!("storage.session_invalid").into()));
         }
         if self.task_id.as_ref().is_some_and(|id| !valid_id(id)) {
-            return Err(Error::Session("invalid task ID".into()));
+            return Err(Error::Session(crate::tr!("storage.task_id").into()));
         }
         if self
             .accounting
@@ -330,7 +328,9 @@ impl Session {
                 !input.is_finite() || !output.is_finite() || input < 0.0 || output < 0.0
             })
         {
-            return Err(Error::Session("invalid stored accounting".into()));
+            return Err(Error::Session(
+                crate::tr!("storage.accounting_invalid").into(),
+            ));
         }
         if self.checkpoints.iter().any(|id| !valid_id(id))
             || self
@@ -338,7 +338,9 @@ impl Session {
                 .as_ref()
                 .is_some_and(|id| !self.checkpoints.contains(id))
         {
-            return Err(Error::Session("invalid checkpoint reference".into()));
+            return Err(Error::Session(
+                crate::tr!("storage.checkpoint_invalid").into(),
+            ));
         }
         let mut ids = std::collections::HashSet::new();
         for call in &self.pending {
@@ -346,7 +348,7 @@ impl Session {
                 || !ids.insert(&call.id)
                 || (call.state == CallState::Finished) != call.result.is_some()
             {
-                return Err(Error::Session("invalid pending tool state".into()));
+                return Err(Error::Session(crate::tr!("storage.pending_invalid").into()));
             }
         }
         let mut open = std::collections::HashMap::new();
@@ -358,9 +360,7 @@ impl Session {
                     .iter()
                     .all(|block| matches!(block, Block::ToolResult { .. } | Block::Image { .. }))
             {
-                return Err(Error::Session(
-                    "tool batch was interrupted by unrelated history".into(),
-                ));
+                return Err(Error::Session(crate::tr!("storage.batch_history").into()));
             }
             for block in &message.blocks {
                 match block {
@@ -372,7 +372,7 @@ impl Session {
                             || !seen.insert(id.clone())
                             || !input.is_object()
                         {
-                            return Err(Error::Session("invalid tool call in history".into()));
+                            return Err(Error::Session(crate::tr!("storage.history_call").into()));
                         }
                         open.insert(id.clone(), (name, input));
                     }
@@ -380,7 +380,7 @@ impl Session {
                         if message.role != crate::domain::Role::User
                             || open.remove(id).is_none() =>
                     {
-                        return Err(Error::Session("orphan tool result in history".into()));
+                        return Err(Error::Session(crate::tr!("storage.history_result").into()));
                     }
                     _ => {}
                 }
@@ -399,7 +399,7 @@ impl Session {
             })
         {
             return Err(Error::Session(
-                "pending tool journal does not match conversation".into(),
+                crate::tr!("storage.journal_mismatch").into(),
             ));
         }
         Ok(())
@@ -414,7 +414,9 @@ impl Session {
             .iter()
             .any(|call| call.state != CallState::Finished || call.result.is_none())
         {
-            return Err(Error::Session("tool batch is not finished".into()));
+            return Err(Error::Session(
+                crate::tr!("storage.batch_unfinished").into(),
+            ));
         }
         // Images follow every tool result: providers require the results first.
         let mut images = Vec::new();
@@ -508,22 +510,18 @@ impl Store {
 
     fn path(&self, directory: &str, id: &str) -> Result<PathBuf> {
         if !valid_id(id) {
-            return Err(Error::Session(
-                "invalid ID (expected 32 hexadecimal characters)".into(),
-            ));
+            return Err(Error::Session(crate::tr!("storage.id_invalid").into()));
         }
         Ok(self.root.join(directory).join(format!("{id}.json")))
     }
 
     pub fn acquire(&self, id: &str) -> Result<Lease> {
         if !valid_id(id) {
-            return Err(Error::Session("invalid session ID".into()));
+            return Err(Error::Session(crate::tr!("storage.session_id").into()));
         }
         let lock = self.root.join("locks").join(format!("{id}.lock"));
         let file = crate::persist::try_lock(&lock, std::time::Duration::ZERO, |err| {
-            Error::Session(format!(
-                "这个会话正被另一个 cove 窗口使用（或无法加锁：{err}）；请关闭那个窗口，或输入 /new 开启新会话"
-            ))
+            Error::Session(crate::trf!("storage.session_busy"))
         })?;
         Ok(Lease { _file: file })
     }
@@ -536,9 +534,7 @@ impl Store {
             .join("locks")
             .join(format!("workspace-{key}.lock"));
         let file = crate::persist::try_lock(&lock, std::time::Duration::ZERO, |err| {
-            Error::Workspace(format!(
-                "另一个 cove 进程（同一数据目录）正在使用这个项目目录（{err}）；请关闭那个窗口后重试（或在那个窗口里继续工作）"
-            ))
+            Error::Workspace(crate::trf!("storage.project_busy"))
         })?;
         Ok(Lease { _file: file })
     }
@@ -552,12 +548,14 @@ impl Store {
             journal::load(&self.path("sessions", id)?, &self.journal_path(id)?)?;
         session.validate()?;
         if session.id != id {
-            return Err(Error::Session("session ID does not match its file".into()));
+            return Err(Error::Session(
+                crate::tr!("storage.session_mismatch").into(),
+            ));
         }
         for run in &mut session.hook_runs {
             if run.state == crate::extensions::hooks::HookState::Running {
                 run.state = crate::extensions::hooks::HookState::Uncertain;
-                run.outcome = "上次进程在 hook 运行时停止；请检查其效果（不会自动重放），再用 /config hooks resolve 确认".into();
+                run.outcome = crate::tr!("storage.hook_stopped").into();
             }
         }
         if session.state == State::Running
@@ -566,7 +564,7 @@ impl Store {
                 .iter()
                 .any(|call| call.state == CallState::Executing)
         {
-            session.interrupted("上次进程在任务中途停止；继续前请检查结果不确定的工具".into());
+            session.interrupted(crate::tr!("storage.task_stopped").into());
         }
         Ok((session, sequence))
     }
@@ -582,7 +580,7 @@ impl Store {
                 let id = path
                     .file_stem()
                     .and_then(|id| id.to_str())
-                    .ok_or_else(|| Error::Session("invalid session filename".into()))?;
+                    .ok_or_else(|| Error::Session(crate::tr!("storage.session_filename").into()))?;
                 sessions.push(self.load(id)?);
             }
         }
@@ -686,6 +684,14 @@ pub fn title_from(text: &str) -> Option<String> {
 impl Session {
     /// The stored title, else one derived from the first real user message.
     pub fn display_title(&self) -> String {
+        self.title_with_fallback(true)
+    }
+
+    pub(crate) fn model_title(&self) -> String {
+        self.title_with_fallback(false)
+    }
+
+    fn title_with_fallback(&self, ui: bool) -> String {
         if let Some(title) = self.title.as_ref().filter(|title| !title.trim().is_empty()) {
             return title.clone();
         }
@@ -697,11 +703,21 @@ impl Session {
                         .and_then(|reply| reply.lines().find(|line| !line.trim().is_empty()))
                         .map(|line| {
                             let line: String = line.trim().chars().take(TITLE_CHARS - 2).collect();
-                            format!("（{line}）")
+                            if ui {
+                                crate::trf!("storage.title_fallback")
+                            } else {
+                                format!("({line})")
+                            }
                         })
                 })
             })
-            .unwrap_or_else(|| "(untitled)".into())
+            .unwrap_or_else(|| {
+                if ui {
+                    crate::tr!("storage.untitled").into()
+                } else {
+                    "(untitled)".into()
+                }
+            })
     }
 
     pub fn derived_title(&self) -> Option<String> {
@@ -1102,10 +1118,7 @@ pub fn list_sessions(
     let mut out = history_lines(&store.summaries(&scope), None, all);
     let broken = store.list_lenient().1;
     if !broken.is_empty() {
-        out.push_str(&format!(
-            "有 {} 个会话文件无法读取；输入 /resume clean 清理。\n",
-            broken.len()
-        ));
+        out.push_str(&crate::trf!("storage.unreadable_sessions", broken.len()));
     }
     Ok(out)
 }
@@ -1167,9 +1180,12 @@ mod tests {
         let long = "x".repeat(100);
         assert_eq!(title_from(&long).unwrap().chars().count(), TITLE_CHARS);
         let mut session = Session::new(PathBuf::new(), String::new(), String::new(), None);
+        assert_eq!(session.display_title(), "（无标题）");
+        assert_eq!(session.model_title(), "(untitled)");
         session.messages.push(Message::user("continue"));
         session.messages.push(Message::user("重构配置加载"));
         assert_eq!(session.display_title(), "重构配置加载");
+        assert_eq!(session.model_title(), "重构配置加载");
         session.title = Some("stored".into());
         assert_eq!(session.display_title(), "stored");
     }

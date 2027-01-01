@@ -162,23 +162,23 @@ async fn merge_with(
         (Some(current), Some(ours)) => (current, ours),
         (None, _) => {
             return Ok(conflict(format!(
-                "{shown}：主工作区里已删除，子任务却修改了它"
+                "{shown}: deleted in the main workspace but modified by the subtask"
             )));
         }
         (_, None) => {
             return Ok(conflict(format!(
-                "{shown}：子任务删除了它，主工作区里却已修改"
+                "{shown}: deleted by the subtask but modified in the main workspace"
             )));
         }
     };
     let Some(base) = base else {
         return Ok(conflict(format!(
-            "{shown}：主工作区和子任务都新建了这个文件，内容不同"
+            "{shown}: both sides created the file with different content"
         )));
     };
     if [base, current, ours].iter().any(|bytes| binary(bytes)) {
         return Ok(conflict(format!(
-            "{shown}：二进制文件，主工作区和子任务都改了它，不能逐行合并"
+            "{shown}: both sides modified this binary file; line merging is not possible"
         )));
     }
     let mut notes = Vec::new();
@@ -186,7 +186,7 @@ async fn merge_with(
     let mut marked = None;
     let mut reported = None;
     if mixed {
-        notes.push("三方的编码不一致（UTF-8 和 GBK 混用），不做逐行合并".into());
+        notes.push("encodings differ (UTF-8 and GBK); skipping line merge".into());
     } else if tools.git {
         match git_merge(base, current, ours, cancel).await {
             Ok((0, merged)) => {
@@ -201,12 +201,12 @@ async fn merge_with(
             }
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(err) => notes.push(format!(
-                "git merge-file 不可用，跳过行级合并（{}）",
-                crate::text::short(&err.to_string(), 200)
+                "git merge-file unavailable; skipping line merge ({})",
+                crate::text::short(&crate::tools::model_error(&err), 200)
             )),
         }
     } else {
-        notes.push("没有 git，跳过行级合并".into());
+        notes.push("git unavailable; skipping line merge".into());
     }
     // Anchor replay only where the line merge could not settle the file, and only when the
     // replayed change is exactly the layer's own change (see `replay_checked`).
@@ -222,7 +222,7 @@ async fn merge_with(
         }
     }
     if mixed {
-        return Ok(conflict(format!("{shown}：{}", notes.join("；"))));
+        return Ok(conflict(format!("{shown}: {}", notes.join("; "))));
     }
     if let Some(program) = &tools.mergiraf
         && [base, current, ours]
@@ -237,21 +237,21 @@ async fn merge_with(
                     strategy: Strategy::Structured,
                 });
             }
-            Ok(None) => notes.push("mergiraf 结构化合并也有冲突".into()),
+            Ok(None) => notes.push("mergiraf structural merge also found conflicts".into()),
             Err(Error::Cancelled) => return Err(Error::Cancelled),
             Err(err) => notes.push(format!(
-                "mergiraf 失败（{}）",
-                crate::text::short(&err.to_string(), 200)
+                "mergiraf failed ({})",
+                crate::text::short(&crate::tools::model_error(&err), 200)
             )),
         }
     }
     let hunks = conflicting_hunks(base, current, ours);
     let regions = regions(&hunks);
-    let mut reason = format!("{shown}：");
+    let mut reason = format!("{shown}: ");
     if let Some(count) = reported {
-        reason.push_str(&format!("行级合并有 {count} 处冲突"));
+        reason.push_str(&format!("line merge conflicts: {count}"));
     } else {
-        reason.push_str("主工作区和子任务都改了这个文件");
+        reason.push_str("both the main workspace and the subtask changed this file");
     }
     if !hunks.is_empty() {
         let described: Vec<String> = hunks
@@ -259,13 +259,13 @@ async fn merge_with(
             .take(DESCRIBED)
             .map(|hunk| describe(hunk, current, ours))
             .collect();
-        reason.push_str(&format!("：{}", described.join("；")));
+        reason.push_str(&format!(": {}", described.join("; ")));
         if hunks.len() > DESCRIBED {
-            reason.push_str(&format!("；另有 {} 处", hunks.len() - DESCRIBED));
+            reason.push_str(&format!("; {} more", hunks.len() - DESCRIBED));
         }
     }
     if !notes.is_empty() {
-        reason.push_str(&format!("。{}", notes.join("；")));
+        reason.push_str(&format!(". {}", notes.join("; ")));
     }
     Ok(FileMerge::Conflict(Conflict {
         reason,
@@ -306,8 +306,7 @@ fn replay(
     let decoded = text_encoding::decode_editable(bytes, &shown)?;
     let mut text = decoded.text;
     for (index, intent) in intents.iter().enumerate() {
-        let step =
-            |err: String| format!("第 {} 条编辑：{}", index + 1, crate::text::short(&err, 200));
+        let step = |err: String| format!("edit {}: {}", index + 1, crate::text::short(&err, 200));
         if intent.old.is_empty() {
             return Err(step("old is empty".into()));
         }
@@ -330,7 +329,7 @@ fn replay(
     match decoded.legacy {
         Some(legacy) => legacy
             .encode(&text)
-            .map_err(|err| format!("写回 {}：{err}", legacy.name())),
+            .map_err(|err| format!("writing back as {}: {err}", legacy.name())),
         None => Ok(text.into_bytes()),
     }
 }
@@ -351,10 +350,14 @@ fn replay_checked(
 ) -> std::result::Result<Vec<u8>, String> {
     match replay(path, base, intents) {
         Ok(replayed) if replayed == ours => {}
-        Ok(_) => return Err("编辑记录重放到基线上得不到子任务的结果，未做锚点重放".into()),
-        Err(err) => return Err(format!("编辑记录在基线上重放失败（{err}）")),
+        Ok(_) => return Err(
+            "replay on the baseline did not reproduce the subtask result; skipped anchor replay"
+                .into(),
+        ),
+        Err(err) => return Err(format!("replay on the baseline failed ({err})")),
     }
-    let merged = replay(path, current, intents).map_err(|err| format!("锚点重放失败（{err}）"))?;
+    let merged =
+        replay(path, current, intents).map_err(|err| format!("anchor replay failed ({err})"))?;
     // Both ways round: the result is the layer's change on `current` and the change
     // already in `current` on the layer's result.
     match (
@@ -363,7 +366,7 @@ fn replay_checked(
     ) {
         (Some(rebuilt), Some(theirs)) if rebuilt == ours && theirs == current => Ok(merged),
         _ => Err(
-            "锚点重放的结果和子任务自己的改动不一致（改到了主工作区已改过的行，或在同一处重复插入），不采用"
+            "anchor replay result differs from the subtask changes (modified lines already changed in the main workspace or inserted twice at the same location); discarded"
                 .into(),
         ),
     }
@@ -491,17 +494,20 @@ async fn git_merge(
         .raw(cancel)
         .await?;
     if output.timed_out {
-        return Err(Error::Tool(format!("超时（{} 秒）", GIT_TIMEOUT.as_secs())));
+        return Err(Error::Tool(format!(
+            "timed out after {}s",
+            GIT_TIMEOUT.as_secs()
+        )));
     }
     if output.truncated {
-        return Err(Error::Tool("输出超出上限".into()));
+        return Err(Error::Tool("output limit exceeded".into()));
     }
     // The exit code is the number of conflicts (at most 127); negative is an error.
     match output.code {
         Some(code) if (0..=127).contains(&code) => Ok((code as usize, output.stdout)),
         code => Err(Error::Tool(format!(
-            "退出码 {}：{}",
-            code.map_or("无".into(), |code| code.to_string()),
+            "exit code {}: {}",
+            code.map_or("none".into(), |code| code.to_string()),
             crate::text::short(&output.stderr_text(), 200)
         ))),
     }
@@ -617,7 +623,7 @@ async fn mergiraf_merge(
     ));
     if output.timed_out {
         return Err(Error::Tool(format!(
-            "超时（{} 秒）",
+            "timed out after {}s",
             MERGIRAF_TIMEOUT.as_secs()
         )));
     }
@@ -818,24 +824,24 @@ fn decode(bytes: &[u8]) -> String {
 fn describe(hunk: &Hunk, current: &[u8], ours: &[u8]) -> String {
     let side = |bytes: &[u8], (start, end): (usize, usize)| -> String {
         if end == start {
-            return "删除了这里".into();
+            return "deleted this section".into();
         }
         let text: Vec<u8> = lines(bytes)[start..end].concat();
-        format!("改为「{}」", crate::text::short(&decode(&text), 60))
+        format!("changed to “{}”", crate::text::short(&decode(&text), 60))
     };
     let (start, end) = regions(std::slice::from_ref(hunk))[0];
     let lines_text = if end > start {
-        format!("第 {start}-{end} 行")
+        format!("lines {start}-{end}")
     } else {
-        format!("第 {start} 行")
+        format!("line {start}")
     };
     let base_text = if hunk.base.1 > hunk.base.0 {
-        format!("（基线第 {}-{} 行）", hunk.base.0 + 1, hunk.base.1)
+        format!(" (baseline lines {}-{})", hunk.base.0 + 1, hunk.base.1)
     } else {
         String::new()
     };
     format!(
-        "{lines_text}{base_text}主工作区{}，子任务{}",
+        "{lines_text}{base_text}: main workspace {}, subtask {}",
         side(current, hunk.current),
         side(ours, hunk.ours)
     )
@@ -1056,7 +1062,7 @@ mod tests {
             .await,
         );
         assert!(
-            conflict.reason.contains("锚点重放的结果"),
+            conflict.reason.contains("anchor replay result"),
             "{}",
             conflict.reason
         );
@@ -1086,7 +1092,7 @@ mod tests {
             .await,
         );
         assert!(
-            conflict.reason.contains("锚点重放的结果"),
+            conflict.reason.contains("anchor replay result"),
             "{}",
             conflict.reason
         );
@@ -1354,12 +1360,16 @@ mod tests {
             .await,
         );
         assert_eq!(conflict.regions, vec![(6, 6)]);
-        assert!(conflict.reason.contains("1 处冲突"), "{}", conflict.reason);
-        assert!(conflict.reason.contains("第 6 行"), "{}", conflict.reason);
-        assert!(conflict.reason.contains("「200」"), "{}", conflict.reason);
-        assert!(conflict.reason.contains("「22」"), "{}", conflict.reason);
         assert!(
-            conflict.reason.contains("锚点重放失败"),
+            conflict.reason.contains("line merge conflicts: 1"),
+            "{}",
+            conflict.reason
+        );
+        assert!(conflict.reason.contains("line 6"), "{}", conflict.reason);
+        assert!(conflict.reason.contains("“200”"), "{}", conflict.reason);
+        assert!(conflict.reason.contains("“22”"), "{}", conflict.reason);
+        assert!(
+            conflict.reason.contains("anchor replay failed"),
             "{}",
             conflict.reason
         );
@@ -1463,12 +1473,12 @@ mod tests {
         let conflict =
             conflicted(run(&GIT_ONLY, Some(&base), Some(&current), Some(&ours), &[]).await);
         assert!(
-            conflict.reason.contains("「用户的第三行」"),
+            conflict.reason.contains("“用户的第三行”"),
             "{}",
             conflict.reason
         );
         assert!(
-            conflict.reason.contains("「子任务的第三行」"),
+            conflict.reason.contains("“子任务的第三行”"),
             "{}",
             conflict.reason
         );
@@ -1483,7 +1493,7 @@ mod tests {
         let conflict =
             conflicted(run(&GIT_ONLY, Some(base), Some(&current), Some(ours), &[]).await);
         assert!(
-            conflict.reason.contains("编码不一致"),
+            conflict.reason.contains("encodings differ"),
             "{}",
             conflict.reason
         );
@@ -1499,13 +1509,15 @@ mod tests {
         let other = other.as_bytes();
         let deleted_here = conflicted(run(&GIT_ONLY, Some(base), Some(changed), None, &[]).await);
         assert!(
-            deleted_here.reason.contains("子任务删除了它"),
+            deleted_here.reason.contains("deleted by the subtask"),
             "{}",
             deleted_here.reason
         );
         let deleted_there = conflicted(run(&GIT_ONLY, Some(base), None, Some(changed), &[]).await);
         assert!(
-            deleted_there.reason.contains("主工作区里已删除"),
+            deleted_there
+                .reason
+                .contains("deleted in the main workspace"),
             "{}",
             deleted_there.reason
         );
@@ -1519,7 +1531,11 @@ mod tests {
             FileMerge::Deleted { .. }
         ));
         let created = conflicted(run(&GIT_ONLY, None, Some(changed), Some(other), &[]).await);
-        assert!(created.reason.contains("都新建了"), "{}", created.reason);
+        assert!(
+            created.reason.contains("both sides created"),
+            "{}",
+            created.reason
+        );
         assert_eq!(
             merged(run(&GIT_ONLY, None, Some(changed), Some(changed), &[]).await),
             (changed.to_vec(), Strategy::Direct)
@@ -1536,7 +1552,7 @@ mod tests {
             (ours.to_vec(), Strategy::Direct)
         );
         let conflict = conflicted(run(&GIT_ONLY, Some(base), Some(current), Some(ours), &[]).await);
-        assert!(conflict.reason.contains("二进制"), "{}", conflict.reason);
+        assert!(conflict.reason.contains("binary"), "{}", conflict.reason);
         assert!(conflict.marked.is_none());
     }
 
@@ -1555,7 +1571,11 @@ mod tests {
             )
             .await,
         );
-        assert!(conflict.reason.contains("没有 git"), "{}", conflict.reason);
+        assert!(
+            conflict.reason.contains("git unavailable"),
+            "{}",
+            conflict.reason
+        );
         assert!(conflict.marked.is_none());
         // The two changes are apart, so no region conflicts.
         assert!(conflict.regions.is_empty(), "{:?}", conflict.regions);
@@ -1635,7 +1655,7 @@ mod tests {
         let current = b"a\nd\ne\nf\n";
         let hunks = conflicting_hunks(base, current, ours);
         assert_eq!(regions(&hunks), vec![(1, 1)]);
-        assert!(describe(&hunks[0], current, ours).contains("主工作区删除了这里"));
+        assert!(describe(&hunks[0], current, ours).contains("main workspace deleted this section"));
     }
 
     #[test]
