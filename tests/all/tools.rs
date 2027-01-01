@@ -1,6 +1,6 @@
 //! Area A: file tools, shell, search, question/todo, concurrent dispatch and output caps.
 
-use crate::common::{self, Launch};
+use crate::common::{self, Launch, mock_server};
 use std::{
     collections::VecDeque,
     sync::{
@@ -24,12 +24,7 @@ use cove::{
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
-    process::Command,
-    sync::mpsc,
-};
+use tokio::{process::Command, sync::mpsc};
 use tokio_util::sync::CancellationToken;
 
 fn tools(root: &std::path::Path) -> LocalTools {
@@ -981,58 +976,6 @@ async fn consecutive_read_only_calls_run_concurrently_with_ordered_results() {
 }
 
 // ---- CLI level, against a mock OpenAI-compatible SSE server ----
-
-async fn mock_server(responses: Vec<String>) -> (String, tokio::task::JoinHandle<Vec<Value>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let task = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        for response in responses {
-            let (mut socket, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let mut request = Vec::new();
-            let body_start;
-            loop {
-                let mut chunk = [0_u8; 4096];
-                let size = socket.read(&mut chunk).await.unwrap();
-                assert!(size > 0);
-                request.extend_from_slice(&chunk[..size]);
-                if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
-                    body_start = end + 4;
-                    break;
-                }
-            }
-            let headers = std::str::from_utf8(&request[..body_start]).unwrap();
-            let length: usize = headers
-                .lines()
-                .find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.eq_ignore_ascii_case("content-length")
-                        .then(|| value.trim().parse().unwrap())
-                })
-                .unwrap();
-            while request.len() < body_start + length {
-                let mut chunk = [0_u8; 4096];
-                let size = socket.read(&mut chunk).await.unwrap();
-                assert!(size > 0);
-                request.extend_from_slice(&chunk[..size]);
-            }
-            requests
-                .push(serde_json::from_slice(&request[body_start..body_start + length]).unwrap());
-            let header = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                response.len()
-            );
-            socket.write_all(header.as_bytes()).await.unwrap();
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-        }
-        requests
-    });
-    (format!("http://{address}/v1"), task)
-}
 
 fn openai(delta: Value, reason: &str) -> String {
     format!(
