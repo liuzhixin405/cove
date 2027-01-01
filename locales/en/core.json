@@ -1,0 +1,23 @@
+{
+  "separator": ", ",
+  "invalid_language": "language must be auto, zh or en",
+  "runtime": "Error: could not start the async runtime: {err}. Retry or run cove --doctor.",
+  "error": "Error: {}",
+  "warning": "Warning: {}",
+  "list_sessions": "Use cove --list-sessions for this project or cove --list-sessions all for all workspaces.",
+  "truncated": "Warning: stdin exceeded 8 MiB. Only the first 8 MiB will be sent.",
+  "no_stdin": "Warning: no data on stdin within {} seconds. Ignoring piped input.",
+  "prompt": "-p requires a prompt: cove -p \"prompt\", or pipe input: cat app.log | cove -p \"explain this\"",
+  "build": "{BUILD} (built {} local time)",
+  "closed": "Input closed",
+  "cancelled": "Cancelled. Completed edits and commands are not rolled back. Use /undo to undo file changes.",
+  "limit": "Limit reached: {}",
+  "verify": "Automatic verification still failed. The task is incomplete{}. Use /continue to keep fixing it or /diff to inspect changes.",
+  "approval": "Approval required or denied: {}",
+  "denied": "User declined: {}",
+  "unattended": "Approval required but no terminal is available. Not executed: {}",
+  "provider": "Model service: {}",
+  "consumer": "Event receiver disconnected",
+  "workspace": "Workspace: {}",
+  "uncertain": "Uncertain side effects: {}"
+}

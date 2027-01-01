@@ -16,8 +16,8 @@ const BUILT: &str = env!("COVE_BUILT");
 /// `BUILD` with the build time in local time:
 /// `0.7.0+3fa9c1d2e4b7（构建于 2026-11-24 10:00 本地时间）`.
 pub fn label() -> &'static str {
-    static LABEL: OnceLock<String> = OnceLock::new();
-    LABEL.get_or_init(|| label_at(BUILT))
+    static LABELS: [OnceLock<String>; 2] = [OnceLock::new(), OnceLock::new()];
+    LABELS[usize::from(crate::i18n::is_zh())].get_or_init(|| label_at(BUILT))
 }
 
 fn label_at(built: &str) -> String {
@@ -26,8 +26,8 @@ fn label_at(built: &str) -> String {
         .ok()
         .and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
     {
-        Some(time) => format!(
-            "{BUILD}（构建于 {} 本地时间）",
+        Some(time) => crate::trf!(
+            "core.build",
             time.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M")
         ),
         None => BUILD.to_owned(),

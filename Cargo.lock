@@ -336,6 +336,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "clap",
+ "cove-l10n",
  "crossterm",
  "encoding_rs",
  "fs2",
@@ -370,6 +371,16 @@ dependencies = [
  "which",
  "windows-sys 0.59.0",
  "xml-rs",
+]
+
+[[package]]
+name = "cove-l10n"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "serde_json",
+ "syn 2.0.119",
 ]
 
 [[package]]

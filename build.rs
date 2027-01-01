@@ -1,7 +1,7 @@
 //! Build identity: a hash of the inputs that decide runtime behaviour, so
 //! traces, sessions and acceptance reports can tell one build of cove from another
 //! without git. `COVE_SOURCE` is the first 12 hex digits of a sha256 over every
-//! file under `src/`, `assets/` and `marketplace/` plus `Cargo.toml` and
+//! file under `src/`, `locales/`, `assets/` and `marketplace/` plus `Cargo.toml` and
 //! `Cargo.lock`, in path order; docs and tests are left out because they do not
 //! change what the binary does. `COVE_BUILT` is the build time in Unix seconds.
 
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-const DIRS: [&str; 3] = ["src", "assets", "marketplace"];
+const DIRS: [&str; 4] = ["src", "assets", "marketplace", "locales"];
 const FILES: [&str; 2] = ["Cargo.toml", "Cargo.lock"];
 
 fn main() {

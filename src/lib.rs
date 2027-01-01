@@ -7,6 +7,8 @@ pub mod diagnostics;
 pub mod domain;
 pub mod engine;
 pub mod extensions;
+pub mod i18n;
+pub use cove_l10n::{tr, trf};
 pub mod memory;
 pub mod model;
 pub mod paths;

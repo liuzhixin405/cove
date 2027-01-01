@@ -1,0 +1,23 @@
+{
+  "separator": "、",
+  "invalid_language": "language 只接受 auto、zh 或 en",
+  "runtime": "错误：无法启动异步运行时：{err}；请重试，或运行 cove --doctor 检查环境",
+  "error": "错误：{}",
+  "warning": "警告：{}",
+  "list_sessions": "--list-sessions 只接受 all 或不带值：cove --list-sessions 列出本项目的会话，cove --list-sessions all 列出全部",
+  "truncated": "警告：标准输入超过 8 MiB，只发送前 8 MiB",
+  "no_stdin": "警告：{} 秒内标准输入没有数据，已忽略管道输入",
+  "prompt": "-p 需要提示词：cove -p \"提示词\"，或通过管道传入：cat app.log | cove -p \"解释一下\"",
+  "build": "{BUILD}（构建于 {} 本地时间）",
+  "closed": "输入已关闭",
+  "cancelled": "已取消；已完成的文件或命令改动不会回滚（可用 /undo 撤销文件改动）",
+  "limit": "已达上限：{}",
+  "verify": "自动验证仍未通过，任务尚未完成{}；可用 /continue 继续修复，或用 /diff 查看改动",
+  "approval": "需要批准或已被拒绝：{}",
+  "denied": "用户拒绝了：{}",
+  "unattended": "需要批准，但没有终端可以询问，未执行：{}",
+  "provider": "模型服务：{}",
+  "consumer": "事件接收端已断开",
+  "workspace": "工作区：{}",
+  "uncertain": "副作用不确定：{}"
+}
