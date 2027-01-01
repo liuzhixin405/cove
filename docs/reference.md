@@ -32,7 +32,7 @@ cove 是聚焦编码任务的终端 Agent，用 Rust 编写，项目名和可执
 
 ## 已实现
 
-- OpenAI Chat Completions 兼容协议、Anthropic Messages 协议的 SSE 流式调用。
+- OpenAI Chat Completions 兼容协议、OpenAI Responses 和 Anthropic Messages 协议的 SSE 流式调用。
 - 文件工具：`read` 读文件（默认 2000 行，可用 `offset`/`limit` 续读）或列目录，支持 GBK/GB18030；`write` 自动建父目录，覆盖前必须读过当前版本；`edit` 支持 `replace_all`、空白容错匹配和缩进映射；`grep`（有 ripgrep 时优先用 rg）和 `glob`（支持 `**`）。详见下文“文件、输出与失败语义”。
 - Shell 自动选择解释器：Windows 上优先 Git Bash，没有时用 PowerShell；工具描述和系统提示的环境行会写明实际方言。命令明显是给另一种已安装的 Shell 写的（PowerShell cmdlet、cmd 的 `%VAR%`、bash 循环）时改用那个 Shell 运行，审批也按同一方言判断。
 - `question` 交互式提问：一次可问多个问题，每个问题可带编号选项，按编号或自由文本回答（仅交互模式）；对带选项的问题用自己的话回答后，剩下的问题照常提问，提示里注明“这题不再适用可直接回车跳过”，空回答记为跳过。任务等回答后接着做这一轮。回执显示答案（“答：…”，多个问题时是“N 个问题，答：…；…”）。
@@ -56,7 +56,7 @@ cove 是聚焦编码任务的终端 Agent，用 Rust 编写，项目名和可执
 - 手动/自动上下文压缩；保留完整历史归档、当前需求和最近完整工具交换。
 - 文件工具变更的 unified diff、检查点预览与确认回退；发现用户后续修改时拒绝覆盖。
 - 会话历史（标题、列表、详情、删除、清理、修复、Markdown 导出、`max_sessions` 自动清理）；按月费用账本与 `/status cost`；覆盖 Shell 改动、可再撤销的 Git 快照 `/undo`；BM25 记忆检索与注入、自动提取和 dream 整理。
-- MCP 客户端：stdio、Streamable HTTP 与旧版 HTTP+SSE 三种传输，支持 `extensions.mcp` 和顶层 `mcp_servers` 两种写法；连接后工具清单写进 `mcp` 工具描述，处理 `tools/list_changed`，断线自动重连一次，从不重试失败调用。
+- MCP 客户端：stdio、Streamable HTTP 与旧版 HTTP+SSE 三种传输，支持 `extensions.mcp` 和顶层 `mcp_servers` 两种写法；按需列举工具，断线自动重连一次，从不重试失败调用。
 - Skills：内置 13 个技能（`commit-messages`、`executing-plans`、`github-code-review`、`github-pr-workflow`、`karpathy-guidelines`、`performance-optimization`、`plan`、`requesting-code-review`、`safe-refactoring`、`spike`、`systematic-debugging`、`task-split`、`test-driven-development`；用户目录里的同名技能会覆盖内置版本，见“发现顺序”），多目录分层发现（项目覆盖用户、用户覆盖插件和内置），运行中新增或修改的技能无需重启即可使用，`paths` 按文件类型提示，`/<技能名>` 直接调用；自带技能市场（内置于程序、可离线使用，也可指向自建市场）；项目/全局带来源记忆的检索和增删改。
 - 同步生命周期 Hooks 与兼容 Claude Code 格式的 `hooks.json`（`PreToolUse` 可阻止工具调用）；插件（`manifest.json` 或 `.claude-plugin/plugin.json`，`commands/*.md` 斜杠命令、git 安装、市场搜索）和本地插件清单。
 - 项目信任：`.cove.json` 未信任时只应用安全字段，`/config trust` 后才应用 MCP、系统提示、校验命令等敏感字段。
@@ -121,7 +121,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 .\target\release\cove.exe --provider anthropic --model "<模型 ID>" --base-url https://api.anthropic.com/v1 -p "分析代码" --cwd D:\project
 ```
 
-`--provider` 接受下文“配置文件”一节列出的供应商名；`openai` 表示 OpenAI 兼容协议，不要求必须使用 OpenAI 服务。API 根地址包含 `/v1` 等供应商要求的前缀，不包含最终的 `chat/completions` 或 `messages`。HTTPS 为默认要求，显式 loopback 地址可用 HTTP 做本地测试。
+`--provider` 接受下文“配置文件”一节列出的供应商名；`openai` 表示 OpenAI Chat 兼容协议，不要求必须使用 OpenAI 服务。API 根地址包含 `/v1` 等供应商要求的前缀，不包含最终的 `chat/completions`、`responses` 或 `messages`。HTTPS 为默认要求，显式 loopback 地址可用 HTTP 做本地测试。
 
 ### 配置文件
 
@@ -157,14 +157,14 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 | --- | --- | --- |
 | `model` | 模型 ID | `--model` / `COVE_MODEL` |
 | `provider.name` | 供应商名，决定协议、默认地址和 key 环境变量 | `--provider` / `COVE_PROVIDER` |
-| `provider.base_url` | API 根地址；粘贴完整的 `/chat/completions`、`/messages` 也能识别 | `--base-url` / `COVE_BASE_URL` |
+| `provider.base_url` | API 根地址；粘贴对应协议的 `/chat/completions`、`/responses`、`/messages` 也能识别 | `--base-url` / `COVE_BASE_URL` |
 | `provider.api_key` | 可选，写入配置文件的 key；逗号分隔可写多个 | 无（只能用环境变量） |
 | `provider.api_keys` | 多个 key 的数组，轮流使用（见下文“模型、供应商与切换”） | 无 |
 | `model_fast` | 快速模型：简单任务和后台调用（压缩等）用它；`"off"` 关闭 | `/model fast <名>` |
 | `commit_gate` | 提交前验证门禁（默认 on）；`"off"` 关闭后只保留任务收尾验证 | - |
 | `commit_review` | 提交前 AI 审查（默认 on）：用快速模型按真实缺陷和项目规则审查暂存内容；`"auto"` 只审改动不少于 40 行的提交，`"off"` 关闭。配置了 `review_commands` 时不运行（见“完成闸门”的项目审查） | `/commit --no-review` 单次跳过 |
 | `thinking` | Anthropic 扩展思考：`adaptive` 或 `disabled`；不写则不发送该字段 | 无 |
-| `effort` | Anthropic `output_config.effort`：`low`/`medium`/`high`/`xhigh`/`max` | 无 |
+| `effort` | Anthropic `output_config.effort` 或 Responses `reasoning.effort`：`low`/`medium`/`high`/`xhigh`，另有 Anthropic 的 `max`；可用值取决于模型 | 无 |
 | `show_reasoning` | `true` 时实时显示模型的推理/思考文本（stderr，终端里为暗色斜体，以 `✻ 思考过程` 开头）；默认隐藏，交互控制台只留一行 `✻ 思考了 Ns` | 无 |
 | `model_context_windows` | 兼容旧配置中的模型窗口记录；通常不需要设置 | 无 |
 | `permission_mode` | `default`、`plan`、`auto`、`bypass`；旧写法 `ask`=default、`readonly`=plan | `--permission` |
@@ -205,7 +205,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 - **优先级**：命令行/环境变量 > 选中的 profile > 顶层字段 > 内置默认值。profile 由 `--profile <名>` / `COVE_PROFILE` 选择，没有指定时用 `active_profile`；profile 名不存在时报错。
 - **公共配置与差异**：通用设置写在顶层，profile 只写各自的模型、供应商和其他差异；profile 字段优先于顶层。`/model profile save` 会保留当前 profile 的设置，但省略与顶层相同的字段，以便继续继承公共值；全部相同时存出的是空配置档，会提示它跟随根配置变化。
 - **provider 块整体替换**：profile 里写了 `provider`，就整体替换顶层的 `provider`（不逐字段合并）；命令行传 `--provider` 时，配置里的整个 provider 块（包括 key 和地址）都不再使用，避免把一家的 key 发给另一家。
-- **支持的供应商**：`openai`、`openai-compatible`、`anthropic`、`deepseek`、`glm`、`kimi`、`qwen`、`doubao`、`openrouter`、`siliconflow`、`groq`、`together`、`fireworks`、`xai`、`mistral`、`bedrock`，也接受别名 `claude`、`moonshot`、`zhipu`、`dashscope` 等。其中 `anthropic` 和 `bedrock` 走 Anthropic Messages 协议，其余走 OpenAI 兼容协议。不认识的名字按 OpenAI 兼容协议处理，但必须写 `base_url`。Anthropic 协议的根地址缺少 `/v1` 时会自动补上。`bedrock` 只支持 Bedrock API key（`AWS_BEARER_TOKEN_BEDROCK` 或 `provider.api_key`），不支持 SigV4 签名。
+- **支持的供应商**：`openai`、`openai-responses`、`openai-compatible`、`anthropic`、`deepseek`、`glm`、`kimi`、`qwen`、`doubao`、`openrouter`、`siliconflow`、`groq`、`together`、`fireworks`、`xai`、`mistral`、`bedrock`，也接受别名 `claude`、`moonshot`、`zhipu`、`dashscope` 等。其中 `anthropic` 和 `bedrock` 走 Anthropic Messages 协议，`openai-responses` 走 Responses，其余走 OpenAI Chat 兼容协议。不认识的名字按 OpenAI 兼容协议处理，但必须写 `base_url`。Anthropic 协议的根地址缺少 `/v1` 时会自动补上。`bedrock` 只支持 Bedrock API key（`AWS_BEARER_TOKEN_BEDROCK` 或 `provider.api_key`），不支持 SigV4 签名。
 - **Bedrock**：默认走 AWS 原生的 Bedrock Runtime 接口（`https://bedrock-runtime.<区域>.amazonaws.com`，区域取 `AWS_REGION`/`AWS_DEFAULT_REGION`，默认 `us-east-1`），与 Claude Code 的 `CLAUDE_CODE_USE_BEDROCK` 相同：按 AWS 账号授权，不按调用方 IP 所在地区限制。也可以把 `base_url` 设为 Anthropic 兼容端点 `bedrock-mantle`，但该端点会拒绝不受支持地区的 IP（报 “unsupported countries”）。模型可写短名（`anthropic.claude-haiku-4-5`），首次请求时查询账号可用的推理配置，解析为完整 ID（`us.anthropic.claude-haiku-4-5-20251001-v1:0`），优先与区域对应的 `us.`/`eu.`/`apac.`，其次 `global.`；Claude Code 的 `[1m]` 后缀会开启 1M 上下文。
 - **网络代理**：默认跟随系统代理（Windows“Internet 选项”/macOS 网络设置，VPN 客户端开启“系统代理”模式时写入）以及 `HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 环境变量；本机地址始终直连。也可用配置 `"proxy": "http://127.0.0.1:7890"`（支持 `http`、`https`、`socks5`、`socks5h`）、命令行 `--proxy` 或环境变量 `COVE_PROXY` 指定，`none` 表示全部直连。`/status` 显示当前代理。`web_fetch` 为防止访问内网，只使用显式指定的代理。
 - **调试与输出**：`debug`（或 `-d`/`--debug`）把每次模型调用、工具调用和压缩的轨迹记录（不含正文）实时打印到 stderr；`verbose`（或 `--verbose`）完整显示工具结果，不只显示摘要（交互控制台）或前 12 行（`-p` 和管道输出）；`live_output`（默认 true）控制命令输出是否逐行直播，`false` 时只在结束时显示摘要和结尾几行（失败时更多）。已废弃的 `telemetry`、`thinking_tokens` 会被静默忽略。
@@ -253,7 +253,9 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 
 - **Anthropic**：`thinking`、`effort` 写入请求；thinking 块（含签名）原样回传，压缩后只保留当前工具循环和最后一条助手消息里没有签名的 thinking，带签名的全部去掉（摘要放在最前，它们已通不过前缀检查）。系统提示和最后 3 条消息带 `cache_control: ephemeral` 提示缓存，并发送 prompt-caching beta 头（Bedrock 不发）。主任务和子 Agent 的对话请求在支持的模型上（Opus 4.5、Sonnet 4.6、Haiku 4.5 及之后的所有 Claude 模型）全部使用 1 小时缓存（`ttl: "1h"`），任务之间停 5–60 分钟仍能命中；压缩、记忆提取、标题等一次性的后台调用保持默认的 5 分钟。
 - **缓存计费**：解析 Anthropic 的 `cache_read_input_tokens`/`cache_creation_input_tokens`、OpenAI 的 `cached_tokens`、DeepSeek 的 `prompt_cache_hit_tokens`。缓存读取按内置价格表里各模型的缓存价（未知模型按输入价的 0.1 倍），缓存写入按输入价的 1.25 倍；Anthropic 报告的 1 小时缓存写入（`cache_creation.ephemeral_1h_input_tokens`）按输入价的 2 倍。
-- **OpenAI 兼容**：o1/o3/o4/gpt-5 系列用 `max_completion_tokens`；`deepseek-reasoner`/`deepseek-r1` 不发送工具定义；`reasoning_content` 只在带工具调用的助手消息上回传。
+- **OpenAI Responses（首版）**：`--provider openai-responses --model <模型名>`，默认地址 `https://api.openai.com/v1`，使用 `OPENAI_API_KEY`，也可指定支持 Responses 的网关及其密钥。使用 `store:false`，支持文字、图片、多轮函数调用、加密推理回传和缓存用量；改写历史后去掉受影响的加密推理。不保留助手 `phase`，不支持托管工具。`gpt-6.3-astra` 的窗口预设为 1,050,000，默认输出预算仍最多 64,000；未内置其价格，需按实际服务配置 `input_price` 和 `output_price` 才能估费。直连 OpenAI 尚未实测。
+  - 按实际请求的模型判断（包括 `model_fast`），只对 o1/o3/o4/gpt-5/gpt-6 系列请求 `reasoning.encrypted_content` 并发送已配置的 `reasoning.effort`。工具调用参数为空字符串时按 `{}` 处理。Responses 流单帧上限 8 MiB，总量上限 32 MiB，包含重复发送的完整输出和 JSON 转义开销。
+- **OpenAI Chat 兼容**：o1/o3/o4/gpt-5/gpt-6 系列用 `max_completion_tokens`；`deepseek-reasoner`/`deepseek-r1` 不发送工具定义；`reasoning_content` 只在带工具调用的助手消息上回传。
 - **多 key 轮换**：`provider.api_keys`（或逗号分隔的环境变量）轮流使用。429 让该 key 休息（按 `Retry-After`，没有则 60 秒，服务端给的更短也至少 60 秒），有其他 key 时立即换用；所有 key 都在休息时先等到最早的一个休息结束再发请求（主任务和子代理共用 key 池），不会连续撞限流。401/402/403，以及响应里写明余额不足、配额用完、账号被封或停用的 429，把该 key 标为失效并立即用下一个；没有可用 key 时不重试，避免反复失败的请求让账号被限制。
 - **限流信息**：记录响应里的 `x-ratelimit-*` / `anthropic-ratelimit-*` 头，`/status limits` 显示剩余请求数、token 数和重置倒计时。
 - **模型拒绝（`stop_reason=refusal`）**：服务的安全检查拒绝了请求。同样的上下文重发会再次被拒，所以不重试，任务直接停下；cove 把上下文里最近一批工具结果换成一句说明（原内容不再发给模型）并保存，之后输入 继续 或新的说明就会发出不同的上下文。再被拒就再往前撤一批；没有可撤的了，提示用 `/new` 新开会话。常见原因是工具输出里有其他 AI 代理的系统提示词或工具调用标签（比如分析抓到的 Codex 请求、会话记录）。另外，shell 输出交给模型前会把 `<invoke`、`<parameter`、`<function_calls>`、`<tool_use>` 这类工具调用标签开头的 `<` 换成 `‹`（运行中逐行流式输出仍是原文，结果摘要、`/expand` 和模型上下文里是替换后的文本）；`read` 读文件不做替换，保证 `edit` 能按原文匹配。
@@ -279,7 +281,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 | `/model profile list\|switch\|save\|delete\|show <名>` | 管理 profile；`show` 中的 key 已打码 |
 | `/config model\|provider\|base_url\|system\|max_output_tokens [值]` | 不带值显示当前值，带值修改 |
 | `/config api_key [key]` | 不带值时在终端里不回显地输入；显示时只显示打码的 key |
-| `/config effort [low\|medium\|high\|xhigh\|max\|default]` | 立即生效并写入当前配置档；越低响应越快、输出越少，复杂任务效果可能下降；`default` 删除设置交给服务端。只对 Anthropic 协议（含 Bedrock）生效 |
+| `/config effort [low\|medium\|high\|xhigh\|max\|default]` | 立即生效并写入当前配置档；越低响应越快、输出越少，复杂任务效果可能下降；`default` 删除设置交给服务端。适用于 Anthropic（含 Bedrock）和 Responses 推理模型，`max` 仅限 Anthropic |
 | `/config setup` | 重新运行设置向导（含验证请求） |
 | `/status limits` | 最近一次响应的限流信息 |
 
@@ -327,7 +329,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 ### 插件
 
 - 插件放在 `<data_dir>/plugins/<名字>/`，清单为 `manifest.json`（`name`、`version`、`description`、`author`、`commands`、`skills`），也接受 Claude Code 插件的 `.claude-plugin/plugin.json`。没有清单的子目录（例如只放了一个命令行工具）不当插件加载，启动时提示"不是 cove 插件，已跳过"；不想看到提示，就把它移出 `plugins/`，或把目录名改成以 `.disabled` 结尾。`skills/` 下的技能参与发现；`commands/*.md`（frontmatter `description` + 正文，`$ARGUMENTS` 替换为参数，没有占位符时参数附在末尾）成为 `/<命令名>`。多个插件同名命令时，按插件名排序靠前的生效。
-- `/config plugins [list]`、`search [关键词]`（Claude 官方插件市场索引）、`install <名字|git URL>`、`update [名字]`（`git pull --ff-only`）、`enable|disable|uninstall <名字>`。git 安装只接受 `https://`、`ssh://`、`git@host:path`，以 `git clone --depth=1 --config core.symlinks=false` 克隆到暂存目录，校验名字后再改名就位，失败不留残余；git 运行时禁用终端和凭据管理器弹窗。另有组合 Skills、MCP 和 Hooks 的本地清单插件（`/config plugins install <清单路径>`），格式见[扩展使用说明](extensions.md#6-本地清单插件)。
+- `/config plugins [list]`、`search [关键词]`（Claude 官方插件市场索引）、`install <名字|git URL>`、`update [名字]`（`git pull --ff-only`）、`enable|disable|uninstall <名字>`。git 安装只接受 `https://`、`ssh://`、`git@host:path`，在插件目录下以 `git clone --depth=1 --config core.symlinks=false` 克隆到相对路径指定的暂存目录，避免 Windows 的 `\\?\` 前缀导致 Git 创建目录失败。校验名字后再改名就位，失败不留残余；git 运行时禁用终端和凭据管理器弹窗。另有组合 Skills、MCP 和 Hooks 的本地清单插件（`/config plugins install <清单路径>`），格式见[扩展使用说明](extensions.md#6-本地清单插件)。
 - cove 不执行插件里的任何代码：命令是提示文本，技能是数据。
 
 ### Hooks（`hooks.json`）
@@ -350,7 +352,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 - 除 `extensions.mcp` 外，也可以写顶层 `mcp_servers`：`{"名字": {"command", "args", "env": {"K": "V"}, "type": "stdio"|"sse"|"http"|"streamable_http", "url"}}`。只写 `url` 时按 Streamable HTTP 处理。`mcp_servers` 的服务开放全部工具（每次调用仍需审批）；`extensions.mcp` 仍用显式 `tools` 白名单。两处同名会报错。
 - `env` 里的值视为密钥：只传给子进程，不显示、不写入会话；列表里只显示变量名，URL 只显示协议、主机和路径（去掉查询串和账号）。
 - 传输：stdio 经内置进程宿主启动；HTTP 与 SSE 用项目自带的 reqwest 实现（不引入第二个 reqwest），支持 `Mcp-Session-Id`、JSON 与 SSE 响应，关闭时发送 DELETE。
-- 连接后，服务的工具清单（描述截到 2 KB、参数 schema 压缩到 4 KB 内）会出现在 `mcp` 工具描述中，下一次模型请求即可见；收到 `tools/list_changed` 后下次操作前刷新。连接断开时自动重连一次，之后需要 `/mcp connect`。
+- `mcp` 工具描述固定。用 `action=tools` 获取最新清单，超大清单先返回名称，再传 `tool` 取指定定义；有 `next_offset` 时按[扩展说明](extensions.md)分段获取。调用工具、列举和读取资源前不额外列举工具。连接断开时自动重连一次，之后需要 `/mcp connect`。新会话尚未开始任务时也可手动连接 stdio 服务。
 - `/mcp`（同 `/config mcp`）`[list]`、`connect <名字>`、`disconnect <名字|all>`、`login <名字>`、`logout <名字>`、`read <服务> <uri>`。`/mcp` 列出每个服务器的传输方式、地址、是否已连接、是否已登录，没有配置时说明怎么添加，需要登录时给出要运行的命令。
 - 项目未信任时，模型调用 `mcp`（列工具、调用、读资源）不会启动服务器，这次调用作为失败结果交给模型，结果里写明先 `/config trust` 再 `/restart`；工具不在 `extensions.mcp` 的 `tools` 白名单里时同样作为失败结果。任务不会因此中断，模型可以继续做别的事，或在回答里告诉你怎么放行。只列配置的 `servers` 不需要信任。
 - **需要登录的 HTTP 服务（OAuth）**：例如 Atlassian（Jira/Confluence），配置 `"mcp_servers": {"atlassian": {"type": "http", "url": "https://mcp.atlassian.com/v2/mcp"}}`，然后运行 `/mcp login atlassian`：按 MCP 授权流程自动发现授权服务器、动态注册客户端，在浏览器里登录授权（PKCE，回调到本机 `127.0.0.1` 临时端口，5 分钟内完成）。令牌保存在 `<数据目录>/mcp-oauth/`（工具无法访问），过期前自动刷新；服务拒绝令牌时先刷新一次，仍失败则提示重新 `login`。`logout` 删除保存的令牌。
@@ -467,7 +469,11 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 
 同一数据根中的同一工作区只允许一个 CLI 写者；使用不同数据根不能相互保护。执行意图先保存，结果先持久化再展示。重启后，未记录结果的在途调用按能确定的情况处理：没有副作用的调用（读取、搜索、提问、todo、网页读取）在继续时直接重新运行；文件写入/编辑在检查点记有意图、且文件内容正好是预期结果或原内容时，自动判定为已完成或未执行；其余调用标记为不确定，不自动重试，`/continue` 会列出它们的 ID 和两种处理方式：检查副作用后 `/resolve`，或者直接发一条新消息。发新消息时，旧批次里没运行的调用记为未执行，结果不明的记为不确定，什么都不重放，对话照常继续。`executed` 不会伪造原始输出、退出码或测试通过证据；文件调用还会对照检查点意图核验内容。遇到无法核对的外部改动，保守拒绝处理。
 
+空会话执行 `/handoff` 不会切换会话，会提示用 `/resume` 找回旧任务。
+
 ## 项目命令、诊断与命令行
+
+压缩模型调用记 `compact`，`trigger` 为 `manual`、`auto`、`boundary`、`overflow` 或 `precompute`。每次实际压缩操作另记一条 `compact_result`，包含会话和任务 ID、触发原因、前后消息估算量 `before_tokens`、`after_tokens`，以及 `applied`、`failed` 或 `cancelled`。工具批次未完成或历史太短等前置检查未通过时，不记压缩失败。统计已应用次数只数结果为 `applied` 的行：一次操作可能重试，也可能直接采用提前生成的摘要。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -485,7 +491,8 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 诊断 `/doctor` 检查：配置文件能否加载及警告、占位或掩码的 API Key（`sk-xxxx`、`****`）、API Key 是否存在（只显示首尾各 4 位）、provider/模型/base_url、网络可达性（对 base_url 发 HEAD，任何 HTTP 响应都算可达；`quick` 跳过）、git 与 ripgrep、shell（Windows `powershell.exe`，其他 `sh`）、数据目录可写与权限、`policies.json` 与扩展（Hooks/MCP/插件）配置加载错误，以及最近的错误记录。失败项带诊断码和处置建议；`/doctor codes` 列出全部诊断码。命令行 `--doctor` 在**没有可用配置或 API Key 时也能运行**（这正是它要诊断的情况），有失败项时退出码为 1。
 
 - **错误日志** `<数据目录>/errors.log`：模型调用失败、任务中断原因、命令错误和启动失败各记一行 JSON（时间、来源、诊断码、最多 400 字节的消息，API Key 被替换为 `****`）；超过 1 MiB 轮换为 `errors.log.1`。`/doctor errors` 按诊断码和消息分组显示次数、最近时间和建议。
-- **任务台账** `<数据目录>/tasks.jsonl`：每个任务结束时追加一行，字段有：`session_id`、`task_id`、`cwd`、`completed`、未完成时的 `error_kind`、`verification`、失败的检查命令 `failed_checks`、工具失败数 `failures`、审查结论 `review`、改过的测试或检查配置个数 `checks_touched`、这个任务注入了正文的记忆 id `memories`，以及项目规则的条数 `rules` 和哈希 `rules_hash`。验收报告每个会话只留最后一个任务，台账每个任务一行。和 trace 一样超过 4 MiB 轮转一次为 `tasks.jsonl.1`，不含请求、回复或记忆正文。
+- **任务台账** `<数据目录>/tasks.jsonl`：每次运行结束追加一行，`/continue` 沿用任务 ID。字段有：`session_id`、`task_id`、`cwd`、`completed`、未完成时的 `error_kind` 和 `stop`（`cancel`、`verify`、`refusal`、`compact`、`other`）、`verification`、本轮失败、超时或卡住的检查命令 `failed_checks`、工具失败数 `failures`、审查结论 `review`、改过的测试或检查配置个数 `checks_touched`、这个任务注入的记忆 id `memories`，以及项目规则的条数 `rules` 和哈希 `rules_hash`。旧记录可能没有 `stop`，旧版 `verification=failed` 即使写作 `completed=true` 也不是通过。验收报告每个会话只留最后一个任务。和 trace 一样超过 4 MiB 轮转一次为 `tasks.jsonl.1`，不含请求、回复或记忆正文。
+- 自动验证最终失败记 E5009，模型拒绝记 E5010。执行中取消的检查在 `verify_ledger.jsonl` 记 `cancelled` 和已运行时长；有任务上下文时附会话和任务 ID。可恢复的签名错误首次仅记入 trace，去掉签名思考块后重发一次，仍失败才报错。
 - **交互轨迹** `<数据目录>/trace.jsonl`：每次模型调用、工具调用、上下文压缩和任务结束各记一行，主要记录大小、数量、耗时和结果（每一行都有 `build`，是写这一行的构建，错误日志的每一行也有；2026-11-24 之前的记录没有这个字段；模型行的 `model` 是实际作答的模型，子 Agent 的调用另有 `agent` 字段记它的 id，2026-11-24 之前的记录 `model` 一律是配置的主模型名；任务行带 `session_id`、`task_id`（0089 之前的记录没有），`model_calls` 是会话累计的调用次数，`task_calls` 是这一次运行的调用次数，含压缩和子 Agent；`idle_max` 是最长连续没有进展的轮数，`stalled` 表示因此停下；模型行的 `cache_read` 是其中从提示缓存读取的 token；`/handoff` 记一行 `kind=handoff`：是否成功、交接前后的上下文估算、收集到的文件和提交数，不含正文）；失败工具的首行输出及模型错误摘要也可能被记录。已知 API Key 会被替换，但无法保证日志不含其他敏感信息，**不要直接外发原始日志**。超过 4 MiB 轮换一次为 `trace.jsonl.1`；`/doctor trace [N]` 显示最近 N 条（默认 30）。错误日志同样可能包含敏感信息，大小轮转不是按时间过期，当前没有自动按时间清理。
 - **支持报告**：`/doctor report` 本地预览版本（带构建标识和构建时间）、系统类型、最近最多 2000 条错误的已知诊断码汇总及最近最多 2000 条轨迹中的压缩截断次数；只使用固定字段和内置建议，不复制原始错误、路径、会话或工具输出。报告是有限窗口的统计，不代表完整历史。`/doctor report export <文件>` 经写入授权后生成文件，不覆盖已有文件；导出时重新生成，请检查导出的内容并按需编辑。报告不会自动外发，当前没有邮件发送功能或预置邮箱。
 - **可选模型分析**：预览会显示供应商、模型、端点主机及确认摘要；核对后运行 `/doctor report analyze confirm <完整摘要>`，才会按网络权限向指定模型发送报告，产生一次可能计费的调用并记入会话用量。摘要绑定报告、供应商、完整端点和模型；变化后需重新预览。模型回答仅作未验证建议，不使用工具、不自动执行。无确认时不发请求；不要把原始日志自行拼入报告后发送，且分享前仍应人工检查。
@@ -493,8 +500,10 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 命令行：
 
 - `--acp` 以 Agent Client Protocol v1 子进程启动，通过 stdin/stdout 收发按行 JSON-RPC；stdout 保留给协议消息，诊断输出走 stderr。与 `-p`、位置提示、`--resume`、`--continue`、`--doctor`、`--list-sessions`、`--dump-system-prompt` 互斥。编辑器提供 `cwd` 来新建或恢复会话；使用 `--permission default` 可在编辑器中审批，默认权限仍为 `bypass`。后台 Agent 需要审批时也直接发 `session/request_permission` 给编辑器（选项为“允许这一次”和“拒绝”），不像终端那样排队到两个任务之间。编辑器关闭 stdin 后，cove 取消正在运行的提示（先回复 `stopReason: cancelled`）、收尾会话后退出。
-- ACP 支持 `initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`、`session/update` 和 `session/request_permission`。加载会话时先按原顺序重放用户输入、助手回复、工具调用和结果，再回复 `session/load`。提示支持文本、资源链接和内嵌文本资源；工具调用、计划、审批和取消映射为 ACP 更新。
-- `session/new`、`session/load` 的 `mcpServers` 仅接受 stdio 配置，`env` 按 ACP 规范写成 `[{"name":…,"value":…}]`（也接受字符串映射）。客户端配置视为已信任，但工具操作仍经过当前权限模式；环境变量只在内存中传给 MCP 进程，不写入 ACP 会话或 trace。暂不支持 ACP 的 `fs/*`、`terminal/*`、图片/音频、HTTP/SSE MCP、会话列表及模型/模式切换；编辑器未保存的文件内容不会自动同步给 cove。
+- ACP 支持 `initialize`、`session/new`、`session/load`、`session/prompt`、`session/cancel`、`session/update` 和 `session/request_permission`。`protocolVersion` 须为 0–65535 的整数（含两端），缺失或无效时返回 `-32602`。cove 只支持 v1，对所有合法版本号均回复 1。提示内容块结构错误在排队前返回 `-32602`，图片和资源排到后才解码。加载会话时先按原顺序重放用户输入、助手回复、工具调用和结果，再回复 `session/load`；用户图片只重放 `[图片 image/png]` 这类文字占位。工具调用、计划、审批和取消映射为 ACP 更新。
+- `session/prompt` 支持 `text`、`resource_link`、`image`（`data` 为标准 base64）和 `resource`（内嵌 `text` 或 base64 `blob`，二选一）。按文件头识别 PNG、JPEG、GIF、WebP，不依赖声明的 MIME；其他 blob 只接受无 NUL 的 UTF-8 文本。保留资源 URI，不自动访问链接，也不把资源中的 `@路径` 展开为本机附件。只有图片时自动补提示。沿用终端的缩放与视觉路由，模型不支持图片且未配置视觉模型时改发文字说明。
+- 每条 JSON-RPC 消息含换行最多 48 MiB，超限返回 `-32600`（`id: null`）。每条提示中图片和 blob 解码合计最多 32 MiB，文本和预处理后的图片 base64 合计最多 8 MiB。坏块、超出提示限额、音频或未知块整条返回 `-32602`，不调用模型。
+- `session/new`、`session/load` 的 `mcpServers` 仅接受 stdio 配置，`env` 按 ACP 规范写成 `[{"name":…,"value":…}]`（也接受字符串映射）。客户端配置视为已信任，但工具操作仍经过当前权限模式；环境变量只在内存中传给 MCP 进程，不写入 ACP 会话或 trace。暂不支持 ACP 的 `fs/*`、`terminal/*`、音频、HTTP/SSE MCP、会话列表及模型/模式切换；编辑器未保存的文件内容不会自动同步给 cove。
 - `-p` 会把**管道传入的 stdin** 附加到提示词后（`cat app.log | cove -p "解释"`，也可只用管道 `cove -p < prompt.txt`）：最多 8 MiB，去掉 PowerShell 写入的 UTF-8 BOM，截断时不切断多字节字符并给出警告。stdin 是普通文件或 stderr 是终端时一直等待数据；否则（IDE、CI、其他 Agent 启动且从不写入的 stdin）最多等 3 秒首字节，超时警告并忽略。
 - `--file <路径>`（可重复）把不超过 256 KiB 的 UTF-8 文本文件作为数据附加到 `-p` 提示词；`--image <路径>`（可重复）附加 PNG/JPEG/GIF/WebP 图片，处理方式与 `@路径` 附件相同（缩放到 ≤1568 px、≤5 MB）。
 - `-r` 是 `--resume` 的简写；`--dump-system-prompt` 打印按当前目录生成的完整系统提示词后退出（恢复的会话沿用自己记下的项目上下文，见“历史”一节）。
@@ -521,6 +530,8 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 - 是估算，不是供应商账单。
 
 ### Git 快照与 `/undo`
+
+Git 恢复成功后，cove 会记录涉及文件的恢复版本，可用提示中的备份快照撤销恢复。若文件又被外部修改、工具编辑混入外部变更或仍有未决编辑，会拒绝自动覆盖。普通文件工具回滚仍按原编辑结果核对。
 
 - 每个任务第一次改动之前（标签是本次请求），以及每次非只读 Shell、写模式子 Agent、`execute_plan` 之前（标签写明命令和所属任务），把整个工作区快照到私有的 Git 仓库 `<数据目录>/checkpoints/git`；同一任务里之后的 `write`、`edit`、`draw_image` 不再快照，它们之间的回退由文件工具检查点负责。快照的位置：每个项目一个 ref、一个独立 index，不碰项目自己的 `.git`；工作区没变化时不新增快照。排除规则由项目本身推导，每次快照前更新（结果复用 30 秒）：
   - 项目自己的 Git 忽略的一切：`.gitignore`、`.git/info/exclude` 和全局 `core.excludesFile`（快照用的是独立仓库，单靠它只能看到 `.gitignore`，所以改为直接询问项目的 Git）；
@@ -663,6 +674,7 @@ cove 统计并显示费用，但不设花费上限，也不会因费用停止任
 - **收尾催促**（临近调用次数上限时跳过）：空回复（最多 2 次）；最新 todo 清单仍有未完成项（1 次）；改过文件后的完成自检（`done_check`，1 次）。“宣布了下一步却没做”（中英文启发式）和“做了事却只回一句话”（共最多 2 次）只在交互会话启用。
 - **引用核实**（`cite_check`，默认开，交互会话和 `-p` 都生效）：本任务没改文件、回复去掉代码块后不少于 200 字符、而且讲的是本仓库的代码（至少一条引用能对上工作区文件，或反引号里至少 2 个词在工作区搜得到）时，结束前不调模型地核实回复里的引用。认识 `path:line`、`path:12-30`、`path#L12`、markdown 链接、`` `a.rs` 第 12 行 ``、`a.rs（第 12 行）`、`a.rs line 12`，以及跟在文件后面的“第 30 行”（同一段落、有小标题时同一小标题下）；代码块里的、URL 和 `host:port` 不算。路径可以是简写（`Distributor/Program.cs`）或工作区内的绝对路径，按忽略规则列出的文件查找。每条引用核对文件在不在、行号是否越界、同一分句里反引号中的符号是否在那一行前后 30 行内（忽略大小写、驼峰和下划线写法；分句说“没有”“未”“不在”“not”等否定时不查符号；另一条行号引用如 `:117`、不含字母的片段不当符号）。另外：回复说某个仓库路径里有某符号、但整个工作区都搜不到（说明“没有”的不算）。回复提到了仓库文件、本任务却一个读类工具都没调用、上下文的工具结果和你的消息里也没出现过这些文件时，记为“没读就讲代码”，只写进验收报告，不催模型。只是行号偏了时不调模型，显示 `[引用核实] a.rs:12 → 实际在第 19 行`（最多 3 条）。路径用省略号写的（`000008-...EN.md:81`、`src/…/mod.rs:3`）按省略号前后的部分去对工作区文件：只对上一个文件时按那个文件核对，行号对得上就不调模型，显示 `[引用核实] 000008-...EN.md:81 指 docs/adr/000008-branching-and-releases.EN.md:81`；对不上任何文件、对上多个文件，或者对上的文件行数不够，按错误处理。只有写明了文件的引用出现文件不存在、行号越界、省略的路径定位不到这几类确定性错误时，才催模型一次，要求重新回答、不比原来长、只改错的地方（提示里写明省略的路径实际指哪个文件、或有哪些候选）；符号对不上、仓库里搜不到符号、跟在文件后面的裸行号对不上，只记进验收报告。第二次仍对不上就显示 `[引用核实] 以下引用没能核实：…` 并正常结束。系统提示也要求问答的关键结论带 `path:line` 引用、路径写完整不用省略号，行为和配置值以实际运行的代码为准。
 - **验证门禁补充**：自动推断的检查命令在项目受信任或 `auto`/`bypass` 模式下直接运行，否则照常审批（项目信任由项目设置提供，当前默认不信任）。模型在最后一次修改之后自己跑通过的同一条命令直接记为通过，不再重复运行。检查超时记为“未验证”，不当作失败打回。每条检查结果追加到 `<data_dir>/verify_ledger.jsonl`。
+  - `run_in_background` 启动的常驻命令不阻塞收尾；可能改文件时按外部改动确定验证范围。超时转后台的写入命令仍需等待。检查成功但工作区内容发生变化或无法再次确认时，账本记 `invalidated`，收尾和提交前验证最多重试一次。改动使已有检查失效时，任务报告不再列出旧的失败命令。
 - **提交前验证**：开启门禁时，模型通过 Shell 执行 `git commit` 前会先运行检查，并核对暂存内容与工作区一致、检查期间暂存区没变；要求先单独 `git add`，再单独 `git commit -m …`（不支持 `-a` 等改变暂存范围的参数；开头的 `cd <工作区根目录> &&` 或 `cd <工作区根目录>;` 不改变任何东西，照常接受，`cd` 到别的目录仍被退回）。不通过则不提交，结果交回模型。每份暂存内容（按 `git write-tree` 的树哈希）只检查一次：通过后，同样的内容再提交不重跑检查；失败或你拒绝了检查，同样的内容再提交时直接说明“已经检查过且未通过”，不再重跑也不再询问，并提示模型改动内容或向你说明情况，而不是反复重试。模型自己用 Shell 跑通了一条检查命令（配置的检查，或项目的整套测试命令，如 `cargo test`）、运行前后工作区内容没变时，这次通过记在当时的内容上：之后只写了被 git 忽略的文件（如 `.local/` 下的笔记）、暂存的正是这份内容时，提交不再重跑这条检查；改了被跟踪的文件就照常重跑。比较命令时去掉开头的 `cd <工作区根目录> &&` 和结尾单独的 `2>&1`；接了管道（`| tail`、`| grep`）或重定向到文件的不算，因为退出码不再是测试本身的。系统提示也告诉模型提交要单独一次调用，避免被门禁退回。
 - **每个审查点只有一个审查者**：收尾和提交前各有一个审查点。配置了 `review_commands` 时由项目审查命令审（`review_when` 决定在哪个点运行），内置的 `done_self_review` 和 `commit_review` 都不再运行；`review_when` 为 `done` 时提交前不再审查（收尾已经审过）。没有配置时按原来的开关用内置审查。
 - **提交前审查**：`commit_review`（默认 on）开启时，模型执行 `git commit` 和你执行 `/commit` 之前，一个只读子 Agent（快速模型，未配置时用主模型）阅读 `git diff --cached`（最多 40 KiB；第三方、生成和二进制文件先剔除，即路径里有 `vendor`、`vendors`、`third_party`、`third-party`、`node_modules` 目录的文件，`*.min.js`、`*.min.css`、`*.map`，常见锁文件如 `Cargo.lock`、`package-lock.json`、`yarn.lock`、`go.sum`，以及二进制文件；剔除的和放不下的文件只列出名字；`"auto"` 的 40 行也按剔除后的行数算，只改了这类文件时不审查），查真实缺陷，并对照项目说明文件（AGENTS.md、CLAUDE.md、.cove.md）、最新的项目规则和 `review_instructions`：违反规则就算问题，并引用那条规则；没有规则覆盖的风格不提，全局偏好也不算审查标准。有问题时提交被拦下：模型的提交把问题交回模型，`/commit` 列出问题，可用 `--no-review` 跳过。模型的 `git commit` 同时开始检查和审查：任何一个不通过就取消另一个（等它停下再返回），两个都通过才提交；审查发现问题时不用等检查跑完，检查失败时也不用等审查（这时已经发出的审查请求照常计费）。同一份暂存内容只审一次。内置审查（提交前审查和自审）最长 15 分钟，到时取消（已经发出的请求照常计费），按已跳过处理；运行时每 2 分钟显示一行“仍在审查：已 N 分钟，M 次模型调用，最近 …”。审查没跑完（模型报错、超时）时不拦截，只提示已跳过。没有配置验证命令时，门禁也会为审查生效。一次审查通常约 $0.01。`review_when` 含 `commit` 时，这里改为运行项目审查命令（`COVE_REVIEW_POINT=commit`），按 `review_block` 判定；收尾审查已经通过、工作区（文件工具的改动）没再变时直接算通过，不重跑；审查命令依赖的文件被改动时拦下提交；命令没跑成或输出无法识别时不拦截，只提示已跳过。
@@ -699,8 +711,13 @@ cove 统计并显示费用，但不设花费上限，也不会因费用停止任
 - **`auto` 模式**（主任务和子代理一样）：暂时性错误不设上限，一直重试到服务恢复或 cove 退出。前 15 分钟按上面的节奏，之后到 1 小时每 5 分钟一次，再往后每 10 分钟一次；429 一开始就按 5 分钟、10 分钟的间隔，避免频繁请求让账号被限制。重试不会自然结束，连按两次 Esc 取消。重试也解决不了的错误（API key、余额、配额或账号问题，400 之类的请求错误，撤回后仍被拒绝）让任务冻结：会话照常保存，正在运行的后台代理被挂起，并记下冻结原因。处理好问题后用 `/continue` 或“继续”恢复，cove 先唤醒仍挂起的后台代理（结果不确定的工具调用不重放，只告诉代理去核实；这期间已被手动唤醒、已完成或丢弃的不再动），再继续任务；没能唤醒的（比如已有 `max_background_agents` 个在运行）仍挂起并留在冻结记录里，下次 `/continue` 再试。这时发新请求的话，挂起的代理保持挂起，可用 `/status agents resume` 唤醒。冻结记录先于挂起写入，写不进去时不挂起任何代理，任务照常停下，可以用 `/continue` 继续。cove 不会自己恢复冻结的任务，重启后只在启动时提示本项目有哪些冻结的任务。`-p` 一次性模式不冻结，直接报错退出。`default`、`bypass`、`plan` 模式仍按 15 分钟窗口。输出截断或工具参数不完整时，同样不执行该响应内的工具，回复作废并让模型重做。
 - 工具失败会作为错误结果交给模型；任务结束时按整次任务统计历史失败，不能据此判断问题是否已解决。交互模式显示提醒，可用 `/doctor trace` 查看失败记录或用 `/expand <n>` 查看工具输出；单次执行的退出码按上面“退出码”一节：改文件的工具失败保持非零（被"先读后写"检查挡下、没有改动任何内容的 `write` 除外，它和探索类失败一样，后续轮次成功就自愈），探索类工具失败后被后续轮次自愈的不算。用户拒绝的调用不算失败。
 - 模型正常结束不等于通过独立验收；没有实际测试证据时不能声称验证通过。
-- **验证门禁的结果**写在任务结束的汇总行里（交互控制台是 `✓ 完成 · …`，`-p` 和管道是 `[summary] …`）：`验证通过`、`验证未通过`、`验证未运行`（审批被拒、plan 模式下无法运行，或检查超时），或 `无自动验证`（无检查命令，或本轮没有文件改动；交互控制台不显示这一项）。3 轮后仍失败，退出码为非零。失败交回模型后，如果模型的回复没有调用任何可能改文件或环境的工具（只读工具不算）、你也没有新的输入、没有后台命令在跑，检查不再重跑（结果不会变），任务直接以 `验证未通过` 结束，并提示“没有改文件、运行命令或新的输入，不再重跑”。门禁只看文件工具产生的改动；单纯通过 Shell 修改文件不会触发它。没有运行就不算通过。
+- **验证门禁的结果**写在任务结束的汇总行里：`验证通过`、`验证未通过`、`验证未运行`（审批被拒、plan 模式下无法运行、超时、卡住或无法确认最终内容），或 `无自动验证`（无适用检查；交互控制台不显示这一项）。失败交回模型后，如果没有可能改文件或环境的调用、没有新输入、没有后台命令在跑，检查不再重跑。最终未通过时列出命令和状态，任务记为中断，可用 `/continue` 接着修；`-p` 非零退出，ACP 的 `session/prompt` 返回 JSON-RPC 错误。
+- Shell 等可能改文件的调用会让旧验证失效。按任务快照补齐文件工具之外的改动，缺少可靠基线时不缩圈；无法用文件工具还原完整基准时不推断失败原本就有。检查中工作区改变时重新判断一次，持续变化不报通过。没有运行不算通过。
 - **网络工具**：`web_fetch` 只访问 https（http 自动升级）。每次请求和每次重定向前，都会解析目标地址，拒绝本机、私网、链路本地和 CGNAT 地址，并固定解析结果，防止 DNS rebinding；TUN 模式（“fake-IP”）代理返回的 `198.18.0.0/15`、`2001:db8::/32` 地址视为公网，因为局域网不会用到它们。不走系统代理。响应正文最多读 2 MiB，每次返回 12 KiB 文本，可以用 `offset` 翻页。带 `prompt`（要从页面里找什么）且页面超过 4 KiB 时，由后台模型（`model_fast`，未配置时用当前模型）只根据页面内容回答，返回简短答案而不是整页；需要原文时不带 `prompt`。提取失败时退回返回页面本身。网络访问被拒绝时，工具返回失败结果，模型可以不联网继续，任务不会被中断。搜索词会发送给第三方服务。
+
+**.NET 验证范围**：收尾和提交时，自动推断命中至少两个测试项目，且达到识别出的测试项目半数或至少 8 个时，若根目录只有一个默认目标、是简单 `.slnx` 且明确包含所有命中项目，改为一次 `dotnet test`，也会运行解内其他测试。传统 `.sln`、配置排除、成员不全或无法确认时仍按项目执行。未命中测试仍构建改动项目，单项目沿用原命令。显式命令不变。验证账本的 `dotnet_scope` 记录选择原因，`reuse_source` 区分任务内复用（`task`）和相同内容复用（`same_content`），`tree` 记录已有内容标识；无对应值时为 `null`。
+
+**外部改动与撤销**：当前会话检查点中的文件在编辑后又被外部修改，须先用 `read` 重读磁盘版本，再按当前内容编辑；再次变动须重新读取。写入结果未决时先人工核实，重读不能解除。混有外部改动的文件不能当作改前基准。文件回滚遇到受保护文件会整批拒绝，Git 快照预览和确认只拒绝涉及受保护路径的计划。Git 恢复后若内容与文件工具记录不符，再次恢复也可能被拒绝。
 
 ## 子 Agent、计划、Worktree 与回归验证
 

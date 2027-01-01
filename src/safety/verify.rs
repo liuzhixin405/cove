@@ -45,8 +45,12 @@ pub struct Verification {
 
 /// Checks a task's changes before the agent may report it finished.
 pub trait Verifier: Send + Sync {
-    /// `Ok(None)` when nothing changed since the last verification.
+    /// `Ok(None)` when no checks apply to the current changes.
     fn verify(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<Option<Verification>>>;
+
+    fn failed_checks(&self) -> String {
+        String::new()
+    }
 }
 
 /// Whether the user trusts a project enough to run its auto-detected checks unprompted.
@@ -364,7 +368,18 @@ fn single_crate_rust_test(root: &Path, changed: &[PathBuf]) -> String {
 
 /// Test commands for the project, scoped to the packages the changed files belong to.
 pub fn test_commands(root: &Path, changed: &[PathBuf]) -> Vec<String> {
+    test_plan(root, changed).commands
+}
+
+#[derive(Default)]
+struct CheckPlan {
+    commands: Vec<String>,
+    dotnet_scope: Option<&'static str>,
+}
+
+fn test_plan(root: &Path, changed: &[PathBuf]) -> CheckPlan {
     let mut commands = Vec::new();
+    let mut dotnet_scope = None;
     if root.join("Cargo.toml").is_file() {
         let workspace = std::fs::read_to_string(root.join("Cargo.toml"))
             .is_ok_and(|t| t.lines().any(|l| l.trim() == "[workspace]"));
@@ -433,7 +448,9 @@ pub fn test_commands(root: &Path, changed: &[PathBuf]) -> Vec<String> {
         });
     }
     if dotnet(root) {
-        commands.extend(dotnet_tests(root, changed));
+        let (tests, reason) = dotnet_tests(root, changed);
+        commands.extend(tests);
+        dotnet_scope = Some(reason);
     }
     if let Some(script) = package_script(root, "test")
         && !script.contains("no test specified")
@@ -454,7 +471,10 @@ pub fn test_commands(root: &Path, changed: &[PathBuf]) -> Vec<String> {
         });
     }
     commands.extend(java_tests(root, changed));
-    commands
+    CheckPlan {
+        commands,
+        dotnet_scope,
+    }
 }
 
 /// `python -m compileall -q .` walks every directory, virtualenvs included: byte-compile
@@ -679,15 +699,81 @@ fn nearest<'a>(root: &Path, module: &Path, found: Vec<&'a PathBuf>) -> Vec<&'a P
         .collect()
 }
 
+/// Only an unambiguous, unconditional .slnx can replace explicit project commands.
+/// A .sln may exclude projects per configuration; an XML comment is not a member.
+fn solution_covers(root: &Path, selected: &[&PathBuf]) -> Option<bool> {
+    use xml::reader::XmlEvent;
+
+    let mut solution = None;
+    for entry in std::fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_str()?.to_ascii_lowercase();
+        if name.ends_with(".slnx") {
+            if solution.replace(entry.path()).is_some() {
+                return None;
+            }
+        } else if name.ends_with(".sln") || name.ends_with(".slnf") || name.ends_with("proj") {
+            return None;
+        }
+    }
+    let text = std::fs::read_to_string(solution?).ok()?;
+    if text.contains("<!DOCTYPE") {
+        return None;
+    }
+    let mut members = HashSet::new();
+    let mut stack = Vec::new();
+    for event in xml::EventReader::from_str(&text) {
+        match event.ok()? {
+            XmlEvent::StartElement {
+                name, attributes, ..
+            } => {
+                if name.namespace.is_some() {
+                    return None;
+                }
+                let element = name.local_name.as_str();
+                let parent = stack.last().map(String::as_str);
+                match (parent, element) {
+                    (None, "Solution") if attributes.is_empty() => {}
+                    (Some("Solution" | "Folder"), "Folder" | "File") => {}
+                    (Some("Solution" | "Folder"), "Project") => {
+                        let [path] = attributes.as_slice() else {
+                            return None;
+                        };
+                        if path.name.local_name != "Path" || path.name.namespace.is_some() {
+                            return None;
+                        }
+                        let relative = PathBuf::from(path.value.replace('\\', "/"));
+                        if relative
+                            .components()
+                            .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                        {
+                            return None;
+                        }
+                        members.insert(normalize(&root.join(relative)));
+                    }
+                    _ => return None,
+                }
+                stack.push(name.local_name);
+            }
+            XmlEvent::EndElement { .. } => {
+                stack.pop()?;
+            }
+            XmlEvent::Characters(_) | XmlEvent::CData(_) => return None,
+            _ => {}
+        }
+    }
+    Some(selected.iter().all(|project| members.contains(*project)))
+}
+
 /// `dotnet test` for the test projects that reference (directly or not) a changed
 /// project; `dotnet build` of the changed projects when no test covers them.
-fn dotnet_tests(root: &Path, changed: &[PathBuf]) -> Vec<String> {
+fn dotnet_tests(root: &Path, changed: &[PathBuf]) -> (Vec<String>, &'static str) {
     static REFERENCE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r#"(?i)<ProjectReference\s+Include\s*=\s*"([^"]+)""#).unwrap()
     });
-    let whole = || vec!["dotnet test".to_owned()];
+    let whole = |reason| (vec!["dotnet test".to_owned()], reason);
     if changed.is_empty() {
-        return whole();
+        return whole("unscoped");
     }
     let projects = project_files(root, |name| {
         name.ends_with(".csproj") || name.ends_with(".fsproj") || name.ends_with(".vbproj")
@@ -722,7 +808,7 @@ fn dotnet_tests(root: &Path, changed: &[PathBuf]) -> Vec<String> {
     for path in changed {
         let Some(dir) = owner(root, path, |dir| project_in(dir).is_some()) else {
             // Solution files, shared props, anything outside a project: test everything.
-            return whole();
+            return whole("shared_file");
         };
         owners.extend(project_in(&dir));
     }
@@ -739,19 +825,33 @@ fn dotnet_tests(root: &Path, changed: &[PathBuf]) -> Vec<String> {
         }
         false
     };
-    let mut selected: Vec<String> = tests
-        .iter()
-        .filter(|project| covers(project))
-        .map(|project| format!("{test} {}", shell_path(root, project)))
-        .collect();
-    if selected.is_empty() {
-        selected = owners
+    let selected: Vec<_> = tests.iter().filter(|project| covers(project)).collect();
+    let count = selected.len();
+    if count == 0 {
+        let mut builds: Vec<_> = owners
             .iter()
             .map(|project| format!("dotnet build {}", shell_path(root, project)))
             .collect();
+        builds.sort();
+        return (builds, "no_covering_test");
     }
-    selected.sort();
-    selected
+    let large = count >= 2 && (count * 2 >= tests.len() || count >= 8);
+    if large && solution_covers(root, &selected) == Some(true) {
+        return whole("large_selection");
+    }
+    let mut commands: Vec<_> = selected
+        .into_iter()
+        .map(|project| format!("{test} {}", shell_path(root, project)))
+        .collect();
+    commands.sort();
+    (
+        commands,
+        if large {
+            "coverage_unconfirmed"
+        } else {
+            "small_selection"
+        },
+    )
 }
 
 /// Text marking test projects: VSTest's SDK package, the MSBuild property, and the
@@ -937,7 +1037,8 @@ pub struct CommandVerifier {
     idle: Option<Duration>,
     workspace: Arc<Workspace>,
     authorizer: Arc<dyn Authorizer>,
-    verified: Mutex<Option<u64>>,
+    verified: Mutex<Option<(Option<u64>, u64)>>,
+    snapshots: Option<Arc<crate::session::snapshot::Snapshots>>,
     progress: Option<Arc<Progress>>,
     /// Commands were detected, not configured: tests may join and pre-approval applies.
     detected: Option<(bool, Preapproved)>,
@@ -967,6 +1068,7 @@ impl CommandVerifier {
             workspace,
             authorizer,
             verified: Mutex::new(None),
+            snapshots: None,
             progress: None,
             detected: None,
             evidence: None,
@@ -974,6 +1076,14 @@ impl CommandVerifier {
             baselines: Mutex::default(),
             full_suite: std::sync::OnceLock::new(),
         }
+    }
+
+    pub(super) fn with_snapshots(
+        mut self,
+        snapshots: Option<Arc<crate::session::snapshot::Snapshots>>,
+    ) -> Self {
+        self.snapshots = snapshots;
+        self
     }
 
     /// Stops a check after this long without any sign of work (default 180 s).
@@ -1086,18 +1196,23 @@ impl CommandVerifier {
             .collect()
     }
 
+    #[cfg(test)]
     fn turn_commands(&self, changed: &[PathBuf]) -> Vec<String> {
-        self.commands_for(changed, false)
+        self.commands_for(changed, false).commands
     }
 
+    #[cfg(test)]
     fn commit_commands(&self, changed: &[PathBuf]) -> Vec<String> {
-        self.commands_for(changed, true)
+        self.commands_for(changed, true).commands
     }
 
-    fn commands_for(&self, changed: &[PathBuf], commit: bool) -> Vec<String> {
+    fn commands_for(&self, changed: &[PathBuf], commit: bool) -> CheckPlan {
         let mut commands = self.commands.clone();
+        let mut dotnet_scope = None;
         if let Some((true, _)) = &self.detected {
-            for mut command in test_commands(&self.root, changed) {
+            let tests = test_plan(&self.root, changed);
+            dotnet_scope = tests.dotnet_scope;
+            for mut command in tests.commands {
                 if commit
                     && (command.starts_with("cargo test --lib ")
                         || command.starts_with("cargo test --test "))
@@ -1124,7 +1239,10 @@ impl CommandVerifier {
                 .filter_map(|command| scope_compile(&self.root, command, changed))
                 .collect();
         }
-        commands
+        CheckPlan {
+            commands,
+            dotnet_scope,
+        }
     }
 
     /// Checks run as long as they keep working: stopped after the idle limit without any
@@ -1136,16 +1254,29 @@ impl CommandVerifier {
         )
     }
 
-    fn record(&self, check: CheckRecord) {
+    fn record(
+        &self,
+        check: CheckRecord,
+        tree: Option<&str>,
+        scope: Option<&str>,
+        reuse: Option<&str>,
+    ) {
         if let Some(path) = &self.ledger {
-            let line = serde_json::json!({
+            let mut line = serde_json::json!({
                 "time": crate::session::now(),
                 "cwd": crate::paths::display(&self.root),
-                "command": check.command,
+                "command": check.safe_command(),
                 "status": check.status,
                 "exit_code": check.exit_code,
                 "duration_ms": check.duration_ms,
+                "tree": tree,
+                "dotnet_scope": scope,
+                "reuse_source": reuse,
             });
+            if let Some((session, task)) = self.evidence.as_ref().and_then(|e| e.task()) {
+                line["session_id"] = session.into();
+                line["task_id"] = task.into();
+            }
             let _ = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1175,11 +1306,26 @@ impl CommandVerifier {
                 detail: String::new(),
             });
         }
-        let commands = self.commit_commands(&paths);
+        let commands = self.commands_for(&paths, true);
         // Staged content may hold more than this task: the task's before is no baseline.
-        let verification = self
-            .run(&commands, false, false, staged.map(str::to_owned), cancel)
-            .await?;
+        let epoch = self.evidence.as_ref().map(|e| e.epoch());
+        let run = || {
+            self.run(
+                &commands,
+                false,
+                false,
+                staged.map(str::to_owned),
+                cancel.clone(),
+            )
+        };
+        let mut verification = run().await?;
+        // Only invalidated checks are retryable, not denials, stalls or timeouts.
+        if verification.outcome == Outcome::NotRun
+            && epoch != self.evidence.as_ref().map(|e| e.epoch())
+            && !cancel.is_cancelled()
+        {
+            verification = run().await?;
+        }
         if let Some(evidence) = &self.evidence {
             evidence.set_outcome(verification.outcome.name());
         }
@@ -1194,12 +1340,13 @@ impl CommandVerifier {
     /// `None` is the work tree now.
     async fn run(
         &self,
-        commands: &[String],
+        plan: &CheckPlan,
         baseline: bool,
         after_reply: bool,
         judged: Option<String>,
         cancel: CancellationToken,
     ) -> Result<Verification> {
+        let commands = &plan.commands;
         let stage = if after_reply {
             "回复已结束，自动验证中（无需操作）"
         } else {
@@ -1209,6 +1356,9 @@ impl CommandVerifier {
         let mut summary = String::new();
         let mut detail = String::new();
         let mut outcome = Outcome::Passed;
+        if let Some(evidence) = &self.evidence {
+            evidence.begin_checks();
+        }
         // What the checks run on, and what they judge.
         let before = match &self.evidence {
             Some(_) => work_tree_hash(&self.root, &cancel).await,
@@ -1228,7 +1378,23 @@ impl CommandVerifier {
                     .as_ref()
                     .is_some_and(|evidence| evidence.passed_at(tree, command))
             });
-            if this_task || same_content {
+            let reuse = if this_task {
+                Some("task")
+            } else if same_content {
+                Some("same_content")
+            } else {
+                None
+            };
+            let record = |check| {
+                let tree = if reuse == Some("same_content") {
+                    &judged
+                } else {
+                    &before
+                };
+                let scope = plan.dotnet_scope.filter(|_| command.starts_with("dotnet "));
+                self.record(check, tree.as_deref(), scope, reuse);
+            };
+            if reuse.is_some() {
                 // A pass of this task holds for the work tree now: keep it by content too.
                 if this_task && let (Some(evidence), Some(tree)) = (&self.evidence, &before) {
                     evidence.record_tree_pass(tree, command);
@@ -1241,7 +1407,7 @@ impl CommandVerifier {
                         "already passed on this exact content"
                     }
                 ));
-                self.record(CheckRecord {
+                record(CheckRecord {
                     command: command.clone(),
                     status: "reused".into(),
                     exit_code: Some(0),
@@ -1278,7 +1444,7 @@ impl CommandVerifier {
                         Error::Approval(reason) | Error::Denied(reason) | Error::Unattended(reason),
                     ) => {
                         summary.push_str(&format!("not run  {command} ({reason})\n"));
-                        self.record(CheckRecord {
+                        record(CheckRecord {
                             command: command.clone(),
                             status: "not_run".into(),
                             exit_code: None,
@@ -1305,8 +1471,27 @@ impl CommandVerifier {
                 None => limit.clone(),
             };
             let plain_root = crate::paths::plain(&self.root);
-            let output =
-                process::shell_live(&plain_root, command, watched, cancel.clone(), None).await?;
+            let output = match process::shell_live(
+                &plain_root,
+                command,
+                watched,
+                cancel.clone(),
+                None,
+            )
+            .await
+            {
+                Err(Error::Cancelled) => {
+                    record(CheckRecord {
+                        command: command.clone(),
+                        status: "cancelled".into(),
+                        exit_code: None,
+                        duration_ms: started.elapsed().as_millis(),
+                        evidence: String::new(),
+                    });
+                    return Err(Error::Cancelled);
+                }
+                result => result?,
+            };
             let duration_ms = started.elapsed().as_millis();
             if let Some(progress) = &self.progress {
                 let state = if output.stalled.is_some() {
@@ -1328,18 +1513,31 @@ impl CommandVerifier {
                     )
                     .await;
             }
-            if output.code == Some(0) && !output.timed_out {
-                summary.push_str(&format!("passed   {command}\n"));
+            if output.code == Some(0) && !output.timed_out && output.stalled.is_none() {
                 if let Some(evidence) = &self.evidence {
-                    evidence.record_pass(command);
-                    // Only when nothing changed while it ran: then it tested that content.
-                    if let Some(tree) = &before
-                        && work_tree_hash(&self.root, &cancel).await.as_ref() == Some(tree)
-                    {
+                    if let Some(tree) = &before {
+                        if work_tree_hash(&self.root, &cancel).await.as_ref() != Some(tree) {
+                            if cancel.is_cancelled() {
+                                return Err(Error::Cancelled);
+                            }
+                            evidence.invalidate_checks();
+                            record(CheckRecord {
+                                command: command.clone(),
+                                status: "invalidated".into(),
+                                exit_code: output.code,
+                                duration_ms,
+                                evidence: "检查期间工作区内容改变或无法确认".into(),
+                            });
+                            outcome = Outcome::NotRun;
+                            summary.push_str("检查期间工作区内容改变或无法确认，结果已失效\n");
+                            break;
+                        }
                         evidence.record_tree_pass(tree, command);
                     }
+                    evidence.record_pass(command);
                 }
-                self.record(CheckRecord {
+                summary.push_str(&format!("passed   {command}\n"));
+                record(CheckRecord {
                     command: command.clone(),
                     status: "passed".into(),
                     exit_code: Some(0),
@@ -1356,7 +1554,7 @@ impl CommandVerifier {
                 summary.push_str(&format!(
                     "not run  {command}（卡住，已中止；not verified）\n{reason}\n"
                 ));
-                self.record(CheckRecord {
+                record(CheckRecord {
                     command: command.clone(),
                     status: "stalled".into(),
                     exit_code: None,
@@ -1374,7 +1572,7 @@ impl CommandVerifier {
                     "not run  {command} (timed out after {}s; not verified)\n",
                     timeout.as_secs()
                 ));
-                self.record(CheckRecord {
+                record(CheckRecord {
                     command: command.clone(),
                     status: "timed_out".into(),
                     exit_code: None,
@@ -1408,7 +1606,7 @@ impl CommandVerifier {
                     "passed   {command}（{note}：{}）\n",
                     list(&judged.old, 5)
                 ));
-                self.record(CheckRecord {
+                record(CheckRecord {
                     command: command.clone(),
                     status: "preexisting".into(),
                     exit_code: output.code,
@@ -1431,7 +1629,7 @@ impl CommandVerifier {
                 "$ {command}\n{status}\n{judged_text}{}\n",
                 tail(text.trim(), DETAIL_LIMIT)
             ));
-            self.record(CheckRecord {
+            record(CheckRecord {
                 command: command.clone(),
                 status: "failed".into(),
                 exit_code: output.code,
@@ -1883,38 +2081,115 @@ fn list(names: &[String], limit: usize) -> String {
 use crate::process::tail_bytes as tail;
 
 impl Verifier for CommandVerifier {
+    fn failed_checks(&self) -> String {
+        let Some(evidence) = &self.evidence else {
+            return String::new();
+        };
+        let (checks, _, _) = evidence.snapshot();
+        let details = checks
+            .iter()
+            .rev()
+            .filter_map(|check| {
+                let status = check.failure_status()?;
+                Some(format!("{}（{status}）", check.safe_command()))
+            })
+            .collect::<Vec<_>>()
+            .join("、");
+        crate::text::short(&crate::text::visible_row(&details), 512)
+    }
+
     fn verify(&self, cancel: CancellationToken) -> BoxFuture<'_, Result<Option<Verification>>> {
         Box::pin(async move {
-            let Some(fingerprint) = self.workspace.fingerprint()? else {
+            if !self.enabled() {
                 return Ok(None);
-            };
-            let lock = |verified: &Mutex<Option<u64>>| {
-                verified
+            }
+            let verified = || {
+                self.verified
                     .lock()
-                    .map(|guard| *guard)
                     .map_err(|_| Error::Tool("verification lock poisoned".into()))
             };
-            let changed = self.affecting(self.changed()?, &cancel).await;
-            // Only scratch, ignored or documentation files changed: nothing to check.
-            if changed.is_empty() {
-                return Ok(None);
+            let stamp = || -> Result<_> {
+                Ok((
+                    self.workspace.fingerprint()?,
+                    self.evidence.as_ref().map_or(0, |e| e.epoch()),
+                ))
+            };
+            let mut retried = false;
+            loop {
+                let start = stamp()?;
+                let external = self.evidence.as_ref().is_some_and(|e| e.external_changes());
+                if let Some(evidence) = &self.evidence
+                    && evidence.pending_write()
+                {
+                    evidence.set_outcome("not_run");
+                    return Ok(Some(Verification {
+                        outcome: Outcome::NotRun,
+                        summary: "可能修改文件的后台命令尚未结束，无法确认最终内容".into(),
+                        detail: String::new(),
+                    }));
+                }
+                // A watcher can change files without advancing the tool epoch.
+                if !self.evidence.as_ref().is_some_and(|e| e.detached_writer())
+                    && *verified()? == Some(start)
+                {
+                    return Ok(Some(Verification {
+                        outcome: Outcome::Passed,
+                        summary: String::new(),
+                        detail: String::new(),
+                    }));
+                }
+                *verified()? = None;
+                let mut paths = self.changed()?;
+                let mut unknown = external;
+                if external
+                    && let Some(snapshots) = &self.snapshots
+                    && let Some(first) = snapshots.verification_baseline()
+                    && let Ok((changes, _)) = snapshots.plan(&first, &[]).await
+                {
+                    paths.extend(changes.into_iter().map(|change| PathBuf::from(change.path)));
+                    paths.sort();
+                    paths.dedup();
+                    unknown = false;
+                }
+                let changed = if unknown {
+                    // No reliable before-image: an empty scope selects the whole suite.
+                    Vec::new()
+                } else {
+                    self.affecting(paths, &cancel).await
+                };
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if !unknown && changed.is_empty() {
+                    return Ok(None);
+                }
+                let commands = self.commands_for(&changed, false);
+                if commands.commands.is_empty() {
+                    return Ok(None);
+                }
+                // A file-only baseline cannot undo a command's changes.
+                let mut verification = self
+                    .run(&commands, !external, true, None, cancel.clone())
+                    .await?;
+                if start != stamp()? {
+                    if let Some(evidence) = &self.evidence {
+                        evidence.invalidate_checks();
+                    }
+                    if !retried {
+                        retried = true;
+                        continue;
+                    }
+                    verification.outcome = Outcome::NotRun;
+                    verification.summary = "验证期间工作区持续变化，结果已失效".into();
+                    verification.detail.clear();
+                } else if verification.outcome == Outcome::Passed {
+                    *verified()? = Some(start);
+                }
+                if let Some(evidence) = &self.evidence {
+                    evidence.set_outcome(verification.outcome.name());
+                }
+                return Ok(Some(verification));
             }
-            let commands = self.turn_commands(&changed);
-            if commands.is_empty() || lock(&self.verified)? == Some(fingerprint) {
-                return Ok(None);
-            }
-            let verification = self.run(&commands, true, true, None, cancel).await?;
-            if verification.outcome == Outcome::Passed {
-                *self
-                    .verified
-                    .lock()
-                    .map_err(|_| Error::Tool("verification lock poisoned".into()))? =
-                    Some(fingerprint);
-            }
-            if let Some(evidence) = &self.evidence {
-                evidence.set_outcome(verification.outcome.name());
-            }
-            Ok(Some(verification))
         })
     }
 }
@@ -2093,7 +2368,10 @@ mod tests {
             "{commands:?}"
         );
         assert!(commands.contains(&"dotnet test".to_owned()), "{commands:?}");
-        let checks = ["echo run >> runs.log".to_owned()];
+        let checks = CheckPlan {
+            commands: vec!["echo run >> runs.log".to_owned()],
+            ..Default::default()
+        };
         for _ in 0..2 {
             let verification = verifier
                 .run(&checks, true, false, None, CancellationToken::new())
@@ -2170,7 +2448,8 @@ mod tests {
                 input: None,
             }),
         )
-        .with_evidence(evidence.clone());
+        .with_evidence(evidence.clone())
+        .with_ledger(data.path().join("checks.jsonl"));
         let runs = || {
             let text = std::fs::read(&log).unwrap_or_default();
             String::from_utf8_lossy(&text)
@@ -2197,7 +2476,12 @@ mod tests {
         assert_eq!(runs(), 1);
         // The next task: its own passes start empty, the content's stay.
         evidence.reset();
-        let again = commit(staged).await;
+        let again = commit(staged.clone()).await;
+        let lines = std::fs::read_to_string(data.path().join("checks.jsonl")).unwrap();
+        let reused: serde_json::Value =
+            serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        assert_eq!(reused["tree"], staged);
+        assert_eq!(reused["reuse_source"], "same_content");
         assert_eq!(again.outcome, Outcome::Passed);
         assert!(
             again
@@ -2361,6 +2645,171 @@ mod tests {
             }),
         )
         .with_detection(true, Arc::new(|_| true))
+    }
+
+    #[tokio::test]
+    async fn shell_scope_uses_the_task_snapshot_not_preexisting_changes() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        write(&root, "existing.py", "preexisting");
+        let snapshots = crate::session::snapshot::Snapshots::open(data.path(), &root)
+            .await
+            .unwrap();
+        snapshots.snapshot("before").await.unwrap();
+        let evidence = Arc::new(Evidence::default());
+        let mut verifier = verifier_with_deleted_scratch(&root, data.path(), &[], &[])
+            .with_evidence(evidence.clone())
+            .with_snapshots(Some(snapshots));
+        verifier.commands = vec!["git hash-object missing.py".into()];
+        write(&root, "notes.md", "documentation");
+        evidence.observe(
+            "shell",
+            &serde_json::json!({"command":"echo doc > notes.md"}),
+            &Default::default(),
+        );
+        assert!(
+            verifier
+                .verify(CancellationToken::new())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        write(&root, "new.py", "changed");
+        evidence.observe(
+            "shell",
+            &serde_json::json!({"command":"echo changed > new.py"}),
+            &Default::default(),
+        );
+        let result = verifier
+            .verify(CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Failed);
+        assert!(verifier.failed_checks().contains("missing.py（失败）"));
+    }
+
+    #[tokio::test]
+    async fn commit_retries_once_and_logs_the_invalidated_check() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "--quiet"]);
+        write(&root, "a.py", "old");
+        let ledger = data.path().join("checks.jsonl");
+        let mut verifier = verifier_with_deleted_scratch(&root, data.path(), &["a.py"], &[])
+            .with_evidence(Arc::new(Evidence::default()))
+            .with_ledger(ledger.clone());
+        verifier.detected = None;
+        verifier.commands = vec!["echo generated > generated.txt".into()];
+        let result = verifier
+            .verify_commit(&[PathBuf::from("a.py")], None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::Passed);
+        let rows = std::fs::read_to_string(ledger).unwrap();
+        let statuses: Vec<_> = rows
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["status"].clone())
+            .collect();
+        assert_eq!(statuses, ["invalidated", "passed"]);
+    }
+
+    #[tokio::test]
+    async fn detached_writer_allows_checks_but_moved_writer_blocks_them() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let evidence = Arc::new(Evidence::default());
+        let mut verifier = verifier_with_deleted_scratch(&root, data.path(), &[], &[])
+            .with_evidence(evidence.clone());
+        verifier.detected = None;
+        verifier.commands = vec!["git hash-object missing.py".into()];
+        for (id, detached, expected) in [(1, true, Outcome::Failed), (2, false, Outcome::NotRun)] {
+            evidence.observe(
+                "shell",
+                &serde_json::json!({"command":"npm run dev","run_in_background":detached}),
+                &crate::tools::ToolOutput {
+                    content: format!("[background #{id}] running"),
+                    ..Default::default()
+                },
+            );
+            evidence.begin_task("next");
+            let result = verifier
+                .verify(CancellationToken::new())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.outcome, expected);
+            if detached {
+                assert!(verifier.failed_checks().contains("missing.py"));
+                evidence.observe("edit", &serde_json::json!({}), &Default::default());
+                assert!(verifier.failed_checks().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_check_that_keeps_changing_the_tree_cannot_pass() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        git(&root, &["init", "--quiet"]);
+        write(&root, "a.py", "old");
+        let evidence = Arc::new(Evidence::default());
+        let mut verifier = verifier_with_deleted_scratch(&root, data.path(), &["a.py"], &[])
+            .with_evidence(evidence.clone());
+        verifier.commands = vec!["echo run >> runs.log".into()];
+        let result = verifier
+            .verify(CancellationToken::new())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.outcome, Outcome::NotRun);
+        assert!(!evidence.passed(&verifier.commands[0]));
+        let runs = std::fs::read(root.join("runs.log")).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&runs)
+                .replace('\0', "")
+                .matches("run")
+                .count(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn shell_changes_recheck_even_without_a_new_file_tool_edit() {
+        for edit_first in [true, false] {
+            let data = tempfile::tempdir().unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            write(&root, "a.py", "a = 1");
+            let evidence = Arc::new(Evidence::default());
+            let mut verifier = verifier_with_deleted_scratch(
+                &root,
+                data.path(),
+                if edit_first { &["a.py"] } else { &[] },
+                &[],
+            )
+            .with_evidence(evidence.clone());
+            verifier.detected = None;
+            write(&root, "required.py", "ok");
+            verifier.commands = vec!["git hash-object required.py".into()];
+            let verify = || verifier.verify(CancellationToken::new());
+            if edit_first {
+                assert_eq!(verify().await.unwrap().unwrap().outcome, Outcome::Passed);
+                evidence.observe("read", &serde_json::json!({}), &Default::default());
+                assert_eq!(verify().await.unwrap().unwrap().outcome, Outcome::Passed);
+            }
+            std::fs::remove_file(root.join("required.py")).unwrap();
+            evidence.observe(
+                "shell",
+                &serde_json::json!({"command":"rm required.py"}),
+                &Default::default(),
+            );
+            assert_eq!(verify().await.unwrap().unwrap().outcome, Outcome::Failed);
+        }
     }
 
     #[test]
@@ -2586,6 +3035,78 @@ mod tests {
         );
         let line = std::fs::read_to_string(&ledger).unwrap();
         assert!(line.contains("\"status\":\"stalled\""), "{line}");
+    }
+
+    #[test]
+    fn dotnet_coalesces_only_large_selections_covered_by_the_default_solution() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let changed = [PathBuf::from("Core/A.cs")];
+        write(root, "Core/Core.csproj", "<Project/>");
+        for (n, k, merge) in [
+            (11, 0, false),
+            (11, 1, false),
+            (11, 2, false),
+            (11, 5, false),
+            (11, 6, true),
+            (11, 10, true),
+            (20, 7, false),
+            (20, 8, true),
+        ] {
+            let mut solution = String::from("<Solution><Folder Name=\"/Tests/\">");
+            for i in 0..n {
+                let path = format!("T{i}/T{i}.csproj");
+                let reference = if i < k {
+                    r#"<ProjectReference Include="../Core/Core.csproj" />"#
+                } else {
+                    ""
+                };
+                write(
+                    root,
+                    &path,
+                    &format!("<Project><IsTestProject>true</IsTestProject>{reference}</Project>"),
+                );
+                solution.push_str(&format!(r#"<Project Path="{path}" />"#));
+            }
+            solution.push_str("</Folder></Solution>");
+            write(root, "App.slnx", &solution);
+            let commands = test_commands(root, &changed);
+            if merge {
+                assert_eq!(commands, ["dotnet test"], "{k}/{n}");
+            } else if k == 0 {
+                assert_eq!(commands, ["dotnet build Core/Core.csproj"]);
+            } else {
+                assert_eq!(commands.len(), k);
+                assert_eq!(commands[0], "dotnet test T0/T0.csproj");
+            }
+        }
+        write(
+            root,
+            "global.json",
+            r#"{"test":{"runner":"Microsoft.Testing.Platform"}}"#,
+        );
+        assert_eq!(test_commands(root, &changed), ["dotnet test"]);
+        let solution = std::fs::read_to_string(root.join("App.slnx")).unwrap();
+        let project = r#"<Project Path="T0/T0.csproj" />"#;
+        for replacement in [
+            "",
+            "<!-- <Project Path=\"T0/T0.csproj\" /> -->",
+            r#"<Project Path="T0/T0.csproj"><Build Project="false" /></Project>"#,
+            "<broken>",
+        ] {
+            write(root, "App.slnx", &solution.replace(project, replacement));
+            let commands = test_commands(root, &changed);
+            assert_eq!(commands.len(), 8);
+            assert_eq!(commands[0], "dotnet test --project T0/T0.csproj");
+        }
+        std::fs::remove_file(root.join("App.slnx")).unwrap();
+        write(root, "Root.csproj", "<Project/>");
+        assert_eq!(test_commands(root, &changed).len(), 8);
+        write(root, "App.slnx", &solution);
+        assert_eq!(test_commands(root, &changed).len(), 8);
+        std::fs::remove_file(root.join("Root.csproj")).unwrap();
+        write(root, "Other.sln", "");
+        assert_eq!(test_commands(root, &changed).len(), 8);
     }
 
     #[test]
@@ -2957,7 +3478,10 @@ mod tests {
             }),
         )
         .with_detection(true, Arc::new(|_| true));
-        let checks = [format!("{python} -m pytest -q tests/test_calc.py")];
+        let checks = CheckPlan {
+            commands: vec![format!("{python} -m pytest -q tests/test_calc.py")],
+            ..Default::default()
+        };
         // The change keeps add working; test_legacy failed before it.
         let kept = format!("{original}\n\ndef unused():\n    return 0\n");
         workspace

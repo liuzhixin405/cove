@@ -142,14 +142,17 @@ impl SnapshotInfo {
 /// A planned change of a restore: what happens to `path` when the snapshot is applied.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Planned {
-    /// "restore" (modified since), "recreate" (deleted since) or "remove" (created since).
+    /// "restore" (modified), "recreate" (deleted), "remove" (created) or "nested" (skipped).
     pub action: &'static str,
     pub path: String,
+    pub(super) target_blob: String,
+    pub(super) current_blob: String,
 }
 
 #[derive(Default)]
 struct State {
     task_first: Option<String>,
+    missed_baseline: bool,
     /// The current task's request, for the label of its snapshot.
     task_request: String,
     /// Whether the current task has its snapshot; later file-tool edits in the task
@@ -745,11 +748,6 @@ impl Snapshots {
         Ok((hash, created))
     }
 
-    async fn snapshot_locked(&self, label: &str) -> Result<(String, bool)> {
-        let tree = self.stage().await?;
-        self.commit_staged(label, tree).await
-    }
-
     /// Commits the staged `tree` unless it equals the latest snapshot.
     async fn commit_staged(&self, label: &str, tree: String) -> Result<(String, bool)> {
         let parent = self.head().await;
@@ -960,6 +958,14 @@ impl Snapshots {
             .and_then(|state| state.task_first.clone())
     }
 
+    pub(crate) fn verification_baseline(&self) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        if state.missed_baseline {
+            return None;
+        }
+        state.task_first.clone()
+    }
+
     pub fn reset_task(&self) {
         self.begin_task("");
     }
@@ -968,6 +974,7 @@ impl Snapshots {
     pub fn begin_task(&self, request: &str) {
         if let Ok(mut state) = self.state.lock() {
             state.task_first = None;
+            state.missed_baseline = false;
             state.task_taken = false;
             state.task_request = crate::text::short(request, 120);
         }
@@ -1033,10 +1040,24 @@ impl Snapshots {
     pub async fn plan(&self, target: &str, paths: &[String]) -> Result<(Vec<Planned>, String)> {
         let _guard = self.lock.lock().await;
         let tree = self.stage().await?;
+        self.plan_staged(target, paths, &tree).await
+    }
+
+    async fn plan_staged(
+        &self,
+        target: &str,
+        paths: &[String],
+        tree: &str,
+    ) -> Result<(Vec<Planned>, String)> {
+        for path in paths {
+            safe_relative(path)?;
+        }
         let mut args = vec![
+            "--literal-pathspecs",
             "diff",
             "--cached",
-            "--name-status",
+            "--raw",
+            "--no-abbrev",
             "--no-renames",
             "-z",
             target,
@@ -1048,103 +1069,71 @@ impl Snapshots {
             args.extend(paths.iter().map(String::as_str));
         }
         let raw = self.git_bytes(&args).await?;
-        let raw = String::from_utf8_lossy(&raw);
+        let raw = std::str::from_utf8(&raw)
+            .map_err(|_| invalid("快照包含非 UTF-8 路径，无法安全预览恢复"))?;
         let mut fields = raw.split('\0').filter(|field| !field.is_empty());
         let mut planned = Vec::new();
         let excluded = self.excluded();
-        while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
             // Left out now (it may sit in an older snapshot): a restore never touches it.
             if excluded.covers(path) {
                 continue;
             }
+            let mut parts = meta.trim_start_matches(':').split_whitespace();
+            let modes = (parts.next(), parts.next());
+            let (Some(target_blob), Some(current_blob)) = (parts.next(), parts.next()) else {
+                return Err(invalid("快照差异缺少文件版本"));
+            };
             planned.push(Planned {
-                action: match status.chars().next() {
-                    Some('A') => "remove",
-                    Some('D') => "recreate",
+                action: match (modes, parts.next_back()) {
+                    ((Some("160000"), _) | (_, Some("160000")), _) => "nested",
+                    (_, Some("A")) => "remove",
+                    (_, Some("D")) => "recreate",
                     _ => "restore",
                 },
                 path: path.to_owned(),
+                target_blob: target_blob.to_owned(),
+                current_blob: current_blob.to_owned(),
             });
         }
         let mut hasher = Sha256::new();
-        for part in [target, tree.as_str()]
+        for part in [target, tree]
             .into_iter()
             .chain(paths.iter().map(String::as_str))
+            .chain(planned.iter().flat_map(|item| [item.action, &item.path]))
         {
             hasher.update(part.as_bytes());
             hasher.update([0]);
         }
-        let token = format!("{:x}", hasher.finalize())[..8].to_owned();
+        let token = format!("{:x}", hasher.finalize());
         Ok((planned, token))
     }
 
     /// Restores `target` (the whole tree, or only `paths`) after snapshotting the
     /// current state, which is returned so the restore itself can be undone.
-    pub async fn restore(&self, target: &SnapshotInfo, paths: &[String]) -> Result<String> {
-        for path in paths {
-            safe_relative(path)?;
-        }
+    pub async fn restore(
+        &self,
+        target: &SnapshotInfo,
+        paths: &[String],
+        token: &str,
+    ) -> Result<String> {
         let _guard = self.lock.lock().await;
+        let tree = self.stage().await?;
+        let (planned, current) = self.plan_staged(&target.hash, paths, &tree).await?;
+        if current != token {
+            return Err(invalid("预览之后工作区发生了变化；请重新预览"));
+        }
         let (backup, _) = self
-            .snapshot_locked(&format!("before restore to {}", target.short()))
+            .commit_staged(&format!("before restore to {}", target.short()), tree)
             .await?;
         let hash = target.hash.as_str();
-        let mut diff = vec![
-            "diff",
-            "--raw",
-            "-z",
-            "--no-renames",
-            "--diff-filter=A",
-            hash,
-            backup.as_str(),
-            "--",
-        ];
-        if paths.is_empty() {
-            diff.push(".");
-        } else {
-            diff.extend(paths.iter().map(String::as_str));
-        }
-        let raw = self.git_bytes(&diff).await?;
-        let raw = String::from_utf8_lossy(&raw).into_owned();
-        let excluded = self.excluded();
-        let mut created = Vec::new();
-        let mut fields = raw.split('\0').filter(|field| !field.is_empty());
-        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
-            let mode = meta
-                .trim_start_matches(':')
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or_default();
-            if !excluded.covers(path) {
-                created.push((mode == "160000", path.to_owned()));
-            }
-        }
-        let existing: Vec<String> = if paths.is_empty() {
-            vec![".".into()]
-        } else {
-            let mut list = Vec::new();
-            for path in paths.iter().filter(|path| !excluded.covers(path)) {
-                if self
-                    .git(&["cat-file", "-e", &format!("{hash}:{path}")])
-                    .await
-                    .is_ok()
-                {
-                    list.push(path.clone());
-                }
-            }
-            list
-        };
-        let tree_files = self.git(&["ls-tree", "-r", "--name-only", hash]).await?;
         let mut errors = Vec::new();
-        // Older snapshots may hold paths left out now: restore only the files still covered.
-        let restored: Vec<&str> = if paths.is_empty() {
-            tree_files
-                .lines()
-                .filter(|path| !path.is_empty() && !excluded.covers(path))
-                .collect()
-        } else {
-            existing.iter().map(String::as_str).collect()
-        };
+        // Never check out an unpreviewed path, not even as part of a directory.
+        let restored: Vec<_> = planned
+            .iter()
+            .filter(|item| matches!(item.action, "restore" | "recreate"))
+            .map(|item| item.path.as_str())
+            .collect();
         if !restored.is_empty() {
             let list = self.excludes.with_extension("restore");
             let mut names = restored.join("\0");
@@ -1169,9 +1158,12 @@ impl Snapshots {
             }
         }
         let mut nested = Vec::new();
-        for (gitlink, path) in created {
-            if gitlink {
+        for Planned { action, path, .. } in planned {
+            if action == "nested" {
                 nested.push(path);
+                continue;
+            }
+            if action != "remove" {
                 continue;
             }
             let Ok(relative) = safe_relative(&path) else {
@@ -1343,6 +1335,12 @@ impl ToolExecutor for Snapshotting {
                     _ = cancel.cancelled() => return Err(Error::Cancelled),
                 }
             }
+            if warning.is_some()
+                && let Ok(mut state) = self.snapshots.state.lock()
+                && state.task_first.is_none()
+            {
+                state.missed_baseline = true;
+            }
             let mut output = self.inner.execute(name, input, cancel).await?;
             if let Some(warning) = warning {
                 output.content.push('\n');
@@ -1417,6 +1415,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn git_restore_and_backup_preserve_edit_undo_and_reject_new_drift() {
+        if !git_available() {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().canonicalize().unwrap();
+        let path = root.join("a.txt");
+        let created = root.join("new").join("b.txt");
+        std::fs::write(&path, "before").unwrap();
+        let store = crate::session::Store::open(data.path()).unwrap();
+        let workspace = crate::session::workspace::Workspace::new(root.clone(), store).unwrap();
+        let snapshots = Snapshots::open(data.path(), &root).await.unwrap();
+        snapshots.snapshot("start").await.unwrap();
+        let target = snapshots.resolve("#1").await.unwrap();
+        let checkpoints = [workspace.begin().unwrap()];
+        workspace.replace(&path, Some("before"), "agent").unwrap();
+        workspace.create_dirs(created.parent().unwrap()).unwrap();
+        workspace.replace(&created, None, "new").unwrap();
+        let (planned, token) = snapshots.plan(&target.hash, &[]).await.unwrap();
+        let checks = workspace.check_restore(&checkpoints, &planned).unwrap();
+        let backup = snapshots.restore(&target, &[], &token).await.unwrap();
+        workspace.record_restore(checks).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"before");
+        assert!(!created.exists());
+        assert!(workspace.undo().is_err());
+
+        workspace.activate(Some(&checkpoints[0])).unwrap();
+        let backup = snapshots.resolve(&backup).await.unwrap();
+        let (planned, token) = snapshots.plan(&backup.hash, &[]).await.unwrap();
+        workspace.check_restore(&checkpoints, &planned).unwrap();
+        std::fs::write(&path, "external").unwrap();
+        assert!(workspace.check_restore(&checkpoints, &planned).is_err());
+        std::fs::write(&path, "before").unwrap();
+        workspace.begin().unwrap();
+        let checks = workspace.check_restore(&checkpoints, &planned).unwrap();
+        snapshots.restore(&backup, &[], &token).await.unwrap();
+        workspace.record_restore(checks).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"agent");
+        assert_eq!(std::fs::read(&created).unwrap(), b"new");
+
+        workspace.activate(Some(&checkpoints[0])).unwrap();
+        workspace.undo().unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"before");
+        assert!(!created.exists());
+    }
+
+    #[tokio::test]
+    async fn snapshot_plans_protect_external_edits_across_tasks_but_allow_unrelated_paths() {
+        if !git_available() {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let root = work.path().canonicalize().unwrap();
+        let path = root.join("a.txt");
+        std::fs::write(&path, "before").unwrap();
+        let store = crate::session::Store::open(data.path()).unwrap();
+        let workspace = crate::session::workspace::Workspace::new(root.clone(), store).unwrap();
+        let snapshots = Snapshots::open(data.path(), &root).await.unwrap();
+        let (hash, _) = snapshots.snapshot("start").await.unwrap();
+        let checkpoints = [workspace.begin().unwrap()];
+        workspace.replace(&path, Some("before"), "agent").unwrap();
+        let (planned, _) = snapshots.plan(&hash, &[]).await.unwrap();
+        workspace.check_restore(&checkpoints, &planned).unwrap();
+        std::fs::write(&path, "user").unwrap();
+        assert!(workspace.check_restore(&checkpoints, &planned).is_err());
+        workspace.record_read(&path, b"user");
+        workspace
+            .replace_checked(&path, Some(b"user"), b"user and agent", true)
+            .unwrap();
+        workspace.begin().unwrap();
+        std::fs::write(root.join("other"), "shell").unwrap();
+        for paths in [vec![], vec!["a.txt".to_owned()]] {
+            let (planned, _) = snapshots.plan(&hash, &paths).await.unwrap();
+            assert!(workspace.check_restore(&checkpoints, &planned).is_err());
+        }
+        let paths = ["other".to_owned()];
+        let (planned, token) = snapshots.plan(&hash, &paths).await.unwrap();
+        workspace.check_restore(&checkpoints, &planned).unwrap();
+        let target = snapshots.resolve("#1").await.unwrap();
+        snapshots.restore(&target, &paths, &token).await.unwrap();
+        assert!(!root.join("other").exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"user and agent");
+    }
+
+    #[tokio::test]
     async fn snapshots_capture_shell_effects_and_restores_are_undoable() {
         if !git_available() {
             return;
@@ -1444,17 +1529,18 @@ mod tests {
         let target = snapshots.resolve("#2").await.unwrap();
         assert_eq!(target.hash, first);
         let (planned, token) = snapshots.plan(&target.hash, &[]).await.unwrap();
-        assert!(planned.contains(&Planned {
-            action: "remove",
-            path: "new/dir/b.txt".into()
-        }));
+        assert!(
+            planned
+                .iter()
+                .any(|p| p.action == "remove" && p.path == "new/dir/b.txt")
+        );
         assert!(
             planned
                 .iter()
                 .any(|p| p.action == "restore" && p.path == "a.txt")
         );
         assert!(!planned.iter().any(|p| p.path.starts_with("target")));
-        let backup = snapshots.restore(&target, &[]).await.unwrap();
+        let backup = snapshots.restore(&target, &[], &token).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
             "one\r\n"
@@ -1464,23 +1550,29 @@ mod tests {
         // The work tree changed, so the same preview token no longer matches.
         let (_, again) = snapshots.plan(&target.hash, &[]).await.unwrap();
         assert_ne!(again, token);
+        assert!(snapshots.restore(&target, &[], &token).await.is_err());
         // Undo the undo, then restore only one file.
         let backup = snapshots.resolve(&backup[..8]).await.unwrap();
-        snapshots.restore(&backup, &[]).await.unwrap();
+        let (_, token) = snapshots.plan(&backup.hash, &[]).await.unwrap();
+        snapshots.restore(&backup, &[], &token).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(work.path().join("new/dir/b.txt")).unwrap(),
             "b"
         );
-        snapshots
-            .restore(&target, &["a.txt".into(), "new/dir/b.txt".into()])
-            .await
-            .unwrap();
+        let paths = ["a.txt".into(), "new/dir/b.txt".into()];
+        let (_, token) = snapshots.plan(&target.hash, &paths).await.unwrap();
+        snapshots.restore(&target, &paths, &token).await.unwrap();
         assert_eq!(
             std::fs::read_to_string(work.path().join("a.txt")).unwrap(),
             "one\r\n"
         );
         assert!(!work.path().join("new/dir/b.txt").exists());
-        assert!(snapshots.restore(&target, &["../x".into()]).await.is_err());
+        assert!(
+            snapshots
+                .plan(&target.hash, &["../x".into()])
+                .await
+                .is_err()
+        );
         let diff = snapshots.diff(&first).await.unwrap();
         assert!(diff.trim().is_empty() || !diff.contains("a.txt"), "{diff}");
     }
@@ -1740,16 +1832,12 @@ mod tests {
         std::fs::write(root.join("a.txt"), "two").unwrap();
         let (now, _) = snapshots.snapshot("now").await.unwrap();
         assert_eq!(tree_paths(&snapshots, &now).await, ["a.txt"]);
-        let (planned, _) = snapshots.plan(&old, &[]).await.unwrap();
-        assert_eq!(
-            planned,
-            [Planned {
-                action: "restore",
-                path: "a.txt".into()
-            }]
-        );
+        let (planned, token) = snapshots.plan(&old, &[]).await.unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].action, "restore");
+        assert_eq!(planned[0].path, "a.txt");
         let target = snapshots.resolve(&old[..10]).await.unwrap();
-        snapshots.restore(&target, &[]).await.unwrap();
+        snapshots.restore(&target, &[], &token).await.unwrap();
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "one");
         assert_eq!(
             std::fs::read_to_string(root.join(".codeatlas/index.db")).unwrap(),

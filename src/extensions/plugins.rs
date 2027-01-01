@@ -324,10 +324,21 @@ pub async fn install_git(
             "plugin source must be an https://, ssh:// or git@host:path URL".into(),
         ));
     }
+    install_validated_git(root, url, subdir, name, cancel).await
+}
+
+async fn install_validated_git(
+    root: &Path,
+    url: &str,
+    subdir: Option<&str>,
+    name: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<Plugin> {
     std::fs::create_dir_all(root)?;
-    let staging = root.join(format!(".staging-{}", uuid::Uuid::new_v4().simple()));
+    // Git runs in root; keep Windows verbatim prefixes out of its arguments.
+    let target = format!(".staging-{}", uuid::Uuid::new_v4().simple());
+    let staging = root.join(&target);
     let result = async {
-        let target = staging.to_string_lossy().into_owned();
         git(
             &[
                 "clone",
@@ -573,8 +584,8 @@ mod tests {
             r#"{"name":"demo","version":"1.0"}"#,
         )
         .unwrap();
-        let _ = git(&["add", "."], source.path(), &cancel).await;
-        if git(
+        git(&["add", "."], source.path(), &cancel).await.unwrap();
+        git(
             &[
                 "-c",
                 "user.name=t",
@@ -589,25 +600,21 @@ mod tests {
             &cancel,
         )
         .await
-        .is_err()
-        {
-            return;
-        }
+        .unwrap();
         let data = tempfile::tempdir().unwrap();
+        let root = data.path().canonicalize().unwrap().join("plugins");
+        let local = crate::paths::plain(source.path());
+        let url = local.to_string_lossy();
         // Local paths are refused as sources.
-        assert!(
-            install_git(
-                &data.path().join("plugins"),
-                &source.path().to_string_lossy(),
-                None,
-                None,
-                &cancel
-            )
+        assert!(install_git(&root, &url, None, None, &cancel).await.is_err());
+        assert!(!root.exists());
+
+        let plugin = install_validated_git(&root, &url, None, None, &cancel)
             .await
-            .is_err()
-        );
-        assert!(
-            std::fs::read_dir(data.path().join("plugins")).map_or(true, |mut d| d.next().is_none())
-        );
+            .unwrap();
+        assert_eq!(plugin.dir, root.join("demo"));
+        assert!(plugin.git);
+        assert!(plugin.dir.join("manifest.json").is_file());
+        assert_eq!(std::fs::read_dir(root).unwrap().count(), 1);
     }
 }

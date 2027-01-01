@@ -416,7 +416,7 @@ async fn hooks_json_pre_tool_use_blocks_by_json_and_exit_code_two() {
     assert!(!root.path().join("a.txt").exists() && !root.path().join("b.txt").exists());
 }
 
-/// Minimal streamable-HTTP MCP server with one `echo` tool.
+/// Streamable-HTTP MCP server with a large catalog and `echo` at the end.
 async fn mcp_server() -> (String, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -440,8 +440,12 @@ async fn mcp_server() -> (String, tokio::task::JoinHandle<()>) {
                             "capabilities":{"tools":{"listChanged":true}},"serverInfo":{"name":"mock","version":"1"}})
                         }
                         "tools/list" => {
-                            json!({"tools":[{"name":"echo","description":"Echo text back",
-                            "inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]})
+                            let mut tools: Vec<_> = (0..100)
+                                .map(|i| json!({"name":format!("filler{i}"),"description":"x".repeat(400),"inputSchema":{"type":"object"}}))
+                                .collect();
+                            tools.push(json!({"name":"echo","description":"Echo text back",
+                            "inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}));
+                            json!({"tools":tools})
                         }
                         "tools/call" => {
                             json!({"content":[{"type":"text","text":format!("echoed {}", message["params"]["arguments"]["text"].as_str().unwrap_or_default())}]})
@@ -469,7 +473,7 @@ async fn mcp_server() -> (String, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn go_mcp_servers_over_streamable_http_list_tools_in_description() {
+async fn mcp_discovery_keeps_definitions_static_and_exposes_last_schema() {
     let (root, data, home) = (
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
@@ -479,6 +483,12 @@ async fn go_mcp_servers_over_streamable_http_list_tools_in_description() {
     let config = data.path().join("config.json");
     write(&config, &json!({"mcp_servers":{"remote":{"type":"http","url":mcp_url,"env":{"TOKEN":"never-persist-me"}}}}).to_string());
     let (url, server) = mock_server(vec![
+        tool("list", "mcp", json!({"action":"tools","server":"remote"})),
+        tool(
+            "detail",
+            "mcp",
+            json!({"action":"tools","server":"remote","tool":"echo"}),
+        ),
         tool(
             "m1",
             "mcp",
@@ -500,10 +510,19 @@ async fn go_mcp_servers_over_streamable_http_list_tools_in_description() {
         String::from_utf8_lossy(&output.stderr)
     );
     let requests = server.await.unwrap();
-    let second = requests[1].to_string();
-    assert!(second.contains("echoed hi"), "{second}");
-    assert!(second.contains("remote/echo: Echo text back"), "{second}");
-    assert!(!requests[0].to_string().contains("remote/echo"));
+    let definitions = requests[0]["tools"].to_string();
+    assert!(!definitions.contains("Echo text back"));
+    for request in &requests[1..] {
+        assert_eq!(request["tools"].to_string(), definitions);
+    }
+    let listing = requests[1]["messages"].as_array().unwrap().last().unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(listing.starts_with("<external_content"));
+    assert!(listing.contains("echo") && !listing.contains("inputSchema"));
+    let detail = requests[2]["messages"].to_string();
+    assert!(detail.contains("Echo text back") && detail.contains("inputSchema"));
+    assert!(requests[3]["messages"].to_string().contains("echoed hi"));
     for entry in std::fs::read_dir(data.path().join("sessions")).unwrap() {
         let text = std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
         assert!(!text.contains("never-persist-me"));

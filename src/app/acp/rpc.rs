@@ -2,7 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{Mutex, mpsc, oneshot},
 };
 
@@ -151,9 +151,29 @@ async fn read_messages(
     outgoing: &Outgoing,
     client: &Client,
 ) -> anyhow::Result<()> {
-    let mut input = BufReader::new(tokio::io::stdin()).lines();
-    while let Some(line) = input.next_line().await? {
-        let message = match serde_json::from_str::<Value>(&line) {
+    // Leave room for a base64-encoded 32 MiB attachment and the JSON envelope.
+    const MAX_LINE: u64 = 48 * 1024 * 1024;
+    let mut input = BufReader::new(tokio::io::stdin());
+    loop {
+        let mut line = Vec::new();
+        let size = (&mut input)
+            .take(MAX_LINE + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if size == 0 {
+            break;
+        }
+        if size as u64 > MAX_LINE {
+            while !line.ends_with(b"\n") {
+                line.clear();
+                if (&mut input).take(8192).read_until(b'\n', &mut line).await? == 0 {
+                    break;
+                }
+            }
+            error(outgoing, Value::Null, -32600, "ACP 消息超过 48 MiB")?;
+            continue;
+        }
+        let message = match serde_json::from_slice::<Value>(&line) {
             Ok(message) => message,
             Err(parse_error) => {
                 error(outgoing, Value::Null, -32700, parse_error.to_string())?;

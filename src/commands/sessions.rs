@@ -349,6 +349,7 @@ fn auth_method(provider: &str, key_source: &str) -> String {
         "bedrock" => "Amazon Bedrock",
         "anthropic" | "claude" => "Anthropic API",
         "openai" => "OpenAI API",
+        "openai-responses" => "OpenAI Responses",
         "deepseek" => "DeepSeek",
         "openrouter" => "OpenRouter",
         "openai-compatible" => "OpenAI 兼容端点",
@@ -1826,6 +1827,11 @@ async fn undo_overview(app: &Application) -> Result<()> {
 
 async fn undo_preview(app: &Application, target: &str, paths: Vec<String>) -> Result<()> {
     let snapshots = snapshots(app)?;
+    match std::fs::remove_file(pending_path(app)) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
     let target = snapshots.resolve(target).await?;
     let paths: Vec<String> = paths
         .into_iter()
@@ -1853,6 +1859,13 @@ async fn undo_preview(app: &Application, target: &str, paths: Vec<String>) -> Re
         text.push_str("  没有差异，无需恢复。\n");
         say(&text)?;
         return Ok(());
+    }
+    if let Err(err) = app
+        .workspace
+        .check_restore(&app.session.checkpoints, &planned)
+    {
+        say(&text)?;
+        return Err(err);
     }
     text.push_str(
         "恢复前会先为当前状态创建快照，所以这次恢复本身也能撤销。\n运行 /undo confirm 执行（在此之前工作区若有变化会被拒绝）。\n",
@@ -1890,7 +1903,7 @@ async fn undo_apply(app: &mut Application) -> Result<()> {
             "有待处理的工具调用；请先 /continue 完成，或用 /resolve <call-id> executed|not-run 确认，再恢复".into(),
         ));
     }
-    let (_, current) = snapshots.plan(&pending.target.hash, &pending.paths).await?;
+    let (planned, current) = snapshots.plan(&pending.target.hash, &pending.paths).await?;
     if current != pending.token {
         return Err(Error::Workspace(format!(
             "预览之后工作区发生了变化；请重新预览：{}",
@@ -1911,13 +1924,19 @@ async fn undo_apply(app: &mut Application) -> Result<()> {
             CancellationToken::new(),
         )
         .await?;
+    let checks = app
+        .workspace
+        .check_restore(&app.session.checkpoints, &planned)?;
     app.session.messages.push(Message::notice(format!(
         "Operator requested a Git snapshot restore to {}. Inspect files before further editing.",
         pending.target.short()
     )));
     app.store.save(&app.session)?;
     let _ = std::fs::remove_file(&path);
-    let backup = snapshots.restore(&pending.target, &pending.paths).await?;
+    let backup = snapshots
+        .restore(&pending.target, &pending.paths, &pending.token)
+        .await?;
+    let recorded = app.workspace.record_restore(checks);
     let scope = if pending.paths.is_empty() {
         "the whole work tree (file and Shell effects)".to_owned()
     } else {
@@ -1930,6 +1949,12 @@ async fn undo_apply(app: &mut Application) -> Result<()> {
     )));
     app.session.state = State::Completed;
     app.store.save(&app.session)?;
+    recorded.map_err(|err| {
+        Error::Workspace(format!(
+            "已恢复，但未能更新检查点：{err}；恢复前的状态已保存为快照 {}，请手动核对",
+            &backup[..10]
+        ))
+    })?;
     say(&format!(
         "已从快照 {} 恢复{}。之前的验证结果已失效。\n撤销这次恢复：/undo {}（恢复前的快照）。\n",
         pending.target.short(),

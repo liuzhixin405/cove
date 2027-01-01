@@ -19,7 +19,7 @@ struct Running {
 
 impl Running {
     async fn start(root: tempfile::TempDir, data: tempfile::TempDir, base_url: &str) -> Self {
-        Self::start_inner(root, data, base_url, "bypass", false).await
+        Self::start_inner(root, data, base_url, "bypass", false, "mock-model").await
     }
 
     async fn start_with_permission(
@@ -28,7 +28,7 @@ impl Running {
         base_url: &str,
         permission: &str,
     ) -> Self {
-        Self::start_inner(root, data, base_url, permission, true).await
+        Self::start_inner(root, data, base_url, permission, true, "mock-model").await
     }
 
     async fn start_inner(
@@ -37,6 +37,7 @@ impl Running {
         base_url: &str,
         permission: &str,
         needs_shell: bool,
+        model: &str,
     ) -> Self {
         let mut command = Command::new(common::exe());
         command
@@ -45,7 +46,7 @@ impl Running {
                 "--provider",
                 "openai",
                 "--model",
-                "mock-model",
+                model,
                 "--base-url",
                 base_url,
                 "--permission",
@@ -312,6 +313,10 @@ async fn ac1_initialize_uses_protocol_v1_and_keeps_stdout_json_rpc_only() {
     assert_eq!(response["result"]["agentInfo"]["name"], "cove");
     assert_eq!(response["result"]["agentCapabilities"]["loadSession"], true);
     assert_eq!(
+        response["result"]["agentCapabilities"]["promptCapabilities"]["image"],
+        true
+    );
+    assert_eq!(
         response["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"],
         true
     );
@@ -372,6 +377,61 @@ async fn ac2_session_prompt_streams_agent_text_and_ends_the_turn() {
     assert_eq!(answer, "你好！");
     agent.stop().await;
     model.await.unwrap();
+}
+
+#[tokio::test]
+async fn acp_failed_verification_returns_the_check_and_records_an_interruption() {
+    let mut replies = vec![tools_response(&[(
+        "w",
+        "write",
+        json!({"path":"a.txt","content":"new"}),
+    )])];
+    replies.extend((0..8).map(|_| text_response("unchanged")));
+    let (url, model) = mock_model(replies).await;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().to_path_buf();
+    let data = tempfile::tempdir().unwrap();
+    let check = "git hash-object missing-timeout.txt";
+    std::fs::write(
+        data.path().join("config.json"),
+        json!({"done_verify_commands":[check]}).to_string(),
+    )
+    .unwrap();
+    let mut agent = Running::start(root, data, &url).await;
+    initialize(&mut agent).await;
+    agent
+        .send(json!({
+            "jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}
+        }))
+        .await;
+    let session = agent.next().await;
+    agent.send(json!({
+        "jsonrpc":"2.0","id":3,"method":"session/prompt",
+        "params":{"sessionId":session["result"]["sessionId"],"prompt":[{"type":"text","text":"write a.txt"}]}
+    })).await;
+    let mut updates = Vec::new();
+    loop {
+        let message = agent.next().await;
+        if message["id"] == 3 {
+            assert!(
+                message["error"]["message"]
+                    .as_str()
+                    .is_some_and(|s| s.contains(check)),
+                "{message}; {updates:?}"
+            );
+            break;
+        }
+        updates.push(message);
+    }
+    let ledger = std::fs::read_to_string(agent._data.path().join("tasks.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(ledger.trim()).unwrap();
+    assert_eq!(entry["stop"], "verify");
+    assert_eq!(entry["completed"], false);
+    assert_eq!(entry["verification"], "failed");
+    assert_eq!(entry["error_kind"], "E5009");
+    assert_eq!(entry["failed_checks"], json!([check]));
+    agent.stop().await;
+    model.abort();
 }
 
 #[tokio::test]
@@ -661,6 +721,57 @@ async fn closing_stdin_during_an_approval_cancels_the_prompt() {
 }
 
 #[tokio::test]
+async fn acp_invalid_prompt_structure_is_rejected_before_queueing() {
+    let (url, model, first_seen) = mock_stalled_first().await;
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().to_path_buf();
+    let mut agent = Running::start(root, tempfile::tempdir().unwrap(), &url).await;
+    initialize(&mut agent).await;
+    let mut sessions = Vec::new();
+    for id in [2, 3] {
+        agent
+            .send(json!({"jsonrpc":"2.0","id":id,"method":"session/new","params":{"cwd":cwd}}))
+            .await;
+        sessions.push(agent.next().await["result"]["sessionId"].clone());
+    }
+    assert_ne!(sessions[0], sessions[1]);
+    agent
+        .send(json!({"jsonrpc":"2.0","id":4,"method":"session/prompt",
+            "params":{"sessionId":sessions[0],"prompt":[{"type":"text","text":"占用名额"}]}}))
+        .await;
+    tokio::time::timeout(Duration::from_secs(20), first_seen)
+        .await
+        .unwrap()
+        .unwrap();
+    for blocks in [
+        json!("not an array"),
+        json!([]),
+        json!([{"type":"text","text":"  "}]),
+        json!([{"type":"text","text":123}]),
+        json!([{"type":"resource_link"}]),
+        json!([{"type":"image"}]),
+        json!([{"type":"resource","resource":{"text":"x","blob":"YQ=="}}]),
+        json!([{"type":"text","text":"x"},{"type":"audio"}]),
+    ] {
+        agent
+            .send(json!({"jsonrpc":"2.0","id":5,"method":"session/prompt",
+                "params":{"sessionId":sessions[1],"prompt":blocks}}))
+            .await;
+        loop {
+            let reply = agent.next().await;
+            if reply["params"]["sessionId"] == sessions[0] {
+                continue;
+            }
+            assert_eq!(reply["id"], 5, "{reply}");
+            assert_eq!(reply["error"]["code"], -32602, "{reply}");
+            break;
+        }
+    }
+    agent.stop().await;
+    model.abort();
+}
+
+#[tokio::test]
 async fn ac6_cancel_completes_the_turn_and_the_session_can_run_again() {
     let (url, model, first_seen) = mock_stalled_first().await;
     let root = tempfile::tempdir().unwrap();
@@ -875,10 +986,191 @@ async fn ac11_protocol_errors_do_not_terminate_the_connection() {
 }
 
 #[tokio::test]
+async fn acp_rejects_invalid_protocol_versions() {
+    let mut agent = Running::start(
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        "http://127.0.0.1:1",
+    )
+    .await;
+    for version in [json!(65536), json!(-1), json!("1"), json!(1.5), Value::Null] {
+        let mut request = init_request();
+        request["params"]["protocolVersion"] = version;
+        agent.send(request).await;
+        assert_eq!(agent.next().await["error"]["code"], -32602);
+    }
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn acp_negotiates_uint16_protocol_versions() {
+    for version in [0, 1, 2, 65535] {
+        let mut agent = Running::start(
+            tempfile::tempdir().unwrap(),
+            tempfile::tempdir().unwrap(),
+            "http://127.0.0.1:1",
+        )
+        .await;
+        let mut request = init_request();
+        request["params"]["protocolVersion"] = json!(version);
+        agent.send(request).await;
+        assert_eq!(agent.next().await["result"]["protocolVersion"], 1);
+        agent.stop().await;
+    }
+}
+
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+async fn prompt(agent: &mut Running, session: &Value, blocks: Value) -> Value {
+    agent
+        .send(json!({"jsonrpc":"2.0","id":3,"method":"session/prompt",
+        "params":{"sessionId":session,"prompt":blocks}}))
+        .await;
+    loop {
+        let message = agent.next().await;
+        if message["id"] == 3 {
+            return message;
+        }
+    }
+}
+
+#[tokio::test]
+async fn acp_images_and_blobs_reach_vision_and_replay_as_placeholders() {
+    let (url, model) = mock_model(vec![text_response("收到"); 3]).await;
+    let mut agent = Running::start_inner(
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        &url,
+        "bypass",
+        false,
+        "gpt-4o",
+    )
+    .await;
+    initialize(&mut agent).await;
+    agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":agent._root.path()}})).await;
+    let session = agent.next().await["result"]["sessionId"].clone();
+    let image = json!({"type":"image","mimeType":"image/jpeg","data":PNG});
+    for blocks in [
+        json!([{"type":"text","text":"看图"},image]),
+        json!([image]),
+        json!([{"type":"resource","resource":{"uri":"file:///pixel.png","blob":PNG}},
+            {"type":"resource","resource":{"uri":"file:///note","blob":"aGVsbG8="}}]),
+    ] {
+        let reply = prompt(&mut agent, &session, blocks).await;
+        assert_eq!(reply["result"]["stopReason"], "end_turn", "{reply}");
+    }
+    let requests = model.await.unwrap();
+    for (request, expected) in requests.iter().zip([
+        "看图",
+        "See the attached files.",
+        "Resource file:///pixel.png",
+    ]) {
+        let parts = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|m| m["role"] == "user")
+            .unwrap()["content"]
+            .as_array()
+            .unwrap();
+        assert!(
+            parts
+                .iter()
+                .any(|part| part["image_url"]["url"] == format!("data:image/png;base64,{PNG}"))
+        );
+        assert!(parts.iter().any(|part| {
+            part["text"]
+                .as_str()
+                .is_some_and(|text| text.contains(expected))
+        }));
+    }
+    assert!(
+        requests[2]["messages"]
+            .to_string()
+            .contains("file:///note:\\nhello")
+    );
+    let (root, data) = agent.stop().await;
+    let mut restored = Running::start(root, data, &url).await;
+    initialize(&mut restored).await;
+    restored.send(json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"cwd":restored._root.path(),"sessionId":session}})).await;
+    let mut count = 0;
+    loop {
+        let message = restored.next().await;
+        assert!(!message.to_string().contains(PNG));
+        if message["id"] == 2 {
+            assert!(message.get("result").is_some());
+            break;
+        }
+        if message["params"]["update"]["content"]["text"] == "[图片 image/png]" {
+            count += 1;
+        }
+    }
+    assert_eq!(count, 3);
+    restored.stop().await;
+}
+
+#[tokio::test]
+async fn acp_bad_blocks_reject_the_entire_prompt_before_nonvision_fallback() {
+    let (url, model) = mock_model(vec![text_response("收到")]).await;
+    let mut agent = Running::start(
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        &url,
+    )
+    .await;
+    initialize(&mut agent).await;
+    agent.send(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":agent._root.path()}})).await;
+    let session = agent.next().await["result"]["sessionId"].clone();
+    for bad in [
+        json!({"type":"image","data":"%%%"}),
+        json!({"type":"image","data":"aGVsbG8="}),
+        json!({"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwC"}),
+        json!({"type":"resource","resource":{"uri":"file:///bad","blob":"YQBi"}}),
+        json!({"type":"resource","resource":{"uri":"file:///bad","blob":"/w=="}}),
+        json!({"type":"resource","resource":{"uri":"file:///bad"}}),
+        json!({"type":"audio"}),
+    ] {
+        let reply = prompt(
+            &mut agent,
+            &session,
+            json!([{"type":"text","text":"DO-NOT-SEND"},bad]),
+        )
+        .await;
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+        let reason = reply["error"]["message"].as_str().unwrap();
+        assert!(
+            reason.contains('2') && reason.contains(bad["type"].as_str().unwrap()),
+            "{reason}"
+        );
+        if bad["type"] == "resource" {
+            assert!(reason.contains("file:///bad"));
+        }
+        assert!(!model.is_finished());
+    }
+    let reply = prompt(
+        &mut agent,
+        &session,
+        json!([{"type":"image","data":PNG,"mimeType":"image/png"}]),
+    )
+    .await;
+    assert_eq!(reply["result"]["stopReason"], "end_turn");
+    let messages = model.await.unwrap()[0]["messages"].to_string();
+    assert!(
+        messages.contains("image omitted")
+            && !messages.contains(PNG)
+            && !messages.contains("DO-NOT-SEND")
+    );
+    agent.stop().await;
+}
+
+#[tokio::test]
 async fn ac12_resource_links_and_embedded_text_reach_the_model() {
     let (url, model) = mock_model(vec![text_response("资源已收到。")]).await;
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().to_path_buf();
+    std::fs::write(cwd.join("local.txt"), "MUST-NOT-ATTACH").unwrap();
     let mut agent = Running::start(root, tempfile::tempdir().unwrap(), &url).await;
     initialize(&mut agent).await;
     agent
@@ -895,7 +1187,7 @@ async fn ac12_resource_links_and_embedded_text_reach_the_model() {
                 "sessionId":session_id,
                 "prompt":[
                     {"type":"resource_link","uri":"https://example.test/guide"},
-                    {"type":"resource","resource":{"uri":"file:///embedded.txt","text":"embedded payload"}}
+                    {"type":"resource","resource":{"uri":"file:///embedded.txt","text":"embedded payload @local.txt"}}
                 ]
             }
         }))
@@ -910,7 +1202,8 @@ async fn ac12_resource_links_and_embedded_text_reach_the_model() {
     let requests = model.await.unwrap();
     let serialized = requests[0]["messages"].to_string();
     assert!(serialized.contains("https://example.test/guide"));
-    assert!(serialized.contains("embedded payload"));
+    assert!(serialized.contains("embedded payload @local.txt"));
+    assert!(!serialized.contains("MUST-NOT-ATTACH"));
     agent.stop().await;
 }
 

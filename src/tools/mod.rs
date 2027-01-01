@@ -917,6 +917,7 @@ impl LocalTools {
         expected: Option<&[u8]>,
         data: &[u8],
         edit: Option<EditSpec>,
+        allow_reread: bool,
     ) -> Result<()> {
         if let Some(stack) = self.overlay() {
             let relative = path
@@ -925,7 +926,7 @@ impl LocalTools {
             return stack.write(relative, expected, data, edit);
         }
         if let Some(workspace) = &self.workspace {
-            workspace.replace_bytes(path, expected, data)
+            workspace.replace_checked(path, expected, data, allow_reread)
         } else {
             replace_file_bytes(path, expected, Some(data))
         }
@@ -1057,6 +1058,11 @@ impl LocalTools {
                 last + 1
             ));
         }
+        if (last >= offset || total == 0)
+            && let Some(workspace) = &self.workspace
+        {
+            workspace.record_read(&path, &bytes);
+        }
         Ok(out.trim_end().to_owned())
     }
 
@@ -1091,7 +1097,7 @@ impl LocalTools {
         let Some(existing) = existing else {
             let content = line_endings::for_new_file(&self.root, &path, &args.content);
             let data = content.as_bytes();
-            self.replace(&path, None, data, None)?;
+            self.replace(&path, None, data, None, false)?;
             self.files.record(&path, data);
             return Ok(format!(
                 "Created {shown} ({} bytes, {lines} lines)",
@@ -1112,7 +1118,7 @@ impl LocalTools {
             })?,
             None => content.into_bytes(),
         };
-        self.replace(&path, Some(&existing), &data, None)?;
+        self.replace(&path, Some(&existing), &data, None, true)?;
         self.files.record(&path, &data);
         Ok(format!(
             "Overwrote {shown} ({} bytes, {lines} lines{})",
@@ -1136,7 +1142,13 @@ impl LocalTools {
             new: args.new,
             replace_all: args.replace_all,
         };
-        self.replace(&path, Some(&existing), &data, Some(edit))?;
+        self.replace(
+            &path,
+            Some(&existing),
+            &data,
+            Some(edit),
+            applied.note.is_empty(),
+        )?;
         self.files.record(&path, &data);
         let mut out = format!(
             "Edited {shown}: {} replacement(s){}",

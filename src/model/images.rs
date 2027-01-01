@@ -19,7 +19,7 @@ pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 pub const READ_MAX_FILE: u64 = 5 * 1024 * 1024;
 pub const READ_MAX_DIMENSION: u32 = 4096;
 /// Attachments may start larger; they are scaled down before sending.
-const ATTACH_MAX_FILE: u64 = 32 * 1024 * 1024;
+pub(crate) const ATTACH_MAX_FILE: u64 = 32 * 1024 * 1024;
 const DECODE_MAX_DIMENSION: u32 = 16_384;
 /// Text attachments are clipped to this many bytes.
 const TEXT_ATTACH_LIMIT: usize = 200 * 1024;
@@ -77,14 +77,27 @@ fn encode(part: Vec<u8>, media_type: &str) -> ImagePart {
 /// is sent unchanged; otherwise it is scaled and re-encoded (PNG keeps
 /// transparency when small enough, else JPEG with falling quality).
 pub fn prepare(bytes: &[u8]) -> Result<ImagePart> {
+    prepare_inner(bytes, false)
+}
+
+/// Protocol inputs must fail before starting a task, even for a truncated small image.
+pub(crate) fn prepare_checked(bytes: &[u8]) -> Result<ImagePart> {
+    prepare_inner(bytes, true)
+}
+
+fn prepare_inner(bytes: &[u8], validate: bool) -> Result<ImagePart> {
     let media_type = sniff(bytes).ok_or_else(|| Error::Tool("not a supported image".into()))?;
     let (width, height) = dimensions(bytes)?;
-    if width.max(height) <= MAX_DIMENSION && bytes.len() <= MAX_BYTES {
+    let fits = width.max(height) <= MAX_DIMENSION && bytes.len() <= MAX_BYTES;
+    if fits && !validate {
         return Ok(encode(bytes.to_vec(), media_type));
     }
     let mut image = reader(bytes, media_type)
         .decode()
         .map_err(|err| Error::Tool(format!("cannot decode image: {err}")))?;
+    if fits {
+        return Ok(encode(bytes.to_vec(), media_type));
+    }
     if width.max(height) > MAX_DIMENSION {
         image = image.resize(
             MAX_DIMENSION,

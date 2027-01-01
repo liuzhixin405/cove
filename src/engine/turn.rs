@@ -61,6 +61,17 @@ pub trait TurnHook: Send + Sync {
     /// Just before `task_end`: what this run of the task did (the trace records it).
     fn task_stats(&self, _stats: &TaskStats) {}
 
+    /// One compaction decision can use a precomputed summary or several model requests.
+    fn compact_result(
+        &self,
+        _session: &Session,
+        _trigger: &str,
+        _status: &str,
+        _before: usize,
+        _after: usize,
+    ) {
+    }
+
     /// After a task ends; `completed` is false for errors, limits and cancellation.
     fn task_end<'a>(&'a self, _session: &'a Session, _completed: bool) -> BoxFuture<'a, ()> {
         Box::pin(async {})

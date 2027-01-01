@@ -634,7 +634,10 @@ pub fn print_report(report: &TaskReport) -> std::io::Result<()> {
         Some(crate::safety::verify::Outcome::NotRun) => "验证未运行",
         None => "无自动验证",
     };
-    let stop = report.stop.map(|stop| stop.note());
+    let stop = report.stop.map(|stop| stop.note()).or_else(|| {
+        (report.verification == Some(crate::safety::verify::Outcome::Failed))
+            .then(|| "自动检查失败".to_owned())
+    });
     if console::rich() {
         let seconds = console::active().map_or(0.0, |console| console.elapsed());
         let verification = if report.verification.is_some() {

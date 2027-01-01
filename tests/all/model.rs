@@ -158,6 +158,95 @@ fn write_config(data: &Path, config: Value) {
 }
 
 #[tokio::test]
+async fn responses_round_trip_preserves_order_and_parallel_call_ids() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("a.txt"), "first-probe").unwrap();
+    std::fs::write(root.path().join("b.txt"), "second-probe").unwrap();
+    let message = |text: &str| {
+        json!({
+            "type":"message","role":"assistant","content":[{"type":"output_text","text":text}]
+        })
+    };
+    let call = |id: &str, path: &str| {
+        json!({
+            "type":"function_call","id":format!("fc_{id}"),"call_id":id,"name":"read",
+            "arguments":json!({"path":path}).to_string(),"status":"completed"
+        })
+    };
+    let reply = |output: Value, text: &str| {
+        let delta = json!({"type":"response.output_text.delta","output_index":0,"delta":text});
+        let terminal = json!({"type":"response.completed","response":{
+            "status":"completed","output":output,"usage":{"input_tokens":100,"output_tokens":7,
+            "input_tokens_details":{"cached_tokens":64}}
+        }});
+        ok(format!(
+            "data: {delta}\n\nevent: response.completed\ndata: {terminal}\n\n"
+        ))
+    };
+    let (url, server) = mock_server(vec![
+        reply(
+            json!([
+                message("checking"),
+                {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"opaque"},
+                call("one","a.txt"),call("two","b.txt"),message("waiting")
+            ]),
+            "checking",
+        ),
+        reply(json!([message("done-probe")]), "done-probe"),
+    ])
+    .await;
+    write_config(
+        data.path(),
+        json!({
+            "provider":{"name":"openai-responses","base_url":format!("{url}/responses"),"api_key":"test-key"},
+            "model":"gpt-6.3-astra","effort":"high"
+        }),
+    );
+    let mut command = cove(root.path(), data.path());
+    command.args(["-p", "Read a.txt and b.txt"]);
+    let output = run(command, None).await;
+    assert_success(&output);
+    assert!(String::from_utf8_lossy(&output.stdout).contains("done-probe"));
+    let seen = server.await.unwrap();
+    assert!(seen[0].headers.starts_with("post /v1/responses "));
+    assert!(seen[0].headers.contains("authorization: bearer test-key"));
+    let body = &seen[0].body;
+    assert_eq!(body["store"], false);
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["reasoning"]["effort"], "high");
+    assert!(body["instructions"].is_string() && body["max_output_tokens"].is_number());
+    for key in ["messages", "max_tokens", "max_completion_tokens"] {
+        assert!(body.get(key).is_none());
+    }
+    let tools = body["tools"].as_array().unwrap();
+    assert!(
+        !tools.is_empty()
+            && tools
+                .iter()
+                .all(|t| t["strict"] == false && t["name"].is_string())
+    );
+    let input = seen[1].body["input"].as_array().unwrap();
+    let start = input
+        .iter()
+        .position(|item| item["content"] == "checking")
+        .unwrap();
+    let items = &input[start..];
+    assert_eq!(
+        items[1],
+        json!({"type":"reasoning","summary":[],"encrypted_content":"opaque"})
+    );
+    assert_eq!(items[4]["content"], "waiting");
+    for (n, id, text) in [(0, "one", "first-probe"), (1, "two", "second-probe")] {
+        assert_eq!(items[2 + n]["type"], "function_call");
+        assert_eq!(items[2 + n]["call_id"], id);
+        assert_eq!(items[5 + n]["type"], "function_call_output");
+        assert_eq!(items[5 + n]["call_id"], id);
+        assert!(items[5 + n]["output"].as_str().unwrap().contains(text));
+    }
+}
+
+#[tokio::test]
 async fn million_window_compaction_handles_stream_truncation_and_success() {
     use cove::{
         domain::{Block, Message, Role},

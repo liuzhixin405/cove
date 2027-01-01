@@ -24,7 +24,7 @@ use crate::{
     agents::subagent::{AllowedTools, READ_TOOLS, WithSubAgent},
     app::ui::{ConsoleInput, ReplInput, consume_events, print_error, print_report, print_text},
     config::Settings,
-    domain::{Error, Message, Progress, Provider, Result, UserInput},
+    domain::{Block, Error, Message, Progress, Provider, Result, UserInput},
     engine::agent::{Agent, Ledger, Limits},
     extensions::hooks::{HookState, Hooks, Lifecycle},
     extensions::mcp::{Mcp, McpArgs},
@@ -32,7 +32,7 @@ use crate::{
     memory::store::Memory,
     model::routing::{ModelPolicy, Purpose},
     safety::permission::{Authorizer, Effect, Permissions},
-    safety::verify::{Outcome, Verifier},
+    safety::verify::Verifier,
     session::workspace::Workspace,
     session::{CallState, Lease, Session, SessionPersistence, State, Store},
     tools::ToolExecutor,
@@ -304,9 +304,35 @@ pub(crate) async fn assemble(
     });
     // The memories each task is given: recorded by recall, read by the task ledger.
     let injected = Arc::new(crate::memory::recall::Injected::default());
+    let models = crate::commands::agents::catalog(&settings, router.clone());
+    // Dream runs on the background model, whose window may differ from the main one's.
+    let background_budget: Arc<dyn Fn() -> usize + Send + Sync> = {
+        let router = router.clone();
+        let models = models.clone();
+        Arc::new(move || {
+            let model = router
+                .model_for(Purpose::Background)
+                .unwrap_or_else(|| router.main_model());
+            models.budget(&model).0
+        })
+    };
+    let sessions = crate::commands::sessions::Services::start(
+        &settings,
+        &store,
+        memory,
+        authorizer.clone(),
+        background.clone(),
+        background_budget,
+        usage.clone(),
+        rules.clone(),
+        preferences,
+        injected.clone(),
+    )
+    .await;
     let gates = crate::safety::gates::Assembly::new(
         &settings,
         crate::safety::gates::Parts {
+            snapshots: sessions.snapshots.clone(),
             permissions: permissions.clone(),
             input: input.clone(),
             workspace: workspace.clone(),
@@ -322,8 +348,8 @@ pub(crate) async fn assemble(
             ledger: ledger.clone(),
             project_context: Some(project_context.clone()),
             trust: Arc::new(crate::config::trust::StoreTrust),
-            rules: rules.clone(),
-            injected: Some(injected.clone()),
+            rules,
+            injected: Some(injected),
         },
     );
     let browser_path = crate::commands::workflows::browser_path(&settings);
@@ -340,7 +366,6 @@ pub(crate) async fn assemble(
         browser_path,
         interactive_browser: interactive_browser.clone(),
     });
-    let models = crate::commands::agents::catalog(&settings, router.clone());
     let agents = crate::commands::agents::hub(
         &settings,
         models.clone(),
@@ -364,30 +389,6 @@ pub(crate) async fn assemble(
         inner: workflow_tools,
         hub: agents.clone(),
     });
-    // Dream runs on the background model, whose window may differ from the main one's.
-    let background_budget: Arc<dyn Fn() -> usize + Send + Sync> = {
-        let router = router.clone();
-        let models = models.clone();
-        Arc::new(move || {
-            let model = router
-                .model_for(Purpose::Background)
-                .unwrap_or_else(|| router.main_model());
-            models.budget(&model).0
-        })
-    };
-    let sessions = crate::commands::sessions::Services::start(
-        &settings,
-        &store,
-        memory,
-        authorizer.clone(),
-        background.clone(),
-        background_budget,
-        usage.clone(),
-        rules,
-        preferences,
-        injected,
-    )
-    .await;
     let agent_tools = sessions.wrap_tools(agent_tools, settings.permission);
     let mut agent = Agent::new(
         provider.clone(),
@@ -1286,10 +1287,11 @@ impl Application {
             return;
         };
         let context = rebuilt.then(|| self.context_estimate(&self.session.messages) as u64);
-        // Only the Anthropic protocol sends thinking and effort; others use the model's own.
-        let thinking = if !matches!(self.settings.protocol, crate::config::Protocol::Anthropic) {
+        let thinking = if matches!(self.settings.protocol, crate::config::Protocol::Openai) {
             "默认".to_owned()
-        } else if self.settings.thinking == Some(crate::model::provider::Thinking::Disabled) {
+        } else if matches!(self.settings.protocol, crate::config::Protocol::Anthropic)
+            && self.settings.thinking == Some(crate::model::provider::Thinking::Disabled)
+        {
             "关闭".to_owned()
         } else {
             self.settings
@@ -1321,7 +1323,11 @@ impl Application {
     pub(crate) fn record_failure(&self, source: &str, err: &Error) {
         let logged = matches!(
             err,
-            Error::Provider(_) | Error::Limit(_) | Error::Stopped(_) | Error::Cancelled
+            Error::Provider(_)
+                | Error::Limit(_)
+                | Error::Stopped(_)
+                | Error::Verification { .. }
+                | Error::Cancelled
         ) || matches!(err, Error::Session(text)
                 if text.starts_with("未知命令") || text.contains("的参数不对")
                     || text.starts_with("unknown command") || text.starts_with("invalid arguments"));
@@ -1824,22 +1830,20 @@ impl Application {
     }
 
     pub(crate) async fn execute(&mut self, prompt: Option<String>) -> Result<()> {
-        self.execute_with(prompt, None).await
-    }
-
-    pub(crate) async fn execute_acp(
-        &mut self,
-        prompt: String,
-        events: mpsc::Sender<crate::domain::Event>,
-        cancel: CancellationToken,
-    ) -> Result<()> {
-        self.execute_with(prompt.into(), Some((events, cancel)))
-            .await
+        let (prompt, attachments) = match prompt {
+            Some(prompt) => {
+                let (text, blocks) = self.take_attachments(&prompt)?;
+                (Some(text), blocks)
+            }
+            None => (None, Vec::new()),
+        };
+        self.execute_with(prompt, attachments, None).await
     }
 
     async fn execute_with(
         &mut self,
         prompt: Option<String>,
+        attachments: Vec<Block>,
         event_sink: Option<(mpsc::Sender<crate::domain::Event>, CancellationToken)>,
     ) -> Result<()> {
         let acp_frontend = event_sink.is_some();
@@ -1851,13 +1855,13 @@ impl Application {
         if prompt.is_none() {
             self.thaw(true).await?;
         }
-        let (prompt, attachments) = match prompt {
-            Some(prompt) => {
-                let (text, blocks) = self.take_attachments(&prompt)?;
-                (Some(text), blocks)
+        let prompt = prompt.map(|text| {
+            if text.trim().is_empty() && !attachments.is_empty() {
+                "See the attached files.".to_owned()
+            } else {
+                text
             }
-            None => (None, Vec::new()),
-        };
+        });
         crate::commands::agents::before_task(self)?;
         // Interrupted calls whose outcome can be told from the workspace (or that have
         // no effects) are settled; a new message closes what is left of the old batch.
@@ -1943,6 +1947,13 @@ impl Application {
         // The task's journal folds into the snapshot: files at rest are complete.
         let flushed = self.store.flush(&self.session);
         let report = match result {
+            Err(Error::Verification { report, checks }) => {
+                flushed?;
+                if !acp_frontend {
+                    print_report(&report)?;
+                }
+                return Err(Error::Verification { report, checks });
+            }
             // cove stopped the task (call quota, no progress): the summary still shows
             // what was done, and the stop is the outcome (`-p` exits non-zero).
             Err(Error::Stopped(stopped)) => {
@@ -1966,17 +1977,6 @@ impl Application {
         flushed?;
         if !acp_frontend {
             print_report(&report)?;
-        }
-        if report.verification == Some(Outcome::Failed) {
-            let message = "自动验证仍未通过，任务尚未完成；可让模型继续修复，或用 /diff 查看改动";
-            if let Some(events) = &acp_events {
-                events
-                    .send(crate::domain::Event::Notice(message.into()))
-                    .await
-                    .map_err(|_| Error::Session("ACP event receiver closed".into()))?;
-                return Ok(());
-            }
-            return Err(Error::Tool(message.into()));
         }
         if report.unrecovered_tool_failure && self.settings.one_shot {
             return Err(Error::Tool(format!(
@@ -2151,6 +2151,7 @@ impl Application {
                 let protocol = match self.settings.protocol {
                     crate::config::Protocol::Anthropic => "Anthropic",
                     crate::config::Protocol::Openai => "OpenAI 兼容",
+                    crate::config::Protocol::Responses => "OpenAI Responses",
                 };
                 let call_state = |state: &CallState| match state {
                     CallState::Planned => "未开始",

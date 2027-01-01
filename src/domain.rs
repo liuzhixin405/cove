@@ -18,6 +18,11 @@ pub enum Error {
     /// summary; the report says what was done.
     #[error("{}", .0.stop.message())]
     Stopped(Box<crate::engine::agent::Stopped>),
+    #[error("自动验证仍未通过，任务尚未完成{checks}；可用 /continue 继续修复，或用 /diff 查看改动")]
+    Verification {
+        report: Box<crate::engine::agent::TaskReport>,
+        checks: String,
+    },
     #[error("需要批准或已被拒绝：{0}")]
     Approval(String),
     /// The user said no to a call; the model hears it and goes on.

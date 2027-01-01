@@ -294,8 +294,8 @@ impl Acceptance {
             failed_checks: report
                 .checks
                 .iter()
-                .filter(|check| check.status == "failed")
-                .map(|check| check.command.as_str())
+                .filter(|check| check.failure_status().is_some())
+                .map(CheckRecord::safe_command)
                 .collect(),
             failures: session.task_failures,
             review: report.review.as_ref().map(|review| review.outcome.as_str()),
@@ -317,6 +317,18 @@ impl TurnHook for Acceptance {
             *started = Some(crate::session::now());
         }
         Box::pin(async { None })
+    }
+
+    fn task_end_with_verification<'a>(
+        &'a self,
+        session: &'a Session,
+        completed: bool,
+        verification: Option<crate::safety::verify::Outcome>,
+    ) -> BoxFuture<'a, ()> {
+        if let Some(outcome) = verification {
+            self.evidence.set_outcome(outcome.name());
+        }
+        self.task_end(session, completed)
     }
 
     fn task_end<'a>(&'a self, session: &'a Session, completed: bool) -> BoxFuture<'a, ()> {

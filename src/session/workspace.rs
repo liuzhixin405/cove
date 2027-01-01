@@ -1,11 +1,13 @@
 use std::{
     borrow::Cow,
+    collections::HashMap,
     io::Write,
     path::{Component, Path, PathBuf},
     sync::Mutex,
 };
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use similar::TextDiff;
 
 use crate::{
@@ -129,12 +131,32 @@ struct Change {
     before: Option<Image>,
     after: Option<Image>,
     state: ChangeState,
+    /// The original before-image no longer isolates the agent's work.
+    #[serde(default)]
+    external: bool,
+    /// Only for Git restores: ordinary undo must still require the tool's own after-image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restored: Option<RestoreStamp>,
+    /// Only a successful model-facing read since this edit can confirm drift.
+    #[serde(skip)]
+    reread: Option<[u8; 32]>,
     #[serde(default)]
     intended: Option<String>,
     /// Base64 of an intended content that is not UTF-8.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     intended_raw: Option<String>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RestoreStamp {
+    /// The target blob, not whatever another writer may leave just after checkout.
+    blob: String,
+    /// Recheck even after planning; Git's index also omits most permission bits.
+    disk: Option<[u8; 32]>,
+}
+
+#[derive(Default)]
+pub(crate) struct RestoreChecks(HashMap<String, Vec<(PathBuf, String)>>);
 
 impl Change {
     fn set_intended(&mut self, data: Option<&[u8]>) {
@@ -230,17 +252,26 @@ impl Workspace {
         Ok(id)
     }
 
+    fn load_checkpoint(&self, id: &str) -> Result<Checkpoint> {
+        let cp: Checkpoint = read_json(&self.store.checkpoint_path(id)?)?;
+        if cp.version != 1 || cp.id != id || cp.root != self.root {
+            return Err(Error::Workspace(
+                "checkpoint identity or workspace mismatch".into(),
+            ));
+        }
+        Ok(cp)
+    }
+
     pub fn activate(&self, id: Option<&str>) -> Result<()> {
         let checkpoint = match id {
             Some(id) => {
-                let cp: Checkpoint = read_json(&self.store.checkpoint_path(id)?)?;
-                if cp.version != 1 || cp.id != id || cp.root != self.root {
-                    return Err(Error::Workspace(
-                        "checkpoint identity or workspace mismatch".into(),
-                    ));
-                }
+                let cp = self.load_checkpoint(id)?;
                 for change in &cp.changes {
-                    self.resolve(&change.path)?;
+                    if change.restored.as_ref().is_some_and(|s| s.disk.is_none()) {
+                        self.resolve_restored(&change.path)?;
+                    } else {
+                        self.resolve(&change.path)?;
+                    }
                 }
                 Some(cp)
             }
@@ -401,6 +432,27 @@ impl Workspace {
 
     /// Journaled replacement of a file's bytes (any encoding); `expected` is the current content.
     pub fn replace_bytes(&self, path: &Path, expected: Option<&[u8]>, text: &[u8]) -> Result<()> {
+        self.replace_checked(path, expected, text, false)
+    }
+
+    pub(crate) fn record_read(&self, path: &Path, bytes: &[u8]) {
+        if let Ok(relative) = path.strip_prefix(&self.root)
+            && let Ok(mut guard) = self.current.lock()
+            && let Some(cp) = guard.as_mut()
+            && let Some(change) = cp.changes.iter_mut().find(|c| c.path == relative)
+            && change.state == ChangeState::Applied
+        {
+            change.reread = Some(Sha256::digest(bytes).into());
+        }
+    }
+
+    pub(crate) fn replace_checked(
+        &self,
+        path: &Path,
+        expected: Option<&[u8]>,
+        text: &[u8],
+        allow_reread: bool,
+    ) -> Result<()> {
         if !within_limit(text) {
             return Err(Error::Workspace(
                 "new content exceeds 1 MiB (4 MiB for non-UTF-8)".into(),
@@ -430,12 +482,26 @@ impl Workspace {
         let index = cp.changes.iter().position(|change| change.path == relative);
         let previous = index.map(|index| cp.changes[index].clone());
         if let Some(index) = index {
-            if cp.changes[index].state != ChangeState::Applied || cp.changes[index].after != before
-            {
+            let change = &mut cp.changes[index];
+            if change.state != ChangeState::Applied {
                 return Err(Error::Workspace(
-                    "file drifted since its previous edit".into(),
+                    "上次编辑结果未确定，请手动核对文件，用 /status 和 /resolve <call-id> executed|not-run 处理，重读不能解除未决状态".into(),
                 ));
             }
+            if change.after != before {
+                if !allow_reread
+                    || expected.is_none()
+                    || change.reread != expected.map(|bytes| Sha256::digest(bytes).into())
+                {
+                    return Err(Error::Workspace(
+                        "文件在上次编辑后又被改动；请用 read 重读当前版本、保留外部改动，edit 的 old 需精确匹配".into(),
+                    ));
+                }
+                change.external = true;
+                // A not-run resolution must compare against the actual pre-dispatch version.
+                change.after = before.clone();
+            }
+            change.reread = None;
         } else {
             if cp.changes.len() >= 100 {
                 return Err(Error::Workspace("checkpoint exceeds 100 files".into()));
@@ -445,6 +511,9 @@ impl Workspace {
                 before: before.clone(),
                 after: before.clone(),
                 state: ChangeState::Intent,
+                external: false,
+                restored: None,
+                reread: None,
                 intended: None,
                 intended_raw: None,
             });
@@ -489,6 +558,7 @@ impl Workspace {
             ));
         }
         cp.changes[index].after = after;
+        cp.changes[index].restored = None;
         cp.changes[index].state = ChangeState::Applied;
         cp.changes[index].set_intended(None);
         let (added, removed) = line_changes(expected.unwrap_or_default(), text);
@@ -540,6 +610,7 @@ impl Workspace {
                     ));
                 }
                 change.after = actual;
+                change.restored = None;
                 change.state = ChangeState::Applied;
                 change.set_intended(None);
             } else {
@@ -549,7 +620,7 @@ impl Workspace {
                             .into(),
                     ));
                 }
-                if change.before == change.after {
+                if !change.external && change.before == change.after {
                     cp.changes.remove(index);
                 } else {
                     change.state = ChangeState::Applied;
@@ -663,15 +734,25 @@ impl Workspace {
     }
 
     pub fn note_shell(&self) -> Result<()> {
+        if self.note_shell_if_active()? {
+            Ok(())
+        } else {
+            Err(Error::Workspace("no active checkpoint".into()))
+        }
+    }
+
+    /// A manual server connection can precede the first task.
+    pub(crate) fn note_shell_if_active(&self) -> Result<bool> {
         let mut guard = self
             .current
             .lock()
             .map_err(|_| Error::Workspace("checkpoint lock poisoned".into()))?;
-        let cp = guard
-            .as_mut()
-            .ok_or_else(|| Error::Workspace("no active checkpoint".into()))?;
+        let Some(cp) = guard.as_mut() else {
+            return Ok(false);
+        };
         cp.shell_effects = true;
-        self.persist(cp)
+        self.persist(cp)?;
+        Ok(true)
     }
 
     pub fn diff(&self) -> Result<String> {
@@ -686,6 +767,12 @@ impl Workspace {
         for change in &cp.changes {
             let path = self.resolve(&change.path)?;
             let current = image(&path)?;
+            if change.external || current != change.after {
+                result.push_str(&format!(
+                    "注意：{} 含外部改动，以下差异不全是文件工具产生的。\n",
+                    crate::paths::display(&change.path)
+                ));
+            }
             // Bytes that are not text in any encoding we read (PNG output) get a summary line.
             let binary = |image: &Option<Image>| {
                 image
@@ -737,6 +824,158 @@ impl Workspace {
         Ok(result)
     }
 
+    fn check_clean(&self, change: &Change) -> Result<()> {
+        if change.state != ChangeState::Applied {
+            return Err(Error::Workspace(format!(
+                "{} 的编辑未确认或已撤销；请手动核对文件，未决调用用 /status 和 /resolve 处理",
+                crate::paths::display(&change.path)
+            )));
+        }
+        if change.external || image(&self.resolve(&change.path)?)? != change.after {
+            return Err(Error::Workspace(format!(
+                "{} 含无法与工具编辑分离的外部改动；请手动核对，不自动回滚或用作改前基准",
+                crate::paths::display(&change.path)
+            )));
+        }
+        Ok(())
+    }
+
+    // Git prunes empty parents when it removes a file.
+    fn resolve_restored(&self, relative: &Path) -> Result<Option<PathBuf>> {
+        match self.resolve(relative) {
+            Ok(path) => Ok(Some(path)),
+            Err(Error::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    // Git can restore files larger than an edit image.
+    fn restore_digest(&self, relative: &Path) -> Result<Option<[u8; 32]>> {
+        let Some(path) = self.resolve_restored(relative)? else {
+            return Ok(None);
+        };
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        let permissions = file.metadata()?.permissions();
+        let mut hash = Sha256::new();
+        hash.update([permissions.readonly() as u8]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            hash.update(permissions.mode().to_le_bytes());
+        }
+        std::io::copy(&mut file, &mut hash)?;
+        Ok(Some(hash.finalize().into()))
+    }
+
+    /// A snapshot may predate the active task. Check the latest recorded result
+    /// for each path, and never cross a known mixed edit in an earlier task.
+    pub(crate) fn check_restore(
+        &self,
+        checkpoints: &[String],
+        planned: &[super::snapshot::Planned],
+    ) -> Result<RestoreChecks> {
+        let mut checks = RestoreChecks::default();
+        let mut paths: HashMap<_, _> = planned
+            .iter()
+            .map(|item| (crate::paths::key(Path::new(&item.path)), Some(item)))
+            .collect();
+        if paths.is_empty() {
+            return Ok(checks);
+        }
+        let mut check = |cp: &Checkpoint| -> Result<()> {
+            if !cp.undone {
+                for change in &cp.changes {
+                    let key = crate::paths::key(&change.path);
+                    let Some(item) = paths.get_mut(&key) else {
+                        continue;
+                    };
+                    if change.external || change.state == ChangeState::Intent {
+                        self.check_clean(change)?;
+                    }
+                    let Some(item) = item.take() else {
+                        continue;
+                    };
+                    if item.action == "nested" {
+                        continue;
+                    }
+                    if let Some(stamp) = &change.restored
+                        && change.state == ChangeState::Applied
+                    {
+                        if stamp.blob != item.current_blob
+                            || stamp.disk != self.restore_digest(&change.path)?
+                        {
+                            return Err(Error::Workspace(format!(
+                                "{} 在 Git 恢复后又有外部改动；请手动核对，不自动回滚",
+                                crate::paths::display(&change.path)
+                            )));
+                        }
+                    } else {
+                        self.check_clean(change)?;
+                    }
+                    checks
+                        .0
+                        .entry(cp.id.clone())
+                        .or_default()
+                        .push((change.path.clone(), item.target_blob.clone()));
+                }
+            }
+            Ok(())
+        };
+        let active = {
+            let guard = self
+                .current
+                .lock()
+                .map_err(|_| Error::Workspace("checkpoint lock poisoned".into()))?;
+            if let Some(cp) = guard.as_ref() {
+                check(cp)?;
+            }
+            guard.as_ref().map(|cp| cp.id.clone())
+        };
+        for id in checkpoints
+            .iter()
+            .rev()
+            .filter(|id| Some(*id) != active.as_ref())
+        {
+            check(&self.load_checkpoint(id)?)?;
+        }
+        Ok(checks)
+    }
+
+    pub(crate) fn record_restore(&self, checks: RestoreChecks) -> Result<()> {
+        let mut guard = self
+            .current
+            .lock()
+            .map_err(|_| Error::Workspace("checkpoint lock poisoned".into()))?;
+        for (id, paths) in checks.0 {
+            let active = guard.as_mut().filter(|cp| cp.id == id);
+            let mut cp = match &active {
+                Some(cp) => (**cp).clone(),
+                None => self.load_checkpoint(&id)?,
+            };
+            for (path, blob) in paths {
+                let change = cp
+                    .changes
+                    .iter_mut()
+                    .find(|c| c.path == path)
+                    .ok_or_else(|| Error::Workspace("恢复期间检查点已变更".into()))?;
+                change.restored = Some(RestoreStamp {
+                    blob,
+                    disk: self.restore_digest(&path)?,
+                });
+                change.reread = None;
+            }
+            self.persist(&cp)?;
+            if let Some(active) = active {
+                *active = cp;
+            }
+        }
+        Ok(())
+    }
+
     fn preflight(&self, cp: &Checkpoint) -> Result<()> {
         if cp.undone {
             return Err(Error::Workspace(
@@ -744,19 +983,8 @@ impl Workspace {
             ));
         }
         for change in &cp.changes {
-            if change.state == ChangeState::Intent {
-                return Err(Error::Workspace(
-                    "检查点里有结果不确定的编辑，请手动检查文件；/undo list 可改用 Git 快照恢复"
-                        .into(),
-                ));
-            }
-            if change.state == ChangeState::Applied
-                && image(&self.resolve(&change.path)?)? != change.after
-            {
-                return Err(Error::Workspace(format!(
-                    "拒绝回滚：{} 在 agent 编辑后又被改动过；/undo list 可改用 Git 快照恢复",
-                    change.path.to_string_lossy()
-                )));
+            if change.state != ChangeState::Reverted {
+                self.check_clean(change)?;
             }
         }
         Ok(())
@@ -868,7 +1096,7 @@ impl Workspace {
     }
 
     /// Content of `relative` before the current task first changed it: `Ok(None)` when the
-    /// task created it; an error when the checkpoint does not track it.
+    /// task created it; an error when untracked, uncertain or mixed with external edits.
     pub fn baseline(&self, relative: &Path) -> Result<Option<String>> {
         let guard = self
             .current
@@ -887,11 +1115,12 @@ impl Workspace {
                     relative.to_string_lossy()
                 ))
             })?;
+        self.check_clean(change)?;
         Ok(change.before.as_ref().map(|image| image.text.clone()))
     }
 
     /// Raw bytes of `relative` before the current task first changed it: `Ok(None)` when the
-    /// task created it; an error when the checkpoint does not track it.
+    /// task created it; an error when untracked, uncertain or mixed with external edits.
     pub fn baseline_bytes(&self, relative: &Path) -> Result<Option<Vec<u8>>> {
         let guard = self
             .current
@@ -910,13 +1139,14 @@ impl Workspace {
                     relative.to_string_lossy()
                 ))
             })?;
+        self.check_clean(change)?;
         Ok(change.before.as_ref().map(|image| image.bytes().to_vec()))
     }
 
     /// What it takes to put the project back as it was before the current task's file-tool
     /// changes: the before-bytes of each changed file (including GBK/binary), and the files
-    /// the task created. `None` when an edit has an uncertain result or a changed project
-    /// file is gone now. Created files that are gone again are skipped.
+    /// the task created. `None` for uncertain edits or external changes.
+    /// Created files that are gone again are skipped.
     pub fn task_baseline(&self) -> Result<Option<TaskBaseline>> {
         let guard = self
             .current
@@ -926,17 +1156,19 @@ impl Workspace {
             return Ok(None);
         };
         let mut baseline = TaskBaseline::default();
-        for change in cp
-            .changes
-            .iter()
-            .filter(|change| change.before != change.after)
-        {
-            if change.state == ChangeState::Intent {
+        for change in &cp.changes {
+            if change.external || change.state != ChangeState::Applied {
                 return Ok(None);
             }
             let Ok(current) = self.resolve(&change.path).and_then(|path| image(&path)) else {
                 return Ok(None);
             };
+            if current != change.after && (change.before.is_some() || current.is_some()) {
+                return Ok(None);
+            }
+            if change.before == change.after {
+                continue;
+            }
             match (&change.before, current) {
                 (None, None) => {}
                 (None, Some(_)) => baseline.created.push(change.path.clone()),

@@ -1,5 +1,6 @@
 mod mcp;
 mod permission;
+mod prompt;
 mod rpc;
 mod updates;
 
@@ -33,7 +34,7 @@ struct PromptTask {
     session_id: String,
     request_key: String,
     id: Value,
-    prompt: String,
+    prompt: Value,
     app: Arc<Mutex<Application>>,
     input: Arc<permission::AcpInput>,
     outgoing: rpc::Outgoing,
@@ -120,14 +121,15 @@ impl Controller {
 
     async fn handle(
         self: &Arc<Self>,
-        message: Value,
+        mut message: Value,
         outgoing: rpc::Outgoing,
         client: rpc::Client,
         initialized: &mut bool,
     ) -> anyhow::Result<()> {
-        let Some(object) = message.as_object() else {
+        let Some(object) = message.as_object_mut() else {
             return rpc::error(&outgoing, Value::Null, -32600, "Invalid Request");
         };
+        let params = object.remove("params").unwrap_or_else(|| json!({}));
         let Some(method) = object.get("method").and_then(Value::as_str) else {
             if let Some(id) = object.get("id").cloned() {
                 return rpc::error(&outgoing, id, -32600, "Invalid Request");
@@ -135,7 +137,6 @@ impl Controller {
             return Ok(());
         };
         let id = object.get("id").cloned();
-        let params = object.get("params").cloned().unwrap_or_else(|| json!({}));
         if method == "initialize" {
             let Some(id) = id else {
                 return Ok(());
@@ -143,7 +144,11 @@ impl Controller {
             if *initialized {
                 return rpc::error(&outgoing, id, -32600, "initialize already received");
             }
-            if params.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
+            if !params
+                .get("protocolVersion")
+                .and_then(Value::as_u64)
+                .is_some_and(|v| u16::try_from(v).is_ok())
+            {
                 return rpc::error(&outgoing, id, -32602, "unsupported protocolVersion");
             }
             *initialized = true;
@@ -155,7 +160,7 @@ impl Controller {
                     "agentInfo":{"name":"cove","version":env!("CARGO_PKG_VERSION")},
                     "agentCapabilities":{
                         "loadSession":true,
-                        "promptCapabilities":{"embeddedContext":true}
+                        "promptCapabilities":{"embeddedContext":true,"image":true}
                     },
                     "authMethods":[]
                 }),
@@ -235,13 +240,13 @@ impl Controller {
                     return Ok(());
                 };
                 let session_id = required_string(&params, "sessionId")?.to_owned();
-                let prompt = prompt_text(&params)?;
                 let Some(app) = self.sessions.lock().await.get(&session_id).cloned() else {
                     return rpc::error(&outgoing, id, -32002, "unknown session");
                 };
                 let Some(input) = self.inputs.lock().await.get(&session_id).cloned() else {
                     return rpc::error(&outgoing, id, -32603, "session input is unavailable");
                 };
+                prompt::validate(&params)?;
                 let cancel = CancellationToken::new();
                 let request_key = id
                     .as_str()
@@ -262,7 +267,7 @@ impl Controller {
                         session_id,
                         request_key,
                         id,
-                        prompt,
+                        prompt: params,
                         app,
                         input,
                         outgoing,
@@ -333,45 +338,63 @@ impl Controller {
                 }
             }
         };
-        let result = if permit.is_none() || cancel.is_cancelled() {
-            Err(Error::Cancelled)
+        // Decode under the task permit, off the stdin loop so cancellation stays responsive.
+        let content = if permit.is_none() || cancel.is_cancelled() {
+            None
         } else {
-            let (events, mut receiver) = mpsc::channel::<Event>(64);
-            // Read settings before spawning: the forwarder must never wait on the app
-            // lock, which `execute_acp` holds while it blocks on a full channel.
-            let (cwd, show_reasoning) = {
-                let app = app.lock().await;
-                (app.settings.cwd.clone(), app.settings.show_reasoning)
-            };
-            let session_for_events = session_id.clone();
-            let updates_task = tokio::spawn(async move {
-                let mut tools = HashMap::new();
-                // The engine records active calls for approvals itself; this only
-                // forwards. A closed writer ends forwarding; the sender is drained so the
-                // engine never blocks on a full channel.
-                let mut writer_open = true;
-                while let Some(event) = receiver.recv().await {
-                    if !writer_open {
-                        continue;
-                    }
-                    for update in
-                        updates::event(&session_for_events, event, show_reasoning, &mut tools, &cwd)
-                    {
-                        if client.notify("session/update", update).is_err() {
-                            writer_open = false;
-                            break;
+            Some(tokio::task::spawn_blocking(move || prompt::parse(&prompt)).await)
+        };
+        let mut error_code = -32603;
+        let result = match content {
+            _ if cancel.is_cancelled() => Err(Error::Cancelled),
+            None => Err(Error::Cancelled),
+            Some(Err(err)) => Err(Error::Session(format!("解析 ACP 提示失败：{err}"))),
+            Some(Ok(Err(err))) => {
+                error_code = -32602;
+                Err(Error::Session(err.to_string()))
+            }
+            Some(Ok(Ok(prompt))) => {
+                let (events, mut receiver) = mpsc::channel::<Event>(64);
+                // Read settings before spawning: the forwarder must never wait on the app
+                // lock, which `execute_acp` holds while it blocks on a full channel.
+                let (cwd, show_reasoning) = {
+                    let app = app.lock().await;
+                    (app.settings.cwd.clone(), app.settings.show_reasoning)
+                };
+                let session_for_events = session_id.clone();
+                let updates_task = tokio::spawn(async move {
+                    let mut tools = HashMap::new();
+                    // The engine records active calls for approvals itself; this only
+                    // forwards. A closed writer ends forwarding; the sender is drained so the
+                    // engine never blocks on a full channel.
+                    let mut writer_open = true;
+                    while let Some(event) = receiver.recv().await {
+                        if !writer_open {
+                            continue;
+                        }
+                        for update in updates::event(
+                            &session_for_events,
+                            event,
+                            show_reasoning,
+                            &mut tools,
+                            &cwd,
+                        ) {
+                            if client.notify("session/update", update).is_err() {
+                                writer_open = false;
+                                break;
+                            }
                         }
                     }
-                }
-            });
-            let result = app
-                .lock()
-                .await
-                .execute_acp(prompt, events, cancel.clone())
-                .await;
-            input.clear_tools();
-            let _ = updates_task.await;
-            result
+                });
+                let result = app
+                    .lock()
+                    .await
+                    .execute_acp(prompt, events, cancel.clone())
+                    .await;
+                input.clear_tools();
+                let _ = updates_task.await;
+                result
+            }
         };
         {
             let mut running = self.running.lock().await;
@@ -405,7 +428,7 @@ impl Controller {
             }
             Err(_error) if cancel.is_cancelled() => json!({"stopReason":"cancelled"}),
             Err(error) => {
-                let _ = rpc::error(&outgoing, id, -32603, error.to_string());
+                let _ = rpc::error(&outgoing, id, error_code, error.to_string());
                 return;
             }
         };
@@ -463,44 +486,6 @@ fn required_string<'a>(params: &'a Value, key: &str) -> anyhow::Result<&'a str> 
         .ok_or_else(|| anyhow::anyhow!("{key} must be a string"))
 }
 
-fn prompt_text(params: &Value) -> anyhow::Result<String> {
-    let content = params
-        .get("prompt")
-        .and_then(Value::as_array)
-        .ok_or_else(|| anyhow::anyhow!("prompt must be a content array"))?;
-    let mut pieces = Vec::new();
-    for item in content {
-        match item.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    pieces.push(text.to_owned());
-                }
-            }
-            Some("resource_link") => {
-                let uri = required_string(item, "uri")?;
-                pieces.push(format!("Resource link: {uri}"));
-            }
-            Some("resource") => {
-                if let Some(text) = item.pointer("/resource/text").and_then(Value::as_str) {
-                    let uri = item
-                        .pointer("/resource/uri")
-                        .and_then(Value::as_str)
-                        .unwrap_or("embedded resource");
-                    pieces.push(format!("Resource {uri}:\n{text}"));
-                }
-            }
-            Some("image" | "audio" | "audio_chunk" | "embedded_context" | "diff") => {
-                anyhow::bail!("unsupported ACP prompt content type");
-            }
-            Some(other) => anyhow::bail!("unsupported ACP prompt content type: {other}"),
-            None => anyhow::bail!("prompt content item is missing type"),
-        }
-    }
-    let prompt = pieces.join("\n");
-    anyhow::ensure!(!prompt.trim().is_empty(), "prompt has no text content");
-    Ok(prompt)
-}
-
 async fn replay(
     app: &Arc<Mutex<Application>>,
     session_id: &str,
@@ -519,6 +504,10 @@ async fn replay(
                     Block::Text(text) if is_input => Some(json!({
                         "sessionUpdate":"user_message_chunk",
                         "content":{"type":"text","text":crate::text::visible(text)}
+                    })),
+                    Block::Image { media_type, .. } if is_input => Some(json!({
+                        "sessionUpdate":"user_message_chunk",
+                        "content":{"type":"text","text":format!("[图片 {}]", crate::text::visible_row(media_type))}
                     })),
                     Block::ToolResult {
                         id,

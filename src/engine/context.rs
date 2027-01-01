@@ -62,7 +62,11 @@ fn signed_thinking(block: &Block) -> bool {
         .get("signature")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|signature| !signature.is_empty());
-    signed || value.get("data").is_some()
+    signed
+        || value.get("data").is_some()
+        || value["encrypted_content"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty())
 }
 
 /// Drops the signed thinking of the assistant messages from `from` on; returns how
@@ -396,7 +400,10 @@ mod tests {
             assistant(vec![signed()]),
             assistant(vec![unsigned(), Block::Text("local".into())]),
         ];
-        assert_eq!(drop_signed_thinking(&mut messages, 2), 3);
+        messages[3].blocks.push(Block::Thinking(serde_json::json!({
+            "type":"reasoning", "encrypted_content":"opaque"
+        })));
+        assert_eq!(drop_signed_thinking(&mut messages, 2), 4);
         // Before `from`: untouched.
         assert!(matches!(messages[1].blocks[0], Block::Thinking(_)));
         // From `from` on: the signed and redacted blocks are gone, the rest stays.

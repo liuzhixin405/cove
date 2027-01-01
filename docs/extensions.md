@@ -63,9 +63,9 @@
 {"action":"read","server":"docs","uri":"docs://guide"}
 ```
 
-- `servers` 仅返回配置元数据，不启动进程，不收费。连接后，服务的工具清单（描述截到 2 KB、参数 schema 压缩到 4 KB 内）写进 `mcp` 工具描述，下一次模型请求即可见。
+- `servers` 仅返回配置元数据，不启动进程，不收费。`mcp` 工具描述保持不变，模型用 `action=tools` 获取最新清单。清单太大时先返回名称，再传 `tool` 获取指定工具的完整定义。若返回 `next_offset`，把它作为下一次请求的 `offset`，依次拼接 `json_fragment` 后解析。
 - `extensions.mcp` 只展示/调用 `tools` 白名单内的工具；空白名单不允许工具调用。顶层 `mcp_servers` 里的服务开放全部工具（每次调用仍需审批）。资源操作也需要进程或网络授权。
-- 传输：`type` 为 `stdio`（默认，`command` + `args`）、`http`（Streamable HTTP，也写作 `streamable_http`）或 `sse`（旧版 HTTP+SSE），后两者用 `url`。stdio 基于官方 `rmcp` SDK；HTTP 与 SSE 用项目自带的 HTTP 客户端实现，支持 `Mcp-Session-Id`、JSON 与 SSE 响应，关闭时发送 DELETE。支持初始化、分页工具/资源发现、工具调用、资源读取和 `tools/list_changed` 通知。
+- 传输：`type` 为 `stdio`（默认，`command` + `args`）、`http`（Streamable HTTP，也写作 `streamable_http`）或 `sse`（旧版 HTTP+SSE），后两者用 `url`。stdio 基于官方 `rmcp` SDK；HTTP 与 SSE 用项目自带的 HTTP 客户端实现，支持 `Mcp-Session-Id`、JSON 与 SSE 响应，关闭时发送 DELETE。工具清单不缓存，显式连接或列举时获取；工具调用和资源操作不触发 `tools/list`。
 - `extensions.mcp` 的请求默认 30 秒，范围 1–120 秒；入站单条消息最多 1 MiB；发现最多 16 页、256 个条目；输出最多保留 32 KiB 并显式标记截断。
 - 一个服务串行操作。断线、取消或超时关闭连接并回收所属进程树；连接断开时自动重连一次，之后需要 `/mcp connect <名字>`。**失败调用不自动重试**。
 - Windows 使用本程序的门控 stdio 宿主，先加入 Job Object，再允许启动第三方进程；Unix 使用独立进程组。禁用服务/插件或关闭会话时显式清理连接。

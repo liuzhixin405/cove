@@ -1158,6 +1158,40 @@ async fn verification_gate_feeds_failures_back_until_checks_pass() {
     assert!(output.status.success(), "{stderr}");
 }
 
+#[tokio::test]
+async fn failed_verification_exits_nonzero_with_the_final_command() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let check = "git hash-object missing.py";
+    std::fs::write(
+        data.path().join("config.json"),
+        json!({"done_verify_commands":[check]}).to_string(),
+    )
+    .unwrap();
+    let (url, server) = mock_server(vec![
+        tool("w1", "write", json!({"path":"a.py","content":"draft"})),
+        openai(json!({"content":"Done."}), "stop"),
+        openai(json!({"content":"No further changes."}), "stop"),
+    ])
+    .await;
+    let output = persistent_cli(root.path(), data.path(), &url)
+        .args(["-p", "write a.py"])
+        .launch()
+        .await
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("任务尚未完成：git hash-object missing.py（失败）"),
+        "{stderr}"
+    );
+    let checks = std::fs::read_to_string(data.path().join("verify_ledger.jsonl")).unwrap();
+    let entry: Value = serde_json::from_str(checks.trim()).unwrap();
+    assert_eq!(entry["status"], "failed");
+    assert!(entry["task_id"].is_string() && entry["session_id"].is_string());
+    server.await.unwrap();
+}
+
 /// A project review command: HIGH until `a.py` says "fixed", then NO_ISSUES.
 /// It logs its round and whether cove's API key reached it.
 const REVIEW_SCRIPT: &str = "import os\nfixed = 'fixed' in open('a.py', encoding='utf-8').read()\nwith open('runs.log', 'a') as log:\n    log.write('%s %s key=%s\\n' % (os.environ.get('COVE_REVIEW_POINT'), os.environ.get('COVE_REVIEW_ROUND'), 'present' if os.environ.get('COVE_API_KEY') else 'absent'))\nif fixed:\n    print('NO_ISSUES')\nelse:\n    print('## Findings\\n\\n**[HIGH] Not fixed yet**: `a.py:1` the draft divides by zero\\n\\n## Previous review\\n\\n**[LOW] old**: done')\n";
@@ -1825,7 +1859,10 @@ async fn a_failed_handoff_stays_in_the_session_and_back_needs_a_handoff() {
     // Nothing to hand over yet: no model call is made.
     let empty = tempfile::tempdir().unwrap();
     let (ok, text) = step(root.path(), empty.path(), &url, &["-p", "/handoff"]).await;
-    assert!(!ok && text.contains("还没有可交接的内容"), "{text}");
+    assert!(
+        !ok && text.contains("还没有可交接的内容") && text.contains("/resume"),
+        "{text}"
+    );
 }
 
 #[tokio::test]

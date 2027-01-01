@@ -194,7 +194,7 @@ fn without_stderr_merge(command: &str) -> &str {
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
 pub struct CheckRecord {
     pub command: String,
-    /// passed, failed, not_run, timed_out, reused
+    /// passed, failed, not_run, timed_out, stalled, cancelled, reused, preexisting
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
@@ -202,6 +202,25 @@ pub struct CheckRecord {
     /// Tail of the output, for failed checks.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub evidence: String,
+}
+
+impl CheckRecord {
+    pub(crate) fn safe_command(&self) -> &str {
+        if crate::safety::secrets::contains_secret(&self.command) {
+            "（含敏感信息的命令已隐藏）"
+        } else {
+            &self.command
+        }
+    }
+
+    pub(crate) fn failure_status(&self) -> Option<&'static str> {
+        match self.status.as_str() {
+            "failed" => Some("失败"),
+            "timed_out" => Some("超时"),
+            "stalled" => Some("卡住"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, serde::Deserialize)]
@@ -228,14 +247,22 @@ pub struct ReviewRecord {
     pub note: String,
 }
 
+struct BackgroundCheck {
+    epoch: u64,
+    may_write: bool,
+    detached: bool,
+}
+
 #[derive(Default)]
 struct EvidenceState {
     /// Monotonic counter incremented once per `begin_task` (tracks task boundaries).
     task_seq: u64,
     /// Monotonic generation bumped at task start and on every check-invalidating change.
     epoch: u64,
-    /// Background shell commands in flight: `job_id -> (epoch_at_start, normalized_command)`.
-    in_flight: std::collections::HashMap<u32, (u64, String)>,
+    /// Writes not covered by the file-tool checkpoint need the task snapshot.
+    external_changes: bool,
+    task: Option<(String, Option<String>)>,
+    in_flight: std::collections::HashMap<u32, BackgroundCheck>,
     /// Current user request of the active task, shared with pre-commit reviews.
     request: String,
     /// Shell lines that succeeded after the last change that could affect them.
@@ -250,6 +277,16 @@ struct EvidenceState {
     impact: Option<crate::safety::impact::ImpactRecord>,
     /// The impact's caller list for the built-in reviewer.
     callers: Option<String>,
+}
+
+impl EvidenceState {
+    fn invalidate(&mut self, external: bool) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.passed.clear();
+        self.checks.clear();
+        self.outcome = None;
+        self.external_changes |= external;
+    }
 }
 
 /// What a task actually did, shared by the verifier, nudges and the acceptance report.
@@ -368,12 +405,7 @@ impl Evidence {
     /// unless a background command that may change files is still running.
     pub fn record_content_pass(&self, tree: &str, key: &str) {
         let quiet = self
-            .with(|state| {
-                !state
-                    .in_flight
-                    .values()
-                    .any(|(_, cmd)| shell_may_change_files(cmd))
-            })
+            .with(|state| !state.in_flight.values().any(|job| job.may_write))
             .unwrap_or(false);
         if quiet {
             self.record_tree_pass(tree, key);
@@ -398,6 +430,7 @@ impl Evidence {
                 task_seq: next_task,
                 epoch: next_epoch,
                 request: request.to_owned(),
+                external_changes: in_flight.values().any(|job| job.may_write),
                 in_flight,
                 ..Default::default()
             };
@@ -420,12 +453,60 @@ impl Evidence {
         self.with(|state| state.epoch).unwrap_or(0)
     }
 
-    pub fn passed(&self, command: &str) -> bool {
+    pub(super) fn external_changes(&self) -> bool {
+        self.with(|state| state.external_changes).unwrap_or(true)
+    }
+
+    pub(super) fn task(&self) -> Option<(String, Option<String>)> {
+        self.with(|state| state.task.clone()).flatten()
+    }
+
+    pub(super) fn begin_checks(&self) {
         self.with(|state| {
-            !state
+            state.checks.clear();
+            state.outcome = None;
+        });
+    }
+
+    pub(super) fn invalidate_checks(&self) {
+        self.with(|state| state.invalidate(true));
+    }
+
+    pub(super) fn pending_write(&self) -> bool {
+        self.with(|state| {
+            state
                 .in_flight
                 .values()
-                .any(|(_, cmd)| shell_may_change_files(cmd))
+                .any(|job| job.may_write && !job.detached)
+        })
+        .unwrap_or(true)
+    }
+
+    pub(super) fn detached_writer(&self) -> bool {
+        self.with(|state| {
+            state
+                .in_flight
+                .values()
+                .any(|job| job.may_write && job.detached)
+        })
+        .unwrap_or(true)
+    }
+
+    fn track_jobs(self: &std::sync::Arc<Self>, jobs: &crate::tools::jobs::Jobs) {
+        let evidence = self.clone();
+        jobs.on_close(Box::new(move || {
+            evidence.with(|state| {
+                if state.in_flight.values().any(|job| job.may_write) {
+                    state.invalidate(true);
+                }
+                state.in_flight.clear();
+            });
+        }));
+    }
+
+    pub fn passed(&self, command: &str) -> bool {
+        self.with(|state| {
+            !state.in_flight.values().any(|job| job.may_write)
                 && command_covered(&state.passed, command)
         })
         .unwrap_or(false)
@@ -442,11 +523,7 @@ impl Evidence {
     /// for a scoped `--lib` command. Unrelated passes are not tied to this content.
     pub fn snapshot_tree_passes(&self, tree: &str, commands: &[String]) {
         let Some(current) = self.with(|state| {
-            if state
-                .in_flight
-                .values()
-                .any(|(_, cmd)| shell_may_change_files(cmd))
-            {
+            if state.in_flight.values().any(|job| job.may_write) {
                 Vec::new()
             } else {
                 state
@@ -579,14 +656,20 @@ impl Evidence {
                 // git bookkeeping (add/commit/tag) never touches the working tree, so
                 // it must not invalidate passing checks — or every commit in a row
                 // re-runs the whole verification suite for nothing.
-                if shell_may_change_files(&command) {
-                    state.epoch = state.epoch.wrapping_add(1);
-                    state.passed.clear();
-                    state.outcome = None;
+                let may_write = shell_may_change_files(&command);
+                if may_write {
+                    state.invalidate(true);
                 }
                 let (passed, background_id) = shell_outcome(output);
                 if let Some(id) = background_id {
-                    state.in_flight.insert(id, (state.epoch, command));
+                    state.in_flight.insert(
+                        id,
+                        BackgroundCheck {
+                            epoch: state.epoch,
+                            may_write,
+                            detached: input["run_in_background"] == true,
+                        },
+                    );
                     return;
                 }
                 if passed {
@@ -604,9 +687,10 @@ impl Evidence {
                 return;
             }
             if crate::tools::meta::invalidates_checks(name, input) {
-                state.epoch = state.epoch.wrapping_add(1);
-                state.passed.clear();
-                state.outcome = None;
+                state.invalidate(
+                    !matches!(name, "write" | "edit" | "draw_image")
+                        && crate::tools::meta::needs_snapshot(name, input),
+                );
             }
         });
     }
@@ -621,11 +705,9 @@ impl Evidence {
                 return;
             }
             let started = state.in_flight.remove(&id);
-            let epoch_matches = started.is_some_and(|(start_epoch, _)| start_epoch == state.epoch);
+            let epoch_matches = started.is_some_and(|job| job.epoch == state.epoch);
             if shell_may_change_files(&command) {
-                state.epoch = state.epoch.wrapping_add(1);
-                state.passed.clear();
-                state.outcome = None;
+                state.invalidate(true);
             }
             let (passed, _) = shell_outcome(output);
             if !output.failed {
@@ -687,6 +769,8 @@ impl TurnHook for EvidenceHook {
         session: &'a crate::session::Session,
     ) -> futures_util::future::BoxFuture<'a, Option<String>> {
         self.0.begin_task(&session.current_request);
+        self.0
+            .with(|state| state.task = Some((session.id.clone(), session.task_id.clone())));
         Box::pin(async { None })
     }
 
@@ -717,6 +801,7 @@ pub struct Assembly {
 }
 
 pub struct Parts {
+    pub snapshots: Option<std::sync::Arc<crate::session::snapshot::Snapshots>>,
     pub permissions: std::sync::Arc<crate::safety::permission::Permissions>,
     pub input: Option<std::sync::Arc<dyn crate::domain::UserInput>>,
     pub workspace: std::sync::Arc<crate::session::workspace::Workspace>,
@@ -761,6 +846,9 @@ impl Assembly {
         let config = GateConfig::from_json(&settings.file);
         let root = settings.cwd.clone();
         let evidence = Arc::new(Evidence::for_root(root.clone()));
+        if let Some(jobs) = parts.tools.jobs() {
+            evidence.track_jobs(&jobs);
+        }
         let detected = settings.file.get("done_verify_commands").is_none()
             && settings
                 .file
@@ -777,6 +865,7 @@ impl Assembly {
                 parts.authorizer.clone(),
             )
             .with_idle(settings.verify_idle)
+            .with_snapshots(parts.snapshots.clone())
             .with_progress(parts.progress.clone())
             .with_evidence(evidence.clone())
             .with_ledger(settings.data_dir.join("verify_ledger.jsonl"));
@@ -1039,6 +1128,23 @@ mod tests {
             &out(ok, false),
         );
         assert!(!unrooted.passed("cargo test"));
+    }
+
+    #[tokio::test]
+    async fn closing_jobs_releases_pending_writes() {
+        let jobs = crate::tools::jobs::Jobs::new(None);
+        let evidence = std::sync::Arc::new(Evidence::default());
+        evidence.track_jobs(&jobs);
+        evidence.observe(
+            "shell",
+            &serde_json::json!({"command":"./gen.sh"}),
+            &out("[background #1] Still running", false),
+        );
+        assert!(evidence.pending_write());
+        jobs.close("session ended").await;
+        evidence.begin_task("next");
+        assert!(!evidence.pending_write());
+        assert!(!evidence.external_changes());
     }
 
     #[test]

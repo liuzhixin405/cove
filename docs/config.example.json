@@ -10,6 +10,14 @@
         "api_key": ""
       }
     },
+    "openai": {
+      "model": "gpt-6.3-astra",
+      "provider": {
+        "name": "openai-responses",
+        "api_key": "",
+        "base_url": "https://api.openai.com/v1"
+      }
+    },
     "claude": {
       "model": "claude-opus-5-5",
       "thinking": "adaptive",

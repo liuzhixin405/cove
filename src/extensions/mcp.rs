@@ -12,12 +12,12 @@ mod http;
 pub mod oauth;
 
 use rmcp::{
-    ClientHandler, RoleClient, ServiceExt,
+    RoleClient, ServiceExt,
     model::{
         CallToolRequestParams, CallToolResponse, PaginatedRequestParams, ReadResourceRequestParams,
         ReadResourceResponse, Tool,
     },
-    service::{MaybeSendFuture, NotificationContext, RunningService},
+    service::RunningService,
     transport::async_rw::AsyncRwTransport,
 };
 use serde::Deserialize;
@@ -34,16 +34,15 @@ use crate::{
     tools::ToolOutput,
 };
 
-const DESCRIPTION_LIMIT: usize = 2 * 1024;
-const SCHEMA_LIMIT: usize = 4 * 1024;
-const CATALOG_LIMIT: usize = 24 * 1024;
-
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum McpArgs {
     Servers,
     Tools {
         server: String,
+        tool: Option<String>,
+        #[serde(default)]
+        offset: usize,
     },
     Call {
         server: String,
@@ -59,26 +58,9 @@ pub enum McpArgs {
     },
 }
 
-/// Client handler that notes `notifications/tools/list_changed`.
-#[derive(Clone, Default)]
-struct Watcher {
-    changed: Arc<AtomicBool>,
-}
-
-impl ClientHandler for Watcher {
-    fn on_tool_list_changed(
-        &self,
-        _context: NotificationContext<RoleClient>,
-    ) -> impl Future<Output = ()> + MaybeSendFuture + '_ {
-        self.changed.store(true, Ordering::SeqCst);
-        std::future::ready(())
-    }
-}
-
 struct Connection {
-    client: RunningService<RoleClient, Watcher>,
+    client: RunningService<RoleClient, ()>,
     process: Option<ManagedChild>,
-    changed: Arc<AtomicBool>,
 }
 impl Connection {
     async fn close(&mut self) -> Result<()> {
@@ -111,14 +93,6 @@ struct Server {
     reconnected: AtomicBool,
 }
 
-/// Compact tool summary shown in the `mcp` tool description once a server is connected.
-#[derive(Clone)]
-struct ToolSummary {
-    name: String,
-    description: String,
-    schema: String,
-}
-
 pub struct Mcp {
     servers: BTreeMap<String, Server>,
     /// Sign-ins of HTTP servers that require OAuth.
@@ -129,7 +103,6 @@ pub struct Mcp {
     registry: Arc<Registry>,
     authorizer: Arc<dyn Authorizer>,
     workspace: Arc<Workspace>,
-    catalog: std::sync::Mutex<BTreeMap<String, Vec<ToolSummary>>>,
 }
 
 /// URL without credentials or query, safe to show (queries often carry tokens).
@@ -147,31 +120,47 @@ fn shown_url(raw: &str) -> String {
     }
 }
 
-fn summary(tool: &Tool) -> ToolSummary {
-    let schema = serde_json::to_string(&tool.input_schema).unwrap_or_default();
-    ToolSummary {
-        name: tool.name.to_string(),
-        description: crate::text::clip_chars(
-            tool.description.as_deref().unwrap_or_default().trim(),
-            DESCRIPTION_LIMIT,
-        ),
-        schema: if schema.len() > SCHEMA_LIMIT {
-            let properties: Vec<String> = tool
-                .input_schema
-                .get("properties")
-                .and_then(Value::as_object)
-                .map(|p| p.keys().cloned().collect())
-                .unwrap_or_default();
-            crate::text::clip_chars(
-                &format!(
-                    "{{\"properties\":{properties:?},\"note\":\"schema clipped; use action=tools\"}}"
-                ),
-                SCHEMA_LIMIT,
-            )
+fn tools_output(tools: &[Tool], name: Option<&str>, offset: usize) -> Result<ToolOutput> {
+    use crate::extensions::TEXT_LIMIT;
+
+    let body = if let Some(name) = name {
+        let Some(tool) = tools.iter().find(|tool| tool.name == name) else {
+            return Ok(ToolOutput {
+                failed: true,
+                content: "当前允许的 MCP 清单中没有这个工具，请用 action=tools 重新列举".into(),
+                ..Default::default()
+            });
+        };
+        serde_json::to_string(tool)?
+    } else {
+        let all = serde_json::to_string(tools)?;
+        if all.len() <= TEXT_LIMIT {
+            all
         } else {
-            schema
-        },
-    }
+            let names: Vec<_> = tools.iter().map(|tool| tool.name.as_ref()).collect();
+            json!({"names": names}).to_string()
+        }
+    };
+    // Even the names alone or a single schema can exceed the extension limit.
+    // JSON is already escaped, so quoting a fragment at most doubles its length.
+    let page = if body.len() <= TEXT_LIMIT && offset == 0 {
+        body
+    } else {
+        let rest = body
+            .get(offset..)
+            .filter(|rest| !rest.is_empty())
+            .ok_or_else(|| Error::Tool("无效的 MCP 清单偏移量，请重新列举".into()))?;
+        let fragment = crate::text::head(rest, (TEXT_LIMIT - 128) / 2);
+        let mut page = json!({"json_fragment": fragment});
+        if fragment.len() < rest.len() {
+            page["next_offset"] = json!(offset + fragment.len());
+        }
+        page.to_string()
+    };
+    Ok(ToolOutput {
+        content: crate::tools::external::wrap("mcp tools", &page),
+        ..Default::default()
+    })
 }
 
 impl Mcp {
@@ -207,7 +196,6 @@ impl Mcp {
             registry,
             authorizer,
             workspace,
-            catalog: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -250,38 +238,6 @@ impl Mcp {
         self.servers.keys().cloned().collect()
     }
 
-    /// Connected servers' tools, appended to the `mcp` tool description.
-    pub fn catalog_note(&self) -> String {
-        let Ok(catalog) = self.catalog.lock() else {
-            return String::new();
-        };
-        if catalog.is_empty() {
-            return String::new();
-        }
-        let mut out =
-            String::from("\nConnected MCP tools (call with action=call, server, tool, arguments):");
-        for (server, tools) in catalog.iter() {
-            for tool in tools {
-                let line = format!(
-                    "\n- {server}/{}: {} input={}",
-                    tool.name, tool.description, tool.schema
-                );
-                if out.len() + line.len() > CATALOG_LIMIT {
-                    out.push_str("\n- ... (more: action=tools)");
-                    return out;
-                }
-                out.push_str(&line);
-            }
-        }
-        out
-    }
-
-    fn forget(&self, id: &str) {
-        if let Ok(mut catalog) = self.catalog.lock() {
-            catalog.remove(id);
-        }
-    }
-
     pub async fn close(&self, plugin: Option<&str>, server: Option<&str>) -> Result<()> {
         let closings = self
             .servers
@@ -291,7 +247,6 @@ impl Mcp {
                     && server.is_none_or(|id| entry.config.id == id)
             })
             .map(|entry| async {
-                self.forget(&entry.config.id);
                 if let Some(mut connection) = entry.connection.lock().await.take() {
                     connection.close().await?;
                 }
@@ -331,8 +286,6 @@ impl Mcp {
         self.authorizer
             .authorize(Self::effect(config, "start"), cancel.clone())
             .await?;
-        let watcher = Watcher::default();
-        let changed = watcher.changed.clone();
         if config.value.transport != McpTransport::Stdio {
             let url = config.value.url.clone().unwrap_or_default();
             let auth = http::Auth {
@@ -351,16 +304,15 @@ impl Mcp {
             // Initialization only: no tool was called, so nothing can have taken effect.
             let client = tokio::select! {
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
-                client = watcher.serve(transport) => client
+                client = ().serve(transport) => client
                     .map_err(|err| Error::Tool(format!("MCP initialize {}: {err}", config.id)))?,
             };
             return Ok(Connection {
                 client,
                 process: None,
-                changed,
             });
         }
-        self.workspace.note_shell()?;
+        self.workspace.note_shell_if_active()?;
         let mut process = ManagedChild::spawn_with(
             &self.host,
             &self.root,
@@ -380,7 +332,7 @@ impl Mcp {
             .take()
             .ok_or_else(|| Error::Tool("missing MCP stdin".into()))?;
         let transport = AsyncRwTransport::new_client(read, write).with_max_line_length(1024 * 1024);
-        let client = match watcher.serve(transport).await {
+        let client = match ().serve(transport).await {
             Ok(client) => client,
             // Initialization only: no tool was called. A server that was stopped
             // leaves nothing behind; one that could not be stopped may still be
@@ -401,7 +353,6 @@ impl Mcp {
         Ok(Connection {
             client,
             process: Some(process),
-            changed,
         })
     }
 
@@ -409,12 +360,11 @@ impl Mcp {
         config.all_tools || config.tools.iter().any(|name| name == tool)
     }
 
-    /// All allowed tools of a live connection (paginated), refreshing the description cache.
+    /// All allowed tools of a live connection (paginated).
     async fn list_tools(
         &self,
         server: &Server,
-        client: &RunningService<RoleClient, Watcher>,
-        changed: &AtomicBool,
+        client: &RunningService<RoleClient, ()>,
     ) -> Result<Vec<Tool>> {
         let mut cursor = None;
         let mut tools = Vec::new();
@@ -434,13 +384,6 @@ impl Mcp {
                 return Err(Error::Tool("MCP discovery exceeds 256 entries".into()));
             }
             let Some(next) = page.next_cursor else {
-                changed.store(false, Ordering::SeqCst);
-                if let Ok(mut catalog) = self.catalog.lock() {
-                    catalog.insert(
-                        server.config.id.clone(),
-                        tools.iter().map(summary).collect(),
-                    );
-                }
                 return Ok(tools);
             };
             if !cursors.insert(next.clone()) {
@@ -494,7 +437,7 @@ impl Mcp {
         };
         let tools = tokio::time::timeout(
             Duration::from_secs(server.config.value.timeout_seconds),
-            self.list_tools(server, &connection.client, &connection.changed),
+            self.list_tools(server, &connection.client),
         )
         .await
         .map_err(|_| Error::Tool("MCP tools/list timed out".into()))??;
@@ -529,7 +472,7 @@ impl Mcp {
             });
         }
         let id = match &args {
-            McpArgs::Tools { server }
+            McpArgs::Tools { server, .. }
             | McpArgs::Call { server, .. }
             | McpArgs::Resources { server }
             | McpArgs::Read { server, .. } => server.clone(),
@@ -575,7 +518,6 @@ impl Mcp {
             if guard.as_ref().is_some_and(|c| c.client.is_closed())
                 && let Some(mut old) = guard.take()
             {
-                self.forget(&id);
                 let _ = old.close().await;
                 // One automatic reconnect per lost connection; after that, the operator decides.
                 if server.reconnected.swap(true, Ordering::SeqCst) {
@@ -585,18 +527,12 @@ impl Mcp {
                 }
             }
             if guard.is_none() {
-                let connection = self.connect(&server.config, &cancel).await?;
-                self.list_tools(server, &connection.client, &connection.changed)
-                    .await?;
-                *guard = Some(connection);
+                *guard = Some(self.connect(&server.config, &cancel).await?);
             }
             let connection = guard
                 .as_ref()
                 .ok_or_else(|| Error::Tool("MCP connection missing".into()))?;
-            let (client, changed) = (&connection.client, connection.changed.clone());
-            if changed.load(Ordering::SeqCst) {
-                self.list_tools(server, client, &changed).await?;
-            }
+            let client = &connection.client;
             match args {
                 McpArgs::Call {
                     server: server_name,
@@ -651,13 +587,9 @@ impl Mcp {
                         ..Default::default()
                     })
                 }
-                McpArgs::Tools { .. } => {
-                    let tools = self.list_tools(server, client, &changed).await?;
-                    Ok(ToolOutput {
-                        failed: false,
-                        content: crate::tools::json_output(serde_json::to_value(tools)?)?,
-                        ..Default::default()
-                    })
+                McpArgs::Tools { tool, offset, .. } => {
+                    let tools = self.list_tools(server, client).await?;
+                    tools_output(&tools, tool.as_deref(), offset)
                 }
                 McpArgs::Resources { .. } => {
                     let mut cursor = None;
@@ -680,7 +612,10 @@ impl Mcp {
                         let Some(next) = page.next_cursor else {
                             return Ok(ToolOutput {
                                 failed: false,
-                                content: crate::tools::json_output(json!(entries))?,
+                                content: crate::tools::external::wrap(
+                                    "mcp resources",
+                                    &crate::tools::json_output(json!(entries))?,
+                                ),
                                 ..Default::default()
                             });
                         };
@@ -706,7 +641,6 @@ impl Mcp {
             && !refused(&result)
             && let Some(mut connection) = guard.take()
         {
-            self.forget(&id);
             connection.close().await.map_err(|cleanup| {
                 Error::Uncertain(format!(
                     "MCP operation failed: {}; cleanup: {cleanup}",
@@ -795,6 +729,33 @@ fn format_call_result(mut value: Value, is_error: bool) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_mcp_schema_pages_reassemble_even_across_unicode() {
+        let schema = json!({"type":"object","description":"说明\"".repeat(8000)});
+        let tools: Vec<Tool> = serde_json::from_value(json!([
+            {"name":"large","inputSchema":schema}
+        ]))
+        .unwrap();
+        let mut offset = 0;
+        let mut assembled = String::new();
+        loop {
+            let result = tools_output(&tools, Some("large"), offset).unwrap();
+            let content = crate::tools::external::unwrap_display(&result.content);
+            assert!(content.len() <= crate::extensions::TEXT_LIMIT);
+            let page: Value = serde_json::from_str(content).unwrap();
+            assembled.push_str(page["json_fragment"].as_str().unwrap());
+            let Some(next) = page["next_offset"].as_u64() else {
+                break;
+            };
+            assert!(next > offset as u64);
+            offset = next as usize;
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&assembled).unwrap()["inputSchema"],
+            schema
+        );
+    }
 
     #[test]
     fn urls_are_shown_without_secrets() {

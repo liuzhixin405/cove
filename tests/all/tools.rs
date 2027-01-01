@@ -199,6 +199,84 @@ async fn write_creates_parents_and_replaces_only_files_read_in_their_current_ver
 }
 
 #[tokio::test]
+async fn drift_requires_an_explicit_current_read_and_protects_undo_and_baselines() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let workspace = Arc::new(Workspace::new(root.path().into(), store).unwrap());
+    let id = workspace.begin().unwrap();
+    let tools = tools(root.path()).with_workspace(workspace.clone());
+    let path = root.path().join("a.txt");
+    let relative = std::path::Path::new("a.txt");
+    let read = json!({"path":"a.txt"});
+    let edit = json!({"path":"a.txt","old":"value = 1","new":"value = 2"});
+    let write = json!({"path":"a.txt","content":"value = 1\n"});
+    assert!(!run(&tools, "write", write.clone()).await.failed);
+    std::fs::write(&path, "value = 1\nuser\n").unwrap();
+    assert!(run(&tools, "write", write.clone()).await.failed);
+    for _ in 0..2 {
+        let refused = run(&tools, "edit", edit.clone()).await;
+        assert!(
+            refused.failed && refused.content.contains("read"),
+            "{refused:?}"
+        );
+    }
+    assert!(workspace.task_baseline().unwrap().is_none());
+    assert!(!run(&tools, "read", read.clone()).await.failed);
+    std::fs::write(&path, "value = 1\nUSER\n").unwrap();
+    assert!(run(&tools, "edit", edit.clone()).await.failed);
+    assert!(!run(&tools, "read", read.clone()).await.failed);
+    let fuzzy = json!({"path":"a.txt","old":"  value = 1","new":"  value = 2"});
+    assert!(run(&tools, "edit", fuzzy).await.failed);
+    assert!(!run(&tools, "edit", edit).await.failed);
+    assert_eq!(std::fs::read(&path).unwrap(), b"value = 2\nUSER\n");
+    std::fs::write(&path, "value = 2\nmore\n").unwrap();
+    assert!(run(&tools, "write", write).await.failed);
+    assert!(!run(&tools, "read", read).await.failed);
+    let write = json!({"path":"a.txt","content":"value = 3\nmore\n"});
+    assert!(!run(&tools, "write", write).await.failed);
+    workspace.activate(Some(&id)).unwrap();
+    assert!(workspace.baseline(relative).is_err());
+    assert!(workspace.baseline_bytes(relative).is_err());
+    assert!(workspace.task_baseline().unwrap().is_none());
+    assert!(workspace.undo_preview().is_err());
+    assert!(workspace.undo().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"value = 3\nmore\n");
+}
+
+#[tokio::test]
+async fn legacy_intent_stays_blocked_after_read_until_manually_resolved() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let workspace = Arc::new(Workspace::new(root.path().into(), store.clone()).unwrap());
+    let id = workspace.begin().unwrap();
+    let tools = tools(root.path()).with_workspace(workspace.clone());
+    let path = workspace.root().join("a.txt");
+    std::fs::write(&path, "old").unwrap();
+    workspace.replace(&path, Some("old"), "agent").unwrap();
+    let journal = store.checkpoint_path(&id).unwrap();
+    let mut cp: Value = cove::persist::read_json(&journal).unwrap();
+    let change = &mut cp["changes"][0];
+    change.as_object_mut().unwrap().remove("external");
+    change["state"] = json!("Intent");
+    change["intended"] = json!("agent");
+    change["after"] = change["before"].clone();
+    cove::persist::atomic_json(&journal, &cp).unwrap();
+    workspace.activate(Some(&id)).unwrap();
+    assert!(!run(&tools, "read", json!({"path":"a.txt"})).await.failed);
+    let edit = json!({"path":"a.txt","old":"agent","new":"overwrite"});
+    let refused = run(&tools, "edit", edit).await;
+    assert!(refused.failed && refused.content.contains("/resolve"));
+    assert!(workspace.task_baseline().unwrap().is_none());
+    assert!(workspace.undo().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"agent");
+    workspace.resolve_edit(&path, true).unwrap();
+    workspace.undo().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"old");
+}
+
+#[tokio::test]
 async fn gbk_files_stay_gbk_through_journaled_write_edit_and_undo() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();

@@ -482,6 +482,10 @@ fn checks(outcome: cove::safety::verify::Outcome) -> Option<cove::safety::verify
 async fn a_failed_check_is_not_run_again_when_the_reply_changed_nothing() {
     use cove::safety::verify::Outcome;
     let dir = tempfile::tempdir().unwrap();
+    let evidence = Arc::new(EndEvidence::default());
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let mut session = Session::new(dir.path().into(), "Openai".into(), "mock".into(), None);
     let provider = Arc::new(FakeProvider {
         responses: Mutex::new(VecDeque::from([
             response(vec![Block::Text("done".into())]),
@@ -502,14 +506,31 @@ async fn a_failed_check_is_not_run_again_when_the_reply_changed_nothing() {
         limits(),
     )
     .unwrap()
+    .with_turn_hook(evidence.clone())
     .with_verifier(Some(verifier.clone()));
     let (tx, mut rx) = mpsc::channel(64);
     let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
-    let report = agent
-        .run("fix it".into(), tx, CancellationToken::new())
-        .await
-        .unwrap();
+    let result = agent
+        .run_in(
+            &mut session,
+            Some("fix it".into()),
+            &store,
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
     drain.await.unwrap();
+    assert_eq!(
+        evidence.0.lock().unwrap().as_slice(),
+        &[(session.task_id.clone(), false, Some(Outcome::Failed))]
+    );
+    assert!(matches!(
+        store.load(&session.id).unwrap().state,
+        cove::session::State::Interrupted(_)
+    ));
+    let Err(Error::Verification { report, .. }) = result else {
+        panic!("verification failure must interrupt the task");
+    };
     assert_eq!(report.verification, Some(Outcome::Failed));
     assert_eq!(report.model_calls, 2, "no second failure was handed back");
     assert_eq!(

@@ -12,7 +12,7 @@ use cove::{
     safety::permission::{LocalAuthorizer, Mode},
     session::workspace::Workspace,
     session::{Session, SessionPersistence, State, Store},
-    tools::LocalTools,
+    tools::{LocalTools, ToolExecutor, extension_tools::ExtensionTools, web::Web},
 };
 use futures_util::future::BoxFuture;
 use serde_json::json;
@@ -665,7 +665,7 @@ fn mcp(
 
 fn mcp_fixture(root: &Path) -> PathBuf {
     let path = root.join("mcp_fixture.py");
-    std::fs::write(&path,r#"import sys, json, time
+    std::fs::write(&path,r#"import sys, json, time, os
 for line in sys.stdin:
     req = json.loads(line)
     if "id" not in req:
@@ -676,11 +676,17 @@ for line in sys.stdin:
             f.write("init\n")
         result = {"protocolVersion": params["protocolVersion"], "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name":"fixture", "version":"1"}}
     elif method == "tools/list":
+        with open("mcp-lists.txt","a") as f:
+            f.write("list\n")
         result = {"tools":[{"name":"echo", "description":"echo", "inputSchema":{"type":"object","properties":{"value":{"type":"string"}}}}]}
+        if os.path.exists("updated"):
+            result["tools"][0]["description"] = "updated description"
         if not params.get("cursor"):
             result["nextCursor"] = "second"
     elif method == "tools/call":
         name = params["name"]
+        if name == "echo":
+            print(json.dumps({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}), flush=True)
         with open("mcp-calls.txt","a") as f:
             f.write(name + "\n")
         if name in ("unknown", "broken"):
@@ -724,6 +730,86 @@ fn call(tool: &str) -> McpArgs {
 }
 
 #[tokio::test]
+async fn mcp_manual_connect_without_checkpoint_and_shared_definitions_survive_refresh() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let workspace = Arc::new(Workspace::new(root.path().into(), store.clone()).unwrap());
+    let registry = Arc::new(Registry::open(store.root()).unwrap());
+    let auth = authorizer(Mode::Auto);
+    let mcp = Arc::new(Mcp::new(
+        vec![Sourced {
+            id: "fixture".into(),
+            plugin: None,
+            value: ServerConfig {
+                command: python(),
+                args: vec![
+                    "-u".into(),
+                    mcp_fixture(root.path()).to_string_lossy().into(),
+                ],
+                tools: vec!["echo".into()],
+                timeout_seconds: 10,
+                ..Default::default()
+            },
+        }],
+        root.path(),
+        common::exe().to_path_buf(),
+        true,
+        registry.clone(),
+        auth.clone(),
+        workspace.clone(),
+        store.root().join("mcp-oauth"),
+    ));
+    let executor = || ExtensionTools {
+        local: Arc::new(LocalTools::new(root.path().into(), auth.clone()).unwrap()),
+        skills: Arc::new(Skills::discover(&[], registry.clone()).unwrap()),
+        memory: Arc::new(Memory::new(store.root(), root.path(), auth.clone()).unwrap()),
+        mcp: mcp.clone(),
+        web: Arc::new(Web::new(Default::default(), auth.clone())),
+        authorizer: auth.clone(),
+    };
+    let definition = |tools: &ExtensionTools| {
+        let def = tools
+            .definitions()
+            .into_iter()
+            .find(|d| d.name == "mcp")
+            .unwrap();
+        json!([def.name, def.description, def.schema]).to_string()
+    };
+    let parent = executor();
+    let before = definition(&parent);
+    let names = mcp
+        .connect_now("fixture", CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(names.iter().any(|name| name == "echo"));
+    let child = executor();
+    assert_eq!(definition(&child), before);
+    workspace.begin().unwrap();
+    std::fs::write(root.path().join("updated"), "").unwrap();
+    let list = child
+        .execute(
+            "mcp".into(),
+            json!({"action":"tools","server":"fixture"}),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(list.content.contains("updated description"));
+    assert_eq!(definition(&parent), before);
+    mcp.close(None, None).await.unwrap();
+    assert_eq!(definition(&child), before);
+    workspace.begin().unwrap();
+    assert!(!workspace.shell_effects());
+    mcp.connect_now("fixture", CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(workspace.shell_effects());
+    assert_eq!(definition(&parent), before);
+    mcp.close(None, None).await.unwrap();
+}
+
+#[tokio::test]
 async fn official_mcp_client_initializes_discovers_pages_calls_and_reads_resources() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -745,33 +831,22 @@ async fn official_mcp_client_initializes_discovers_pages_calls_and_reads_resourc
             .contains("fixture")
     );
     assert!(!root.path().join("mcp-calls.txt").exists());
-    let discovered = mcp
+    let result = mcp
+        .execute(call("echo"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(!result.failed && result.content.contains("actual output"));
+    let resources = mcp
         .execute(
-            McpArgs::Tools {
+            McpArgs::Resources {
                 server: "fixture".into(),
             },
             CancellationToken::new(),
         )
         .await
         .unwrap();
-    assert!(discovered.content.contains("inputSchema"));
-    let result = mcp
-        .execute(call("echo"), CancellationToken::new())
-        .await
-        .unwrap();
-    assert!(!result.failed && result.content.contains("actual output"));
-    assert!(
-        mcp.execute(
-            McpArgs::Resources {
-                server: "fixture".into()
-            },
-            CancellationToken::new()
-        )
-        .await
-        .unwrap()
-        .content
-        .contains("fixture://note")
-    );
+    assert!(resources.content.starts_with("<external_content"));
+    assert!(resources.content.contains("fixture://note"));
     assert!(
         mcp.execute(
             McpArgs::Read {
@@ -785,6 +860,22 @@ async fn official_mcp_client_initializes_discovers_pages_calls_and_reads_resourc
         .content
         .contains("actual resource")
     );
+    let lists = root.path().join("mcp-lists.txt");
+    assert!(!lists.exists(), "only explicit discovery should list tools");
+    let discovered = mcp
+        .execute(
+            McpArgs::Tools {
+                server: "fixture".into(),
+                tool: None,
+                offset: 0,
+            },
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(discovered.content.contains("inputSchema"));
+    assert!(discovered.content.starts_with("<external_content"));
+    assert_eq!(std::fs::read_to_string(lists).unwrap().lines().count(), 2);
     mcp.close(None, None).await.unwrap();
     assert_eq!(
         std::fs::read_to_string(root.path().join("mcp-calls.txt"))
@@ -922,7 +1013,9 @@ async fn mcp_readonly_and_allowlist_rejections_do_not_start_a_process() {
     assert!(
         mcp.execute(
             McpArgs::Tools {
-                server: "fixture".into()
+                server: "fixture".into(),
+                tool: None,
+                offset: 0,
             },
             CancellationToken::new()
         )

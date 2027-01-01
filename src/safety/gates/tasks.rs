@@ -59,6 +59,16 @@ impl Line<'_> {
         };
         put("task_id", self.task_id.map(Value::from));
         put("error_kind", self.error_kind.map(Value::from));
+        if !self.completed {
+            let stop = match self.error_kind {
+                Some("E5002") => "cancel",
+                Some("E5003") => "compact",
+                Some("E5009") => "verify",
+                Some("E5010") => "refusal",
+                _ => "other",
+            };
+            put("stop", Some(Value::from(stop)));
+        }
         put("verification", self.verification.map(Value::from));
         put(
             "failed_checks",
@@ -122,6 +132,24 @@ pub fn last_injected(data_dir: &Path) -> (HashMap<String, u64>, Option<u64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_uses_the_final_reason_not_an_earlier_failure() {
+        for (code, stop) in [
+            ("E5002", "cancel"),
+            ("E5003", "compact"),
+            ("E5009", "verify"),
+            ("E5010", "refusal"),
+            ("E5008", "other"),
+        ] {
+            let line = Line {
+                verification: Some("failed"),
+                error_kind: Some(code),
+                ..Line::default()
+            };
+            assert_eq!(line.to_json()["stop"], stop);
+        }
+    }
 
     #[test]
     fn lines_round_trip_and_bad_lines_are_skipped() {

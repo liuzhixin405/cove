@@ -339,6 +339,18 @@ pub const CODES: &[Code] = &[
         "用 /continue 换个思路继续，或补上缺的外部条件（服务、权限、依赖）；stall_rounds 调整轮数",
     ),
     code(
+        "E5009",
+        "engine",
+        "自动验证未通过",
+        "核对失败命令，用 /continue 继续修复，或用 /diff 查看改动",
+    ),
+    code(
+        "E5010",
+        "engine",
+        "模型拒绝了本次请求",
+        "检查请求内容，按提示补充说明或用 /new 开新会话",
+    ),
+    code(
         "E6001",
         "session",
         "会话或检查点无效",
@@ -365,6 +377,12 @@ pub fn lookup(code: &str) -> Option<&'static Code> {
 
 /// Best-effort code for an error message; "" when none fits.
 pub fn classify(message: &str) -> &'static str {
+    if message.starts_with("自动验证仍未通过") {
+        return "E5009";
+    }
+    if message.contains("stop_reason=refusal") {
+        return "E5010";
+    }
     let text = message.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|needle| text.contains(needle));
     if has(&["http 401", "http 403", "unauthorized", "invalid api key"]) {
@@ -515,6 +533,15 @@ impl Provider for Traced {
             }
             if let Some(mode) = compaction {
                 merge(&mut fields, json!({ "mode": mode.name() }));
+                if let Ok(origin) =
+                    crate::engine::agent::COMPACT_ORIGIN.try_with(|(trigger, session, task)| {
+                        json!({
+                            "trigger": trigger, "session_id": session, "task_id": task
+                        })
+                    })
+                {
+                    merge(&mut fields, origin);
+                }
             }
             match &result {
                 Ok(response) => {
@@ -543,7 +570,13 @@ impl Provider for Traced {
                         "cancelled": cancel.is_cancelled(),
                     });
                     merge(&mut fields, extra);
-                    if !cancel.is_cancelled() {
+                    let retry = crate::model::provider::thinking_bound_elsewhere(err)
+                        && crate::engine::agent::RETRY_SIGNED_THINKING
+                            .try_with(|enabled| *enabled)
+                            .unwrap_or(false);
+                    if retry {
+                        merge(&mut fields, json!({"retry":"drop_signed_thinking"}));
+                    } else if !cancel.is_cancelled() {
                         self.diagnostics.error("model", &message);
                     }
                 }
@@ -592,6 +625,24 @@ impl TraceHook {
 }
 
 impl TurnHook for TraceHook {
+    fn compact_result(
+        &self,
+        session: &Session,
+        trigger: &str,
+        status: &str,
+        before: usize,
+        after: usize,
+    ) {
+        self.diagnostics.trace.write(
+            "compact_result",
+            json!({
+                "session_id": session.id, "task_id": session.task_id,
+                "trigger": trigger, "status": status,
+                "before_tokens": before, "after_tokens": after,
+            }),
+        );
+    }
+
     fn task_note<'a>(&'a self, _session: &'a Session) -> BoxFuture<'a, Option<String>> {
         if let Ok(mut slot) = self.task_started.lock() {
             *slot = Some(Instant::now());
@@ -735,6 +786,23 @@ pub fn format_trace(entry: &Value) -> String {
                 )
             }
         }
+        "compact_result" => format!(
+            "{time} 压缩    {} · {}  ~{} → ~{} tokens",
+            match text(entry, "trigger") {
+                "manual" => "手动",
+                "auto" => "自动",
+                "boundary" => "任务边界",
+                "overflow" => "上下文溢出",
+                _ => "未知原因",
+            },
+            match text(entry, "status") {
+                "applied" => "已应用",
+                "cancelled" => "已取消",
+                _ => "未应用",
+            },
+            number(entry, "before_tokens"),
+            number(entry, "after_tokens"),
+        ),
         "tool" => {
             let line = format!(
                 "{time} tool    {}  {ms}  {}",

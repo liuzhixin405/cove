@@ -4,6 +4,8 @@
 
 一个可执行文件，不用装运行时。支持 DeepSeek、OpenAI、Anthropic、AWS Bedrock、通义、Kimi、智谱、豆包、OpenRouter，以及任何 OpenAI 兼容接口（包括本地模型）。
 
+需要 OpenAI Responses API 时，设置 `OPENAI_API_KEY`，用 `cove --provider openai-responses --model <模型名>`。仅对识别出的推理模型请求加密推理内容并发送已配置的 `effort`。`openai` 和 `openai-compatible` 仍走 Chat Completions。详见[供应商配置](docs/reference.md)。
+
 ![cove 演示：先找出并修好一个失败的测试，再加一个会员折扣需求并补上测试](docs/assets/demo.gif)
 
 <sub>真实录制，没有剪辑：先修好一个边界条件 bug，再加会员折扣需求、补 4 个测试，共 6 个测试通过，花费 $0.01。</sub>
@@ -63,11 +65,11 @@ cargo build --release --locked
 | 看任务进度、后台命令和子代理 | Alt+M 打开或关闭任务面板 |
 | 接着上次做 | 输入 `继续`，或 `/continue` |
 | 看改了什么 | `/diff` |
-| 撤销 | `/undo` 列出回滚点，`/undo #n` 预览，`/undo confirm` 执行 |
+| 撤销 | `/undo` 列出回滚点，`/undo #n` 预览，`/undo confirm` 执行。当前会话已识别出外部改动的文件受保护，重读后继续编辑也不会解除撤销保护 |
 | 提交 | `/commit 消息`：先验证、再 AI 审查，有问题就不提交；`--no-review` 跳过审查；从不推送 |
 | 管理规则和偏好 | `/rules` 查看；`/rules add <规则>`、`/rules add global <偏好>` |
 | 找回旧会话 | `/resume`：打字筛选，Enter 恢复，Tab 预览，Ctrl+R 改名 |
-| 换个话题 | `/handoff`：写一份交接摘要，在新会话里接着做；`/back` 回原会话，`/new` 从空白开始 |
+| 换个话题 | `/handoff`：写一份交接摘要，在新会话里接着做；空会话提示用 `/resume` 找回旧任务。`/back` 回原会话，`/new` 从空白开始 |
 | 回看问答 | `/turns`：只看每轮的提问和结论 |
 | 看完整工具输出 | `/expand`，或 `/expand 3` 看 `#3` |
 | 看花费 | `/usage`（本会话），`/cost`（按月，可导出 CSV） |
@@ -82,7 +84,11 @@ Get-Content error.log | cove -p "这个报错是什么原因"    # 管道内容�
 cove -p "分析这段代码的问题" --permission plan          # 只读
 ```
 
-**接入支持 ACP v1 的编辑器**：将编辑器的 Agent 命令设为 `cove --acp`。ACP 使用 stdin/stdout 上的 JSON-RPC；要在编辑器里逐项审批，请同时传 `--permission default`（默认仍是 `bypass`）。支持会话恢复、工具与计划更新、审批、取消和 stdio MCP。当前不支持编辑器文件系统/终端协议、图片/音频输入或 HTTP/SSE MCP。详见[技术参考](docs/reference.md#项目命令诊断与命令行)。
+**收尾验证**：Shell 改动也会参与检查。用 `run_in_background` 启动的常驻服务不阻塞验证。检查通过但工作区内容在检查期间改变时，收尾和提交前验证最多重试一次。最终验证失败时会列出未通过的命令，任务记为中断，可用 `/continue` 继续修复。`-p` 非零退出，ACP 返回错误。
+
+**接入支持 ACP v1 的编辑器**：将编辑器的 Agent 命令设为 `cove --acp`。ACP 使用 stdin/stdout 上的 JSON-RPC；要在编辑器里逐项审批，请同时传 `--permission default`（默认仍是 `bypass`）。支持图片、内嵌文本和图片资源、会话恢复、工具与计划更新、审批、取消和 stdio MCP。客户端请求的版本号在 0–65535 范围内时，cove 均回复 v1。当前不支持编辑器文件系统/终端协议、音频或 HTTP/SSE MCP。详见[技术参考](docs/reference.md#项目命令诊断与命令行)。
+
+自动验证 .NET 项目时，如果改动涉及较多测试项目，且根目录唯一的简单 `.slnx` 确认包含这些项目，cove 会用一次 `dotnet test` 代替逐项目运行。`/doctor trace` 可区分压缩请求和摘要实际应用的结果。
 
 ## 权限与安全
 
@@ -206,9 +212,9 @@ llama-server.exe ^
 | 长会话 | 旧工具输出和旧的写入参数外置；新任务开始时上下文超过 10 万 token 就先压缩之前的任务，否则到 40 万 token 前自动压缩；`/compact` 手动压缩 | [上下文与回退边界](docs/reference.md#上下文与回退边界) |
 | 记忆与偏好 | 项目约定自动记下；所有项目都遵守的做法放进全局偏好 | [记忆](docs/reference.md#记忆)、[全局偏好](docs/reference.md#全局偏好) |
 | 交互式浏览器 | 零依赖直接拉起可见 Chrome/Edge，你扫码或过验证后 AI 按无障碍树 `[ref]` 接力点按、填表、传图，也支持联调 localhost | [draw_image 与 browser 工具](docs/reference.md#draw_image-与-browser-工具) |
-| MCP | 在配置里加 `mcp_servers`，需要登录的用 `/mcp login <名字>` | [MCP](docs/reference.md#mcp) |
+| MCP | 在配置里加 `mcp_servers`，需要登录的用 `/mcp login <名字>`；模型按需列举工具，不把动态清单写进工具描述 | [MCP](docs/reference.md#mcp) |
 | 技能 | `/skills` 列出，`/技能名` 直接用，`/config skills marketplace` 浏览市场 | [Skills](docs/reference.md#skills) |
-| Hooks 与插件 | 兼容 Claude Code 格式的 `hooks.json` 和插件 | [扩展](docs/extensions.md) |
+| Hooks 与插件 | 兼容 Claude Code 格式的 `hooks.json` 和插件，可用 `/config plugins install <git URL>` 安装 | [扩展](docs/extensions.md) |
 
 ## 文档
 

@@ -915,7 +915,16 @@ async fn a_new_task_compacts_finished_tasks_first() {
         response(vec![Block::Text("Task finished".into())]),
     ]);
     let budget = cove::model::models::context_budget(1_000_000, 64_000);
-    let agent = agent(provider.clone(), tools, 3)
+    let diagnostics = Arc::new(cove::app::diagnostics::Diagnostics::new(data.path()));
+    let traced = Arc::new(cove::app::diagnostics::Traced {
+        inner: provider.clone(),
+        unnamed_model: Arc::new(|| "mock".into()),
+        diagnostics: diagnostics.clone(),
+    });
+    let agent = agent(traced, tools, 3)
+        .with_turn_hook(Arc::new(cove::app::diagnostics::TraceHook::new(
+            diagnostics.clone(),
+        )))
         .with_context_tokens(budget)
         .unwrap();
     let (tx, notices) = notices();
@@ -931,6 +940,18 @@ async fn a_new_task_compacts_finished_tasks_first() {
         .unwrap();
     let notices = notices.await.unwrap();
     assert_eq!(session.compactions, 1);
+    let trace = diagnostics.trace.tail(10);
+    let request = trace.iter().find(|row| row["kind"] == "compact").unwrap();
+    assert_eq!(request["trigger"], "boundary");
+    let applied = trace
+        .iter()
+        .find(|row| row["kind"] == "compact_result")
+        .unwrap();
+    assert_eq!(applied["trigger"], "boundary");
+    assert_eq!(applied["session_id"], session.id);
+    assert_eq!(applied["task_id"], json!(session.task_id));
+    assert_eq!(applied["status"], "applied");
+    assert!(applied["before_tokens"].as_u64().unwrap() > applied["after_tokens"].as_u64().unwrap());
     assert!(
         notices.iter().any(|text| text.contains("开始新任务前")),
         "{notices:?}"
@@ -1050,7 +1071,11 @@ async fn a_failed_boundary_compaction_still_runs_the_task() {
         response(vec![Block::Text("Task finished".into())]),
     ]);
     let budget = cove::model::models::context_budget(1_000_000, 64_000);
+    let diagnostics = Arc::new(cove::app::diagnostics::Diagnostics::new(data.path()));
     let agent = agent(provider.clone(), tools, 3)
+        .with_turn_hook(Arc::new(cove::app::diagnostics::TraceHook::new(
+            diagnostics.clone(),
+        )))
         .with_context_tokens(budget)
         .unwrap();
     let (tx, notices) = notices();
@@ -1066,6 +1091,13 @@ async fn a_failed_boundary_compaction_still_runs_the_task() {
         .unwrap();
     let notices = notices.await.unwrap();
     assert_eq!(session.compactions, 0);
+    let trace = diagnostics.trace.tail(10);
+    let failed = trace
+        .iter()
+        .find(|row| row["kind"] == "compact_result")
+        .unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["before_tokens"], failed["after_tokens"]);
     assert!(
         notices.iter().any(|text| text.contains("按原上下文继续")),
         "{notices:?}"
@@ -1390,6 +1422,33 @@ async fn million_window_compacts_near_context_budget() {
 }
 
 #[tokio::test]
+async fn insufficient_history_does_not_record_a_failed_compaction() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let store = Store::open(data.path()).unwrap();
+    let (_, tools) = setup(root.path(), &store);
+    let mut session = session(root.path());
+    let diagnostics = Arc::new(cove::app::diagnostics::Diagnostics::new(data.path()));
+    let agent = agent(Fake::new(vec![]), tools, 3).with_turn_hook(Arc::new(
+        cove::app::diagnostics::TraceHook::new(diagnostics.clone()),
+    ));
+    let (tx, drain) = events();
+    let err = agent
+        .compact(&mut session, &store, tx, CancellationToken::new())
+        .await
+        .unwrap_err();
+    drain.await.unwrap();
+    assert!(err.to_string().contains("无需压缩"));
+    assert!(
+        diagnostics
+            .trace
+            .tail(10)
+            .iter()
+            .all(|row| row["kind"] != "compact_result")
+    );
+}
+
+#[tokio::test]
 async fn failed_compaction_retains_original_conversation() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
@@ -1678,6 +1737,14 @@ fn stale_history(session: &mut Session) {
 async fn thinking_bound_to_another_conversation_is_dropped_and_sent_once_more() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
+    let diagnostics = Arc::new(cove::app::diagnostics::Diagnostics::new(data.path()));
+    let traced = |inner| {
+        Arc::new(cove::app::diagnostics::Traced {
+            inner,
+            unnamed_model: Arc::new(|| "mock".into()),
+            diagnostics: diagnostics.clone(),
+        })
+    };
     let store = Store::open(data.path()).unwrap();
     let (_, tools) = setup(root.path(), &store);
     let mut session = session(root.path());
@@ -1688,7 +1755,7 @@ async fn thinking_bound_to_another_conversation_is_dropped_and_sent_once_more() 
         inner: Fake::new(vec![response(vec![Block::Text("done".into())])]),
     });
     let (tx, drain) = events();
-    agent(provider.clone(), tools.clone(), 5)
+    agent(traced(provider.clone()), tools.clone(), 5)
         .run_in(
             &mut session,
             Some("next".into()),
@@ -1700,6 +1767,11 @@ async fn thinking_bound_to_another_conversation_is_dropped_and_sent_once_more() 
         .unwrap();
     drain.await.unwrap();
     assert_eq!(*provider.errors.lock().unwrap(), 1);
+    assert!(diagnostics.errors.tail(2).is_empty());
+    assert_eq!(
+        diagnostics.trace.tail(2)[0]["retry"],
+        "drop_signed_thinking"
+    );
     // Saved without the stale thinking, so later requests pass as well.
     let loaded = store.load(&session.id).unwrap();
     let saved = serde_json::to_string(&loaded.messages).unwrap();
@@ -1717,7 +1789,7 @@ async fn thinking_bound_to_another_conversation_is_dropped_and_sent_once_more() 
         inner: Fake::new(Vec::new()),
     });
     let (tx, drain) = events();
-    let failed = agent(provider.clone(), tools, 5)
+    let failed = agent(traced(provider.clone()), tools, 5)
         .run_in(
             &mut session,
             Some("next".into()),
@@ -1731,10 +1803,12 @@ async fn thinking_bound_to_another_conversation_is_dropped_and_sent_once_more() 
         panic!("{failed:?}");
     };
     assert!(
-        message.contains("bound to a different conversation"),
+        message.contains("bound to a different conversation")
+            && message.contains("已去掉签名思考块后仍失败"),
         "{message}"
     );
     assert_eq!(*provider.errors.lock().unwrap(), 2);
+    assert_eq!(diagnostics.errors.tail(3).len(), 1);
 }
 
 /// A reply that leaves the token estimate uncalibrated, with `cache_read` tokens
@@ -1938,7 +2012,15 @@ async fn automatic_compaction_continues_and_retries_standalone_once_when_that_fa
         cached(vec![Block::Text("Standalone summary".into())], 0),
         cached(vec![Block::Text("Second task finished".into())], 0),
     ]);
-    let agent = agent(provider.clone(), tools, 5);
+    let diagnostics = Arc::new(cove::app::diagnostics::Diagnostics::new(data.path()));
+    let traced = Arc::new(cove::app::diagnostics::Traced {
+        inner: provider.clone(),
+        unnamed_model: Arc::new(|| "mock".into()),
+        diagnostics: diagnostics.clone(),
+    });
+    let agent = agent(traced, tools, 5).with_turn_hook(Arc::new(
+        cove::app::diagnostics::TraceHook::new(diagnostics.clone()),
+    ));
     after_a_task(&agent, &mut session, &store).await;
     // The next task passes the threshold; the conversation still fits the budget.
     let tokens = cove::engine::context::tokens(&session.messages) + 10;
@@ -1962,6 +2044,19 @@ async fn automatic_compaction_continues_and_retries_standalone_once_when_that_fa
             .any(|text| text.contains("改用独立的压缩请求重试一次")),
         "{notices:?}"
     );
+    let trace = diagnostics.trace.tail(20);
+    let attempts: Vec<_> = trace
+        .iter()
+        .filter(|row| row["kind"] == "compact")
+        .collect();
+    assert_eq!(attempts.len(), 2);
+    assert!(attempts.iter().all(|row| row["trigger"] == "auto"));
+    let results: Vec<_> = trace
+        .iter()
+        .filter(|row| row["kind"] == "compact_result")
+        .collect();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["status"], "applied");
     let requests = provider.requests.lock().unwrap();
     assert_eq!(requests.len(), 4);
     assert_eq!(

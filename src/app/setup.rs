@@ -24,6 +24,7 @@ const CHOICES: &[(&str, &str)] = &[
     ("openrouter", "OpenRouter"),
     ("siliconflow", "硅基流动 SiliconFlow"),
     ("openai-compatible", "其他 OpenAI 兼容接口（本地或网关）"),
+    ("openai-responses", "OpenAI Responses（需指定模型）"),
 ];
 
 /// True when this process owns its console window, i.e. it was started by

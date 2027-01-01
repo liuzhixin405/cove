@@ -15,6 +15,7 @@ const WINDOWS: &[(&str, usize)] = &[
     ("claude-sonnet", 200_000),
     ("claude-haiku", 200_000),
     ("claude-3", 200_000),
+    ("gpt-6.3-astra", 1_050_000),
     ("gpt-5", 400_000),
     ("gpt-4.1", 1_000_000),
     ("gpt-4o", 128_000),
@@ -53,6 +54,7 @@ const OUTPUT_CAPS: &[(&str, u32)] = &[
     ("claude-3-5-haiku", 8192),
     ("claude-3-opus", 4096),
     ("claude-3-haiku", 4096),
+    ("gpt-6.3-astra", 128_000),
     ("gpt-4o", 16_384),
     ("deepseek-chat", 8192),
 ];
@@ -239,6 +241,7 @@ const VISION: &[&str] = &[
     "gpt-4-turbo",
     "gpt-4-vision",
     "gpt-4.1",
+    "gpt-6.3-astra",
     "gpt-5",
     "o1",
     "o3",
@@ -289,7 +292,7 @@ pub fn vision_capable(model: &str) -> bool {
 pub fn openai_reasoning(model: &str) -> bool {
     let model = lower(model);
     let name = model.rsplit('/').next().unwrap_or(&model);
-    ["o1", "o3", "o4", "gpt-5"].iter().any(|family| {
+    ["o1", "o3", "o4", "gpt-5", "gpt-6"].iter().any(|family| {
         name.strip_prefix(family)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '.']))
     })

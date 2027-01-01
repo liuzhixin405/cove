@@ -18,8 +18,9 @@ use crate::{
     },
 };
 
-const FRAME_LIMIT: usize = 1024 * 1024;
-const RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+mod responses;
+
+const MIB: usize = 1024 * 1024;
 /// Error bodies and one-shot JSON answers are read with a hard cap.
 const BODY_CAP: usize = 4 * 1024 * 1024;
 const RETRIES: u32 = 3;
@@ -334,7 +335,7 @@ pub enum Thinking {
 #[derive(Clone, Debug, Default)]
 pub struct ProviderOptions {
     pub thinking: Option<Thinking>,
-    /// Anthropic `output_config.effort` (low, medium, high, max).
+    /// Anthropic `output_config.effort` or Responses `reasoning.effort`.
     pub effort: Option<String>,
     /// Claude in Amazon Bedrock: same Messages API without first-party betas.
     pub bedrock: bool,
@@ -723,6 +724,7 @@ impl HttpProvider {
             .map_err(|_| Error::Provider("cannot initialize HTTP client".into()))?;
         let suffix = match protocol {
             Protocol::Openai => "chat/completions",
+            Protocol::Responses => "responses",
             Protocol::Anthropic => "messages",
         };
         Ok(Self {
@@ -751,7 +753,7 @@ impl HttpProvider {
         let (name, value) = match protocol {
             // Bedrock API keys are bearer tokens on the runtime API.
             Protocol::Anthropic if runtime => ("authorization", format!("Bearer {key}")),
-            Protocol::Openai => ("authorization", format!("Bearer {key}")),
+            Protocol::Openai | Protocol::Responses => ("authorization", format!("Bearer {key}")),
             Protocol::Anthropic => ("x-api-key", key.to_owned()),
         };
         let mut value = HeaderValue::from_str(&value)
@@ -932,6 +934,7 @@ fn build_body(
     request: ModelRequest,
 ) -> Value {
     match protocol {
+        Protocol::Responses => responses::body(options, model, request),
         Protocol::Openai => {
             let mut messages = vec![json!({"role":"system","content":request.system})];
             for message in request.messages {
@@ -1040,7 +1043,7 @@ fn build_body(
                             } => Some(
                                 json!({"type":"image","source":{"type":"base64","media_type":media_type,"data":data_base64}}),
                             ),
-                            Block::Thinking(wire) => with_thinking.then_some(wire),
+                            Block::Thinking(wire) => (with_thinking && wire["type"] != "reasoning").then_some(wire),
                             Block::Reasoning(_) => None,
                         })
                         .collect();
@@ -1308,6 +1311,7 @@ impl HttpProvider {
             return Err(Error::Provider(format!("expected {expected} response")));
         }
         let mut stream = response.bytes_stream();
+        let limits = StreamLimits::new(self.protocol);
         let mut decoder = SseDecoder::default();
         let mut frames = crate::model::eventstream::Decoder::default();
         let mut collector = Collector::new(self.protocol);
@@ -1327,9 +1331,7 @@ impl HttpProvider {
                 )
             })?;
             bytes += chunk.len();
-            if bytes > RESPONSE_LIMIT {
-                return Err(Error::Provider("response exceeds 8 MiB".into()));
-            }
+            limits.check_total(bytes)?;
             // Bedrock wraps each Anthropic stream event in an event-stream frame.
             let data = if self.runtime.is_some() {
                 let mut data = Vec::new();
@@ -1338,7 +1340,7 @@ impl HttpProvider {
                 }
                 data
             } else {
-                decoder.push(&chunk)?
+                decoder.push(&chunk, limits.frame)?
             };
             for data in data {
                 let accepted = collector.accept(&data);
@@ -1365,6 +1367,32 @@ impl HttpProvider {
     }
 }
 
+struct StreamLimits {
+    frame: usize,
+    total: usize,
+}
+
+impl StreamLimits {
+    fn new(protocol: Protocol) -> Self {
+        // Responses repeats escaped tool arguments in item and terminal snapshots.
+        let (frame, total) = match protocol {
+            Protocol::Responses => (8 * MIB, 32 * MIB),
+            _ => (MIB, 8 * MIB),
+        };
+        Self { frame, total }
+    }
+
+    fn check_total(&self, bytes: usize) -> Result<()> {
+        if bytes > self.total {
+            return Err(Error::Provider(format!(
+                "响应超过 {} MiB",
+                self.total / MIB
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct SseDecoder {
     pending: Vec<u8>,
@@ -1372,15 +1400,21 @@ struct SseDecoder {
 }
 
 impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) -> Result<Vec<String>> {
+    fn payload(line: &[u8]) -> Option<&[u8]> {
+        let data = line.strip_prefix(b"data:")?;
+        Some(data.strip_prefix(b" ").unwrap_or(data))
+    }
+
+    fn push(&mut self, bytes: &[u8], limit: usize) -> Result<Vec<String>> {
+        let start = self.pending.len();
         self.pending.extend_from_slice(bytes);
         let mut frames = Vec::new();
         let mut consumed = 0;
-        while let Some(end) = self.pending[consumed..]
-            .iter()
-            .position(|byte| *byte == b'\n')
-        {
-            let end = consumed + end;
+        for (offset, byte) in bytes.iter().enumerate() {
+            if *byte != b'\n' {
+                continue;
+            }
+            let end = start + offset;
             let line = self.pending[consumed..end]
                 .strip_suffix(b"\r")
                 .unwrap_or(&self.pending[consumed..end]);
@@ -1392,10 +1426,9 @@ impl SseDecoder {
                             .map_err(|_| Error::Provider("invalid UTF-8 in SSE frame".into()))?,
                     );
                 }
-            } else if let Some(data) = line.strip_prefix(b"data:") {
-                let data = data.strip_prefix(b" ").unwrap_or(data);
-                if self.data.len() + data.len() > FRAME_LIMIT {
-                    return Err(Error::Provider("SSE frame exceeds 1 MiB".into()));
+            } else if let Some(data) = Self::payload(line) {
+                if self.data.len() + data.len() > limit {
+                    return Err(Error::Provider(format!("SSE 帧超过 {} MiB", limit / MIB)));
                 }
                 self.data.extend_from_slice(data);
                 self.data.push(b'\n');
@@ -1403,10 +1436,21 @@ impl SseDecoder {
             consumed = end + 1;
         }
         self.pending.drain(..consumed);
-        if self.pending.len() > FRAME_LIMIT {
-            return Err(Error::Provider("SSE line exceeds 1 MiB".into()));
+        let pending = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
+        if Self::payload(pending).unwrap_or(pending).len() > limit {
+            return Err(Error::Provider(format!("SSE 行超过 {} MiB", limit / MIB)));
         }
         Ok(frames)
+    }
+}
+
+fn tool_input(arguments: &str) -> Value {
+    match arguments.trim() {
+        "" => json!({}),
+        args => serde_json::from_str::<Value>(args)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or(Value::Null),
     }
 }
 
@@ -1436,6 +1480,7 @@ struct Collector {
     tools: BTreeMap<u64, OpenTool>,
     next_tool_slot: u64,
     blocks: BTreeMap<u64, AnthropicBlock>,
+    output: Vec<Block>,
     usage: Usage,
     usage_reported: bool,
     reported_cost: Option<f64>,
@@ -1452,6 +1497,7 @@ impl Collector {
             tools: BTreeMap::new(),
             next_tool_slot: 0,
             blocks: BTreeMap::new(),
+            output: Vec::new(),
             usage: Usage::default(),
             usage_reported: false,
             reported_cost: None,
@@ -1467,8 +1513,15 @@ impl Collector {
         }
         let value: Value = serde_json::from_str(data)
             .map_err(|err| Error::Provider(format!("stream frame was not valid JSON ({err})")))?;
-        if value.get("error").is_some() || value["type"] == "error" {
-            let error = value.get("error").unwrap_or(&value);
+        let failed =
+            matches!(self.protocol, Protocol::Responses) && value["type"] == "response.failed";
+        if failed || value.get("error").is_some() || value["type"] == "error" {
+            let error = if failed {
+                self.responses_usage(&value["response"])?;
+                &value["response"]["error"]
+            } else {
+                value.get("error").unwrap_or(&value)
+            };
             let detail = error["message"]
                 .as_str()
                 .or_else(|| error["type"].as_str())
@@ -1488,6 +1541,7 @@ impl Collector {
                 "timeout",
                 "unavailable",
                 "api_error",
+                "upstream_error",
                 "529",
                 "503",
                 "502",
@@ -1508,6 +1562,7 @@ impl Collector {
         }
         let mut events = Vec::new();
         match self.protocol {
+            Protocol::Responses => return self.responses_event(value),
             Protocol::Openai => {
                 if let Some(usage) = value.get("usage").filter(|v| v.is_object()) {
                     self.usage.input = usage["prompt_tokens"]
@@ -1697,6 +1752,7 @@ impl Collector {
     fn finish(self) -> Result<ModelResponse> {
         let mut malformed_stop = false;
         let complete = match (self.protocol, self.stop.as_deref()) {
+            (Protocol::Responses, Some("completed")) => true,
             (Protocol::Openai, Some("stop" | "tool_calls" | "function_call")) => true,
             (Protocol::Openai, Some("malformed_function_call" | "tool_error")) => {
                 malformed_stop = true;
@@ -1741,7 +1797,7 @@ impl Collector {
             }
             (_, None) => return Err(Error::Provider("missing or unsupported stop reason".into())),
         };
-        let mut blocks = Vec::new();
+        let mut blocks = self.output;
         if matches!(self.protocol, Protocol::Openai) {
             if !self.reasoning.is_empty() {
                 blocks.push(Block::Reasoning(self.reasoning));
@@ -1764,15 +1820,7 @@ impl Collector {
                 } else {
                     builder.id
                 };
-                let trimmed = builder.arguments.trim();
-                let input = if trimmed.is_empty() {
-                    json!({})
-                } else {
-                    match serde_json::from_str::<Value>(trimmed) {
-                        Ok(value) if value.is_object() => value,
-                        _ => Value::Null,
-                    }
-                };
+                let input = tool_input(&builder.arguments);
                 blocks.push(Block::ToolUse {
                     id,
                     name: builder.name,
@@ -1792,7 +1840,7 @@ impl Collector {
                     extra: None,
                 });
             }
-        } else {
+        } else if matches!(self.protocol, Protocol::Anthropic) {
             for block in self.blocks.into_values() {
                 blocks.push(match block {
                     AnthropicBlock::Text(text) => Block::Text(text),
@@ -1827,7 +1875,7 @@ impl Collector {
                 });
             }
         }
-        if blocks.is_empty() {
+        if blocks.is_empty() && (complete || !matches!(self.protocol, Protocol::Responses)) {
             return Err(Error::Provider("empty model response".into()));
         }
         Ok(ModelResponse {
@@ -2146,6 +2194,14 @@ mod tests {
     #[test]
     fn openai_bodies_follow_model_families() {
         let options = ProviderOptions::default();
+        let body = build_body(
+            Protocol::Openai,
+            &options,
+            "openai/gpt-6.3-astra",
+            request(history()),
+        );
+        assert_eq!(body["max_completion_tokens"], 100);
+        assert!(body.get("max_tokens").is_none());
         let body = build_body(Protocol::Openai, &options, "o3-mini", request(history()));
         assert_eq!(body["max_completion_tokens"], 100);
         assert!(body.get("max_tokens").is_none());
@@ -2171,6 +2227,97 @@ mod tests {
             request(history()),
         );
         assert!(body.get("tools").is_none());
+    }
+
+    #[test]
+    fn responses_reasoning_follows_the_selected_model() {
+        let options = ProviderOptions {
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        let body = |model| build_body(Protocol::Responses, &options, model, request(history()));
+        let main = body("gpt-5");
+        assert_eq!(main["include"], json!(["reasoning.encrypted_content"]));
+        assert_eq!(main["reasoning"]["effort"], "high");
+        let fast = body("gpt-4.1-mini");
+        assert!(fast.get("include").is_none());
+        assert!(fast.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn responses_empty_arguments_are_objects_but_invalid_json_is_not() {
+        for (arguments, expected) in [("", json!({})), (" \t", json!({})), ("{", Value::Null)] {
+            let mut c = Collector::new(Protocol::Responses);
+            let frame = json!({"type":"response.completed","response":{
+                "status":"completed","output":[{"type":"function_call",
+                    "call_id":"c1","name":"check","arguments":arguments}]
+            }});
+            c.accept(&frame.to_string()).unwrap();
+            let response = c.finish().unwrap();
+            assert!(matches!(&response.message.blocks[..],
+                [Block::ToolUse { input, .. }] if input == &expected));
+        }
+    }
+
+    #[test]
+    fn responses_images_and_thinking_stay_with_the_right_protocol() {
+        let options = ProviderOptions::default();
+        let mut messages = history();
+        messages[1].blocks.push(Block::Thinking(json!({
+            "type":"reasoning","encrypted_content":"secret","summary":[]
+        })));
+        let body = build_body(
+            Protocol::Anthropic,
+            &options,
+            "claude",
+            request(messages.clone()),
+        );
+        assert!(!body.to_string().contains("secret"));
+        let body = build_body(Protocol::Responses, &options, "gpt-5", request(messages));
+        assert!(!body.to_string().contains("signature"));
+        let result = &body["input"][3];
+        assert_eq!(result["call_id"], "c1");
+        assert_eq!(
+            result["output"][1]["image_url"],
+            "data:image/png;base64,AAAA"
+        );
+    }
+
+    #[test]
+    fn responses_terminal_usage_and_summary_are_not_double_counted() {
+        let mut c = Collector::new(Protocol::Responses);
+        let events = c
+            .accept(r#"{"type":"response.reasoning_summary_text.delta","delta":"summary"}"#)
+            .unwrap();
+        assert!(matches!(&events[..], [Event::Reasoning(s)] if s == "summary"));
+        c.accept(r#"{"type":"response.completed","response":{"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":64},"output_tokens":7,"output_tokens_details":{"reasoning_tokens":4}}}}"#).unwrap();
+        let response = c.finish().unwrap();
+        assert!(response.complete && response.usage_reported);
+        let usage = response.usage;
+        assert_eq!((usage.input, usage.cache_read, usage.output), (100, 64, 7));
+        assert!(matches!(&response.message.blocks[..], [Block::Text(s)] if s == "ok"));
+    }
+
+    #[test]
+    fn responses_only_commit_calls_after_success_and_keep_failed_usage() {
+        let mut c = Collector::new(Protocol::Responses);
+        c.accept(r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"read","arguments":"{}"}}"#).unwrap();
+        assert!(!c.done);
+        assert!(c.finish().is_err());
+
+        let mut c = Collector::new(Protocol::Responses);
+        c.accept(r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[{"type":"function_call","arguments":"{"}]}}"#).unwrap();
+        let response = c.finish().unwrap();
+        assert!(!response.complete && response.message.blocks.is_empty());
+
+        let mut c = Collector::new(Protocol::Responses);
+        let err = c.accept(r#"{"type":"response.failed","response":{"error":{"code":"rate_limit_exceeded","message":"busy"},"usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":64},"output_tokens":7}}}"#).unwrap_err();
+        assert!(transient(&err));
+        assert!(c.usage_reported);
+        assert_eq!(
+            (c.usage.input, c.usage.cache_read, c.usage.output),
+            (100, 64, 7)
+        );
     }
 
     #[test]
@@ -2403,12 +2550,33 @@ mod tests {
     }
 
     #[test]
+    fn responses_accept_large_snapshots_but_still_bound_frames_and_streams() {
+        let responses = StreamLimits::new(Protocol::Responses);
+        let chat = StreamLimits::new(Protocol::Openai);
+        let line = format!("data: {}\r", "x".repeat(8 * MIB));
+        let mut decoder = SseDecoder::default();
+        for chunk in line.as_bytes().chunks(16384) {
+            assert!(decoder.push(chunk, responses.frame).unwrap().is_empty());
+        }
+        let frames = decoder.push(b"\n\r\n", responses.frame).unwrap();
+        assert_eq!(frames[0].len(), 8 * MIB);
+        assert!(decoder.push(line.as_bytes(), responses.frame).is_ok());
+        assert!(decoder.push(b"\ndata: x\n\n", responses.frame).is_err());
+        let mut decoder = SseDecoder::default();
+        let over_chat_limit = &line.as_bytes()[..b"data: ".len() + MIB + 1];
+        assert!(decoder.push(over_chat_limit, chat.frame).is_err());
+        assert!(chat.check_total(8 * MIB + 1).is_err());
+        assert!(responses.check_total(32 * MIB).is_ok());
+        assert!(responses.check_total(32 * MIB + 1).is_err());
+    }
+
+    #[test]
     fn sse_handles_every_byte_split_crlf_and_unicode() {
         let input = "event: message\r\ndata: {\"text\":\"中文\"}\r\n\r\ndata: [DONE]\n\n";
         let mut decoder = SseDecoder::default();
         let mut frames = Vec::new();
         for byte in input.as_bytes() {
-            frames.extend(decoder.push(&[*byte]).unwrap());
+            frames.extend(decoder.push(&[*byte], MIB).unwrap());
         }
         assert_eq!(frames, vec!["{\"text\":\"中文\"}", "[DONE]"]);
     }

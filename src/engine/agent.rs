@@ -139,6 +139,21 @@ enum Trigger {
     Overflow,
 }
 
+impl Trigger {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+            Self::Boundary => "boundary",
+            Self::Overflow => "overflow",
+        }
+    }
+}
+
+tokio::task_local! {
+    pub(crate) static COMPACT_ORIGIN: (&'static str, String, Option<String>);
+}
+
 /// Roles, block kinds and tool call ids of `messages`: what a summary of them depends
 /// on. Masking old tool output rewrites contents and drops signed thinking (0104),
 /// so it keeps the shape: thinking blocks are left out of it.
@@ -317,6 +332,11 @@ pub struct Limits {
     pub max_turns: u32,
     pub max_output_tokens: u32,
     pub prices: Option<(f64, f64)>,
+}
+
+tokio::task_local! {
+    /// Only the first attempt of an agent turn has a signature recovery path.
+    pub(crate) static RETRY_SIGNED_THINKING: bool;
 }
 
 #[derive(Debug, Default)]
@@ -1477,11 +1497,15 @@ impl Agent {
         };
         let provider = self.bookkeeping_provider().clone();
         let receipt = request.receipt.clone();
+        let origin = ("precompute", session.id.clone(), session.task_id.clone());
         let task = tokio::spawn(async move {
             let (events, mut drain) = mpsc::channel(64);
             tokio::spawn(async move { while drain.recv().await.is_some() {} });
-            provider
-                .stream(request, events, CancellationToken::new())
+            COMPACT_ORIGIN
+                .scope(
+                    origin,
+                    provider.stream(request, events, CancellationToken::new()),
+                )
                 .await
         });
         // A summary still running for an earlier session or compaction count is of no
@@ -1775,6 +1799,43 @@ impl Agent {
         cancel: CancellationToken,
         trigger: Trigger,
     ) -> Result<()> {
+        let before = context::tokens(&session.messages);
+        let count = session.compactions;
+        let mut started = false;
+        let origin = (trigger.name(), session.id.clone(), session.task_id.clone());
+        let result = COMPACT_ORIGIN
+            .scope(
+                origin,
+                self.compact_inner(session, persistence, events, cancel, trigger, &mut started),
+            )
+            .await;
+        if !started && session.compactions == count {
+            return result;
+        }
+        // A cancelled notice after persistence does not undo an applied summary.
+        let status = if session.compactions != count {
+            "applied"
+        } else if matches!(result, Err(Error::Cancelled)) {
+            "cancelled"
+        } else {
+            "failed"
+        };
+        let after = context::tokens(&session.messages);
+        for hook in &self.turn_hooks {
+            hook.compact_result(session, trigger.name(), status, before, after);
+        }
+        result
+    }
+
+    async fn compact_inner(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        events: mpsc::Sender<Event>,
+        cancel: CancellationToken,
+        trigger: Trigger,
+        started: &mut bool,
+    ) -> Result<()> {
         if !session.pending.is_empty() {
             return Err(Error::Session(
                 "工具批次尚未完成，无法压缩；先输入 /continue 让任务跑完".into(),
@@ -1818,6 +1879,7 @@ impl Agent {
             "正在压缩上下文（计费一次模型请求；压缩前的原始内容会归档）。"
         };
         emit(&events, &cancel, Event::Notice(notice.into())).await?;
+        *started = true;
         let summary_cap = self.limits.max_output_tokens.min(8192);
         let incomplete = |why, cap: u32| {
             use crate::model::oneshot::Incomplete;
@@ -1947,7 +2009,8 @@ impl Agent {
         }
         if !session.has_conversation() {
             return Err(Error::Session(
-                "当前会话还没有可交接的内容；直接输入新任务即可".into(),
+                "当前会话还没有可交接的内容；直接输入新任务即可。要接着之前的任务，用 /resume"
+                    .into(),
             ));
         }
         // A summary written ahead for this session is of no use to the new one.
@@ -2290,8 +2353,24 @@ impl Agent {
             stalled: matches!(report.stop, Some(Stop::Stalled(_))),
             system_reused,
         };
+        let verification = report.verification;
         let result = match (looped, report.stop) {
             (Ok(()), Some(stop)) => Err(Error::Stopped(Box::new(Stopped { stop, report }))),
+            (Ok(()), None) if verification == Some(Outcome::Failed) => {
+                let checks = self
+                    .verifier
+                    .as_ref()
+                    .map(|v| v.failed_checks())
+                    .unwrap_or_default();
+                Err(Error::Verification {
+                    report: Box::new(report),
+                    checks: if checks.is_empty() {
+                        checks
+                    } else {
+                        format!("：{checks}")
+                    },
+                })
+            }
             (Ok(()), None) => Ok(report),
             (Err(err), _) => Err(err),
         };
@@ -2310,12 +2389,8 @@ impl Agent {
         }
         for hook in &self.turn_hooks {
             hook.task_stats(&stats);
-            hook.task_end_with_verification(
-                session,
-                result.is_ok(),
-                result.as_ref().ok().and_then(|report| report.verification),
-            )
-            .await;
+            hook.task_end_with_verification(session, result.is_ok(), verification)
+                .await;
         }
         if let Some(policy) = &self.policy {
             policy.end_task(result.is_ok());
@@ -2869,11 +2944,13 @@ impl Agent {
             };
             let (request, start) =
                 self.request_begin(session, persistence, request, Purpose::Task)?;
-            let stream = futures_util::FutureExt::boxed(self.provider.stream(
-                request,
-                events.clone(),
-                cancel.clone(),
-            ));
+            let stream = futures_util::FutureExt::boxed(
+                RETRY_SIGNED_THINKING.scope(
+                    !thinking_dropped,
+                    self.provider
+                        .stream(request, events.clone(), cancel.clone()),
+                ),
+            );
             let result = if self.steer.is_empty() {
                 stream.await
             } else {
@@ -2938,6 +3015,9 @@ impl Agent {
                     self.drop_stale_thinking(session, persistence, &events, &cancel)
                         .await?;
                     continue;
+                }
+                Err(err) if crate::model::provider::thinking_bound_elsewhere(&err) => {
+                    return Err(Error::Provider(format!("已去掉签名思考块后仍失败：{err}")));
                 }
                 Err(err) if crate::model::provider::refused(&err) => {
                     let withdrawn =
@@ -3195,11 +3275,7 @@ impl Agent {
                                 verify_outcome = Some(verification.outcome);
                                 verify_detail = verification.detail;
                             }
-                            None => {
-                                if report.verification == Some(Outcome::Failed) {
-                                    report.verification = None;
-                                }
-                            }
+                            None => report.verification = None,
                         },
                         None => return Err(Error::Cancelled),
                     }

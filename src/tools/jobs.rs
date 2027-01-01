@@ -270,6 +270,7 @@ impl Drop for Claim<'_> {
 
 pub struct Jobs {
     shared: Arc<Shared>,
+    on_close: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     /// Output files go to `<dir>/<scope>/<id>.log`.
     dir: PathBuf,
     scope: Mutex<String>,
@@ -285,6 +286,7 @@ impl Jobs {
         let dir = dir.unwrap_or_else(|| std::env::temp_dir().join("cove-shell"));
         let scope = format!("agent-{}", crate::text::head(&crate::session::new_id(), 12));
         Self {
+            on_close: Mutex::new(None),
             shared: Arc::new(Shared {
                 entries: Mutex::new(Vec::new()),
                 generation: watch::channel(0).0,
@@ -572,6 +574,10 @@ impl Jobs {
         self.stop_all(|entry| entry.kind == Kind::Moved, by).await
     }
 
+    pub(crate) fn on_close(&self, callback: Box<dyn Fn() + Send + Sync>) {
+        *self.on_close.lock().unwrap_or_else(|e| e.into_inner()) = Some(callback);
+    }
+
     /// Stops every background command (the session or the sub-agent ends); their labels.
     pub async fn close(&self, by: &'static str) -> Vec<String> {
         let stopped = self.stop_all(|_| true, by).await;
@@ -580,6 +586,10 @@ impl Jobs {
         for entry in entries.iter_mut() {
             entry.delivered = true;
             entry.observed = true;
+        }
+        drop(entries);
+        if let Some(callback) = &*self.on_close.lock().unwrap_or_else(|e| e.into_inner()) {
+            callback();
         }
         stopped
     }

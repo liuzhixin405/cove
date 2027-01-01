@@ -21,6 +21,7 @@ use crate::safety::permission::Mode;
 #[derive(Clone, Copy, Debug)]
 pub enum Protocol {
     Openai,
+    Responses,
     Anthropic,
 }
 
@@ -159,6 +160,12 @@ const PROVIDERS: &[ProviderInfo] = &[
     p(
         "openai",
         Protocol::Openai,
+        "https://api.openai.com/v1",
+        &["OPENAI_API_KEY"],
+    ),
+    p(
+        "openai-responses",
+        Protocol::Responses,
         "https://api.openai.com/v1",
         &["OPENAI_API_KEY"],
     ),
@@ -335,9 +342,13 @@ fn default_base_url(info: &ProviderInfo) -> String {
 pub fn normalize_base_url(raw: &str, protocol: Protocol) -> String {
     let url = raw.trim().trim_end_matches('/');
     match protocol {
-        Protocol::Openai => {
+        Protocol::Openai | Protocol::Responses => {
             let mut url = url
-                .strip_suffix("/chat/completions")
+                .strip_suffix(if matches!(protocol, Protocol::Responses) {
+                    "/responses"
+                } else {
+                    "/chat/completions"
+                })
                 .unwrap_or(url)
                 .trim_end_matches('/');
             while let Some(shorter) = url.strip_suffix("/v1/v1") {
@@ -1086,6 +1097,10 @@ impl Settings {
             None | Some("") => None,
             Some(value) => {
                 let value = value.to_ascii_lowercase();
+                anyhow::ensure!(
+                    !matches!(protocol, Protocol::Responses) || value != "max",
+                    "OpenAI Responses 不支持 effort=max，请改用模型支持的强度"
+                );
                 anyhow::ensure!(
                     matches!(value.as_str(), "low" | "medium" | "high" | "xhigh" | "max"),
                     "effort 只能是 low、medium、high、xhigh 或 max"

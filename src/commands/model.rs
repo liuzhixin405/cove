@@ -756,8 +756,11 @@ impl Application {
                     "effort={}",
                     self.settings.effort.as_deref().unwrap_or("default")
                 ))?;
-                if !matches!(self.settings.protocol, crate::config::Protocol::Anthropic) {
-                    print_text("注意：effort 只对 Anthropic 协议（含 Bedrock）生效\n", true)?;
+                if matches!(self.settings.protocol, crate::config::Protocol::Openai) {
+                    print_text(
+                        "注意：effort 只对 Anthropic（含 Bedrock）和 OpenAI Responses 生效\n",
+                        true,
+                    )?;
                 }
             }
             _ => unreachable!("dispatch only passes known keys"),
@@ -825,11 +828,6 @@ impl Application {
                 true,
             )?;
         }
-        let text = if text.trim().is_empty() && !blocks.is_empty() {
-            "See the attached files.".to_owned()
-        } else {
-            text
-        };
         Ok((text, blocks))
     }
 }
