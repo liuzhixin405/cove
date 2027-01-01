@@ -188,7 +188,7 @@ pub async fn execute(
             | Error::Cancelled
             | Error::Uncertain(_)),
         ) => Err(err),
-        Err(err) => failed(err.to_string()),
+        Err(err) => failed(crate::tools::model_error(&err)),
         ok => ok,
     }
 }
@@ -421,7 +421,7 @@ async fn run(
             }
             if to == "user" {
                 hub.progress
-                    .line(format!("[给用户的消息] {message}"), false)
+                    .line(crate::trf!("engine.to_user"), false)
                     .await;
                 if let Ok(mut inner) = lock() {
                     inner.user_messages.push(message.into());

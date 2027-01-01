@@ -181,9 +181,9 @@ impl ProfileHolder {
 
     fn mode_label(&self) -> &'static str {
         match self {
-            Self::Persistent { .. } => "持久化（登录态跨会话保留）",
-            Self::Temporary { busy: true, .. } => "临时目录（持久化目录正被另一窗口占用）",
-            Self::Temporary { busy: false, .. } => "临时空白目录",
+            Self::Persistent { .. } => crate::tr!("engine.persistent"),
+            Self::Temporary { busy: true, .. } => crate::tr!("engine.busy"),
+            Self::Temporary { busy: false, .. } => crate::tr!("engine.temporary"),
         }
     }
 }
@@ -963,7 +963,7 @@ impl BrowserManager {
                 headed: false,
                 allow_local: false,
                 profile_dir: self.profile_dir(),
-                profile_mode: "正在启动",
+                profile_mode: crate::tr!("engine.starting_browser"),
                 tabs: Vec::new(),
             };
         };
@@ -978,7 +978,7 @@ impl BrowserManager {
                 headed: false,
                 allow_local: false,
                 profile_dir: self.profile_dir(),
-                profile_mode: "未启动（默认使用持久化目录）",
+                profile_mode: crate::tr!("engine.not_started"),
                 tabs: Vec::new(),
             };
         };
@@ -1056,7 +1056,7 @@ impl BrowserManager {
         self.shutdown().await;
         let lock_path = self.profile_lock_path();
         let _lock = crate::persist::try_lock(&lock_path, Duration::from_secs(2), |_| {
-            Error::Tool("另一窗口的交互浏览器正在使用 browser-profile；请先关闭后再清理".into())
+            Error::Tool(crate::tr!("engine.profile_busy").into())
         })?;
         let dir = self.profile_dir();
         // Browser child processes of a session that just closed may still hold files for
@@ -1073,8 +1073,8 @@ impl BrowserManager {
                 Err(err) => return Err(err.into()),
             }
         }
-        Ok(format!(
-            "已清空交互浏览器登录态目录：{}",
+        Ok(crate::trf!(
+            "engine.profile_cleared",
             crate::paths::display(&dir)
         ))
     }

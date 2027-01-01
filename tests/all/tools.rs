@@ -748,7 +748,7 @@ async fn question_accepts_numbers_or_free_text_and_todo_shows_the_plan() {
     .await;
     assert_eq!(
         out.content,
-        "[Q1] Database?\nAnswer: SQLite\n\n[Q2] Extras?\nAnswer: a, c\n\n[Q3] Name?\nAnswer: my own"
+        "[Q1] Database?\nUser reply: SQLite\n\n[Q2] Extras?\nUser reply: a, c\n\n[Q3] Name?\nUser reply: my own"
     );
     let out = run(
         &tools,
@@ -807,7 +807,7 @@ async fn an_answer_in_own_words_still_asks_the_rest_and_lets_them_be_skipped() {
     .await;
     assert_eq!(
         out.content,
-        "[Q1] Which plan?\nAnswer: neither, fix the tests first\n\n[Q2] Commit now?\nAnswer: (no answer)\n\n[Q3] Push?\nAnswer: yes\n\nThe user answered Q1 in their own words; read the later answers in its light, and treat (no answer) as skipped."
+        "[Q1] Which plan?\nUser reply: neither, fix the tests first\n\n[Q2] Commit now?\nUser reply: (no answer)\n\n[Q3] Push?\nUser reply: yes\n\nThe user answered Q1 in their own words; read the later answers in its light, and treat (no answer) as skipped."
     );
     let prompts = input.prompts.lock().unwrap();
     assert_eq!(prompts.len(), 3);
@@ -997,7 +997,7 @@ fn tool_calls(calls: &[(&str, &str, Value)]) -> String {
 }
 
 fn cli(root: &std::path::Path, data: &std::path::Path, url: &str) -> Command {
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",

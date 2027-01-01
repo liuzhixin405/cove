@@ -407,10 +407,10 @@ impl WorkflowTools {
                 let names: Vec<String> = files.iter().map(|f| crate::paths::display(f)).collect();
                 self.authorizer
                     .authorize(
-                        Effect::Network(format!(
-                            "browser_upload 上传 {} 到 {destination}",
-                            names.join(", ")
-                        )),
+                        Effect::BrowserUpload {
+                            files: names.join(", "),
+                            destination,
+                        },
                         cancel.clone(),
                     )
                     .await?;
@@ -725,7 +725,7 @@ impl ToolExecutor for WorkflowTools {
                     ..Default::default()
                 }),
                 Err(err) => Ok(ToolOutput {
-                    content: err.to_string(),
+                    content: super::model_error(&err),
                     failed: true,
                     ..Default::default()
                 }),

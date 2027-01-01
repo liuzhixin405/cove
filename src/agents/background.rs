@@ -62,6 +62,7 @@ pub struct ApprovalQueue {
 pub struct PendingApproval {
     pub agent: String,
     pub description: String,
+    model_description: String,
     /// The wait that started when the request was queued, for the question asked
     /// about it later.
     pub countdown: Countdown,
@@ -122,11 +123,15 @@ impl ApprovalQueue {
     }
 
     pub fn descriptions(&self) -> Vec<String> {
+        self.describe_pending(|request| &request.description)
+    }
+
+    fn describe_pending(&self, describe: impl Fn(&PendingApproval) -> &str) -> Vec<String> {
         self.pending.lock().map_or(Vec::new(), |pending| {
             pending
                 .iter()
                 .filter(|request| !request.reply.is_closed())
-                .map(|request| format!("{}: {}", request.agent, request.description))
+                .map(|request| format!("{}: {}", request.agent, describe(request)))
                 .collect()
         })
     }
@@ -218,7 +223,7 @@ impl Authorizer for BackgroundAuthorizer {
                     .store(true, std::sync::atomic::Ordering::Relaxed);
                 return Err(Error::Denied(format!(
                     "{}: denied by policy rule",
-                    describe(&effect)
+                    effect.describe_for_model()
                 )));
             }
             // Same decision as the foreground task, judged in the agent's own tree.
@@ -252,40 +257,41 @@ impl Authorizer for BackgroundAuthorizer {
             };
             let refuse = || refused.store(true, std::sync::atomic::Ordering::Relaxed);
             let description = describe(&effect);
+            let model_description = effect.describe_for_model();
             match decision {
                 Decision::Allow => Ok(()),
                 Decision::Deny(reason) => {
                     if crate::safety::permission::counts_as_refusal(self.mode(), &reason) {
                         refuse();
                     }
-                    Err(Error::Denied(format!("{description}: {reason}")))
+                    Err(Error::Denied(format!("{model_description}: {reason}")))
                 }
                 Decision::Ask if self.live.is_some() => {
                     let input = self.live.as_ref().expect("checked");
                     let prompt = crate::domain::Prompt::approval(
-                        format!("[{}] 批准 {description}？[y/N] ", self.agent),
+                        crate::trf!("engine.approve", self.agent),
                         vec!['y'],
                         Vec::new(),
                     );
                     let answer = tokio::select! {
                         _ = cancel.cancelled() => return Err(Error::Cancelled),
-                        answer = input.ask_or_fallback(prompt, "按拒绝处理".into(), cancel.clone()) => answer?,
+                        answer = input.ask_or_fallback(prompt, crate::tr!("engine.deny_default").into(), cancel.clone()) => answer?,
                     };
                     let Some(answer) = answer else {
                         refuse();
-                        return Err(crate::safety::unattended::denied(&description));
+                        return Err(crate::safety::unattended::denied(&model_description));
                     };
                     if crate::safety::permission::approves(&answer) {
                         Ok(())
                     } else {
                         refuse();
-                        Err(Error::Denied(description))
+                        Err(Error::Denied(model_description))
                     }
                 }
                 Decision::Ask if !self.queue.interactive => {
                     refuse();
                     Err(Error::Unattended(format!(
-                        "{description}（后台 agent）；{}",
+                        "{model_description} (background agent); {}",
                         crate::safety::permission::SCRIPT_HINT
                     )))
                 }
@@ -293,8 +299,8 @@ impl Authorizer for BackgroundAuthorizer {
                     let countdown = Countdown {
                         since: std::time::Instant::now(),
                         wait: self.queue.answer_timeout,
-                        fallback: "按拒绝处理".into(),
-                        auto_fallback: "按允许处理".into(),
+                        fallback: crate::tr!("engine.deny_default").into(),
+                        auto_fallback: crate::tr!("engine.allow_default").into(),
                         auto: AutoTakeover::new(self.queue.auto_grace),
                     };
                     let (reply, answer) = oneshot::channel();
@@ -302,6 +308,7 @@ impl Authorizer for BackgroundAuthorizer {
                         pending.push_back(PendingApproval {
                             agent: self.agent.clone(),
                             description: description.clone(),
+                            model_description: model_description.clone(),
                             countdown: countdown.clone(),
                             reply,
                         });
@@ -335,12 +342,12 @@ impl Authorizer for BackgroundAuthorizer {
                         approved = waited => match approved {
                             None => {
                                 refuse();
-                                Err(crate::safety::unattended::denied(&description))
+                                Err(crate::safety::unattended::denied(&model_description))
                             }
                             Some(Ok(true)) => Ok(()),
                             Some(Ok(false)) => {
                                 refuse();
-                                Err(Error::Denied(description))
+                                Err(Error::Denied(model_description))
                             }
                             Some(Err(_)) => Err(Error::Approval(description)),
                         },
@@ -434,51 +441,51 @@ impl Changes {
     }
 
     /// Nothing for an agent that ran read-only in the main tree.
-    fn chinese(&self) -> Option<String> {
+    fn for_user(&self) -> Option<String> {
         match self {
             Self::NoWorktree => None,
-            Self::Removed => Some("工作区已被删除".into()),
-            Self::Clean => Some("工作区没有改动".into()),
+            Self::Removed => Some(crate::tr!("engine.removed").into()),
+            Self::Clean => Some(crate::tr!("engine.clean").into()),
             Self::Branch {
                 branch,
                 commits,
                 dirty,
-            } => Some(format!(
-                "分支 {branch}：{commits} 个提交，{}",
+            } => Some(crate::trf!(
+                "engine.branch",
                 if *dirty == 0 {
-                    "没有未提交的改动".to_owned()
+                    crate::tr!("engine.committed").to_owned()
                 } else {
-                    format!("{dirty} 个文件有未提交的改动")
+                    crate::trf!("engine.dirty")
                 }
             )),
-            Self::Unknown(err) => Some(format!("工作区状态未知：{err}")),
+            Self::Unknown(err) => Some(crate::trf!("engine.unknown")),
         }
     }
 }
 
-fn state_zh(state: Lifecycle) -> &'static str {
+fn state_label(state: Lifecycle) -> &'static str {
     match state {
-        Lifecycle::Running => "运行中",
-        Lifecycle::Paused => "已挂起",
-        Lifecycle::Interrupted => "已中断",
-        Lifecycle::Finished => "已完成",
-        Lifecycle::Failed => "失败",
-        Lifecycle::Discarded => "已丢弃",
+        Lifecycle::Running => crate::tr!("engine.running"),
+        Lifecycle::Paused => crate::tr!("engine.parked"),
+        Lifecycle::Interrupted => crate::tr!("engine.interrupted"),
+        Lifecycle::Finished => crate::tr!("engine.completed"),
+        Lifecycle::Failed => crate::tr!("engine.failed"),
+        Lifecycle::Discarded => crate::tr!("engine.discarded"),
     }
 }
 
 /// The exit reason (`Exit::label`, `label: detail`, or an error) for the user; nothing
 /// when the state already says it.
-fn reason_zh(reason: &str) -> Option<String> {
+fn reason_label(reason: &str) -> Option<String> {
     let (label, detail) = reason.split_once(": ").unwrap_or((reason, ""));
     match label {
         "completed" | "interrupted" => None,
-        "max_iterations" => Some("达到步数上限".into()),
-        "stalled" => Some("没有进展，已停止".into()),
-        "unverified" => Some("改动没有通过验证".into()),
-        "approval_denied" => Some(format!("审批被拒：{detail}")),
-        "error" => Some(format!("出错：{detail}")),
-        _ => Some(format!("出错：{reason}")),
+        "max_iterations" => Some(crate::tr!("engine.iterations").into()),
+        "stalled" => Some(crate::tr!("engine.no_progress").into()),
+        "unverified" => Some(crate::tr!("engine.unverified").into()),
+        "approval_denied" => Some(crate::trf!("engine.denied")),
+        "error" => Some(crate::trf!("engine.detail")),
+        _ => Some(crate::trf!("engine.reason")),
     }
 }
 
@@ -789,7 +796,7 @@ impl AgentHub {
             created: now(),
             updated: now(),
             report: String::new(),
-            last_step: "启动中".into(),
+            last_step: "starting".into(),
             reported: session.accounting.clone(),
             merged: false,
         };
@@ -850,10 +857,7 @@ impl AgentHub {
                     .map(String::as_str)
                     .or_else(|| payload.downcast_ref::<&str>().copied())
                     .unwrap_or("unknown panic");
-                let _ = hub
-                    .progress
-                    .warn(format!("[后台代理 {id}] 异常退出：{message}"))
-                    .await;
+                let _ = hub.progress.warn(crate::trf!("engine.crashed")).await;
             }
             if let Ok(mut running) = hub.background.running.lock() {
                 running.remove(&id);
@@ -891,13 +895,13 @@ impl AgentHub {
             }
             Err(err) => (
                 Transition::Fail,
-                crate::text::short(&err.to_string(), 300),
+                crate::text::short(&crate::tools::model_error(&err), 300),
                 0,
             ),
         };
         let _ = record.transition(transition, reason.clone());
         if let Some(activity) = self.activity.get(&short) {
-            record.last_step = activity.last_step;
+            record.last_step = activity.model_step;
         }
         let changes = self.changes(&record).await;
         let _ = self.records.save(&record);
@@ -915,15 +919,11 @@ impl AgentHub {
                     report
                 }
             );
-            let head = format!(
-                "后台代理 {short}（{}）{}",
-                record.agent_type,
-                state_zh(record.state)
-            );
+            let head = crate::trf!("engine.agent", record.agent_type, state_label(record.state));
             let notes: Vec<String> = [
-                reason_zh(&reason),
-                (failed_tools > 0).then(|| format!("{failed_tools} 次工具调用失败")),
-                changes.chinese(),
+                reason_label(&reason),
+                (failed_tools > 0).then(|| crate::trf!("engine.failed_tools")),
+                changes.for_user(),
             ]
             .into_iter()
             .flatten()
@@ -933,23 +933,22 @@ impl AgentHub {
                 if notes.is_empty() {
                     String::new()
                 } else {
-                    format!("：{}", notes.join("；"))
+                    crate::trf!("engine.details", notes.join(crate::tr!("engine.note_sep")))
                 },
                 if report.is_empty() {
-                    "（没有报告）"
+                    crate::tr!("engine.no_report")
                 } else {
                     report
                 }
             );
             // An agent that left changes on its branch says how to take or drop them.
             let merge = match &changes {
-                Changes::Branch { commits, dirty, .. } if *commits > 0 || *dirty > 0 => format!(
-                    "；合并：/status agents merge {short}，丢弃：/status agents discard {short}"
-                ),
+                Changes::Branch { commits, dirty, .. } if *commits > 0 || *dirty > 0 => {
+                    crate::trf!("engine.merge_hint")
+                }
                 _ => String::new(),
             };
-            let brief =
-                format!("{head}，报告已交给主任务；查看全文：/status agents show {short}{merge}");
+            let brief = crate::trf!("engine.delivered");
             self.push_notice(Notice::new(text, user, brief));
         }
     }
@@ -1093,7 +1092,7 @@ impl AgentHub {
                     dirty.lines().count()
                 },
             },
-            (Err(err), _) | (_, Err(err)) => Changes::Unknown(err.to_string()),
+            (Err(err), _) | (_, Err(err)) => Changes::Unknown(crate::tools::model_error(&err)),
         }
     }
 
@@ -1101,19 +1100,17 @@ impl AgentHub {
     pub fn report_text(&self, id: &str) -> Result<String> {
         let record = self.find_record(id)?;
         if record.kind == Kind::Main {
-            return Err(Error::Session(
-                "这是挂起的主任务，没有后台报告；继续它用 /status agents resume".into(),
-            ));
+            return Err(Error::Session(crate::tr!("engine.main_report").into()));
         }
         let report = record.report.trim();
-        Ok(format!(
-            "后台代理 {}（{}）{}：{}\n{}",
+        Ok(crate::trf!(
+            "engine.report",
             record.short(),
             record.agent_type,
-            state_zh(record.state),
+            state_label(record.state),
             record.description,
             if report.is_empty() {
-                "（没有报告）"
+                crate::tr!("engine.no_report")
             } else {
                 report
             }
@@ -1176,9 +1173,7 @@ impl AgentHub {
     pub async fn park_agent(&self, id: &str, cancel: &CancellationToken) -> Result<String> {
         let record = self.find_record(id)?;
         if record.kind == Kind::Main {
-            return Err(Error::Session(
-                "主任务请用 /status agents park main 挂起".into(),
-            ));
+            return Err(Error::Session(crate::tr!("engine.park_main").into()));
         }
         if self.is_live(&record.id) {
             self.stop_agent(&record.id, true).await?;
@@ -1276,9 +1271,7 @@ impl AgentHub {
     ) -> Result<String> {
         let mut record = self.find_record(id)?;
         if record.kind == Kind::Main {
-            return Err(Error::Session(
-                "挂起的主任务请用 /status agents resume <id> 唤醒".into(),
-            ));
+            return Err(Error::Session(crate::tr!("engine.resume_main").into()));
         }
         if self.is_live(&record.id) {
             return Err(Error::Session(format!(
@@ -1359,9 +1352,7 @@ impl AgentHub {
     pub async fn send_agent(self: &Arc<Self>, id: &str, message: String) -> Result<String> {
         let record = self.find_record(id)?;
         if record.kind == Kind::Main {
-            return Err(Error::Session(
-                "给主任务发消息请用 /status agents send main <text>".into(),
-            ));
+            return Err(Error::Session(crate::tr!("engine.send_main").into()));
         }
         if self.is_live(&record.id) {
             self.inbox.push(&record.id, message);
@@ -1382,17 +1373,15 @@ impl AgentHub {
             record.branch.clone(),
             record.base.clone(),
         ) else {
-            return Err(Error::Session(
-                "这个 agent 没有可合并的 worktree 分支".into(),
-            ));
+            return Err(Error::Session(crate::tr!("engine.no_branch").into()));
         };
         if self.is_live(&record.id) {
             return Err(Error::Session(
-                "请先用 /status agents stop 或 park 停下这个 agent，再合并".into(),
+                crate::tr!("engine.stop_before_merge").into(),
             ));
         }
         if record.state == Lifecycle::Discarded {
-            return Err(Error::Session("这个 agent 已经被丢弃或合并过了".into()));
+            return Err(Error::Session(crate::tr!("engine.already_merged").into()));
         }
         self.authorizer
             .authorize(
@@ -1412,10 +1401,7 @@ impl AgentHub {
             .await?;
         }
         if worktree::commits_since(&self.root, &base, &branch, cancel).await? == 0 {
-            return Ok(format!(
-                "agent {}：worktree 没有改动，无需合并（可用 /status agents discard 清理）",
-                record.short()
-            ));
+            return Ok(crate::trf!("engine.nothing_to_merge", record.short()));
         }
         match worktree::merge_branch(&self.root, &branch, Some(&base), cancel).await? {
             Err(report) => Err(Error::Tool(report)),
@@ -1427,10 +1413,7 @@ impl AgentHub {
                 record.merged = true;
                 record.transition(Transition::Discard, "merged into the main tree")?;
                 self.records.save(&record)?;
-                Ok(format!(
-                    "agent {} 已合并：{text}\n已删除 worktree 和分支。/undo 不覆盖合并进来的提交，如需撤销请用 git revert。",
-                    record.short()
-                ))
+                Ok(crate::trf!("engine.merged", record.short()))
             }
         }
     }
@@ -1440,17 +1423,16 @@ impl AgentHub {
         let mut record = self.find_record(id)?;
         if self.is_live(&record.id) {
             return Err(Error::Session(
-                "请先用 /status agents stop 停下这个 agent，再丢弃".into(),
+                crate::tr!("engine.stop_before_discard").into(),
             ));
         }
         if record.kind == Kind::Main {
-            return Err(Error::Session(
-                "挂起的主任务不能在这里丢弃；可用 /status agents resume <id> 唤醒它，或保留不动"
-                    .into(),
-            ));
+            return Err(Error::Session(crate::tr!("engine.keep_main").into()));
         }
         if record.state == Lifecycle::Discarded {
-            return Err(Error::Session("这个 agent 已经丢弃过了".into()));
+            return Err(Error::Session(
+                crate::tr!("engine.already_discarded").into(),
+            ));
         }
         if let (Some(path), Some(branch)) = (record.worktree.clone(), record.branch.clone()) {
             self.authorizer
@@ -1470,16 +1452,14 @@ impl AgentHub {
         }
         record.transition(Transition::Discard, "discarded by the user")?;
         self.records.save(&record)?;
-        Ok(format!("agent {} 已丢弃", record.short()))
+        Ok(crate::trf!("engine.discarded_agent", record.short()))
     }
 
     /// Records the foreground session as a parked main task.
     pub fn park_main(&self, session: &Session) -> Result<AgentRecord> {
         let state = match session.state {
             State::Running => {
-                return Err(Error::Session(
-                    "任务正在运行，不能挂起；请等它结束或先按 Ctrl+C 中断".into(),
-                ));
+                return Err(Error::Session(crate::tr!("engine.busy_task").into()));
             }
             State::Interrupted(_) => Lifecycle::Interrupted,
             State::Completed | State::Idle => Lifecycle::Finished,
@@ -1505,7 +1485,7 @@ impl AgentHub {
                 8 * 1024,
                 "\n[report truncated]",
             ),
-            last_step: format!("{} 个工具调用待确认", session.pending.len()),
+            last_step: format!("pending tool calls: {}", session.pending.len()),
             reported: session.accounting.clone(),
             merged: false,
         };
@@ -1518,7 +1498,7 @@ impl AgentHub {
     pub fn wake_main(&self, id: &str) -> Result<AgentRecord> {
         let mut record = self.find_record(id)?;
         if record.kind != Kind::Main {
-            return Err(Error::Session("这不是挂起的主任务".into()));
+            return Err(Error::Session(crate::tr!("engine.not_main").into()));
         }
         record.transition(Transition::Resume, "woken")?;
         let path = self
@@ -1586,6 +1566,7 @@ impl AgentHub {
 
     /// `/status agents` and `agent_control list`.
     pub async fn status_text(&self, main: Option<String>) -> String {
+        let for_user = main.is_some();
         let mut text = String::new();
         if let Some(main) = main {
             text.push_str(&main);
@@ -1608,9 +1589,13 @@ impl AgentHub {
                         .as_secs()
                 })
                 .map_or_else(String::new, |secs| format!(" {secs}s"));
-            let last = live
-                .as_ref()
-                .map_or(record.last_step.clone(), |entry| entry.last_step.clone());
+            let last = live.as_ref().map_or(record.last_step.clone(), |entry| {
+                if for_user {
+                    entry.last_step.clone()
+                } else {
+                    entry.model_step.clone()
+                }
+            });
             let changes = if record.kind == Kind::Background && record.state != Lifecycle::Discarded
             {
                 self.change_summary(record).await
@@ -1670,10 +1655,19 @@ impl AgentHub {
                 "",
                 entry.model,
                 entry.task,
-                entry.last_step
+                if for_user {
+                    entry.last_step
+                } else {
+                    entry.model_step
+                }
             ));
         }
-        let approvals = self.approvals.descriptions();
+        let approvals = if for_user {
+            self.approvals.descriptions()
+        } else {
+            self.approvals
+                .describe_pending(|request| &request.model_description)
+        };
         if !approvals.is_empty() {
             text.push_str(&format!(
                 "approvals waiting: {} (answered between tasks)\n",
@@ -1687,7 +1681,7 @@ impl AgentHub {
         text
     }
 
-    /// The Alt+M panel's sub-agent rows: the running ones, one Chinese row each; the
+    /// The Alt+M panel's sub-agent rows: the running ones, one localized row each; the
     /// rest fold into one count (`/status agents` keeps the full list).
     pub fn panel_lines(&self) -> Vec<String> {
         let records = self.records().unwrap_or_default();
@@ -1729,7 +1723,7 @@ struct PanelItem {
     step: String,
 }
 
-/// One Chinese row per running agent, then waiting approvals, then one row counting the
+/// One row per running agent, then waiting approvals, then one row counting the
 /// rest: interrupted and paused ones do not move until someone resumes them, so they
 /// get no row of their own, only a count apart from the finished ones, since they can
 /// still be resumed (`/status agents` lists them all). Discarded agents are not shown.
@@ -1742,11 +1736,11 @@ fn panel_rows(items: &[PanelItem], approvals: &[String]) -> Vec<String> {
             Lifecycle::Discarded => {}
             Lifecycle::Paused | Lifecycle::Interrupted => resumable += 1,
             Lifecycle::Finished | Lifecycle::Failed => ended += 1,
-            state @ Lifecycle::Running => lines.push(format!(
-                "{} {} {} {}秒 · {} · {}",
+            state @ Lifecycle::Running => lines.push(crate::trf!(
+                "engine.panel",
                 item.id,
                 item.kind,
-                state.zh(),
+                state.localized(),
                 item.secs,
                 crate::text::clip_width(&item.task, 36),
                 crate::text::clip_width(&item.step, 36)
@@ -1754,15 +1748,21 @@ fn panel_rows(items: &[PanelItem], approvals: &[String]) -> Vec<String> {
         }
     }
     for approval in approvals {
-        lines.push(format!("待确认：{approval}"));
+        lines.push(crate::trf!("engine.pending_approval"));
     }
-    let counts: Vec<String> = [(ended, "已结束"), (resumable, "已停下可恢复")]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, what)| format!("{what} {count} 个"))
-        .collect();
+    let counts: Vec<String> = [
+        (ended, crate::tr!("engine.finished")),
+        (resumable, crate::tr!("engine.resumable")),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| crate::trf!("engine.count"))
+    .collect();
     if !counts.is_empty() {
-        lines.push(format!("{}（/status agents 查看）", counts.join("，")));
+        lines.push(crate::trf!(
+            "engine.status",
+            counts.join(crate::tr!("engine.count_sep"))
+        ));
     }
     lines
 }
@@ -1825,7 +1825,7 @@ mod tests {
         assert!(queued.countdown.since.elapsed() >= short * 5);
         *mode.lock().unwrap() = Mode::Bypass;
         match waiting.await {
-            Err(Error::Denied(message)) => assert!(message.contains("没有人回应"), "{message}"),
+            Err(Error::Denied(message)) => assert!(message.contains("no response"), "{message}"),
             other => panic!("{other:?}"),
         }
         // Off the queue: nobody is asked about it later.
@@ -2100,22 +2100,25 @@ mod tests {
 
     #[test]
     fn finish_reasons_read_in_chinese() {
-        assert_eq!(reason_zh("completed"), None);
-        assert_eq!(reason_zh("interrupted"), None);
-        assert_eq!(reason_zh("max_iterations").as_deref(), Some("达到步数上限"));
-        assert_eq!(reason_zh("error: boom").as_deref(), Some("出错：boom"));
+        assert_eq!(reason_label("completed"), None);
+        assert_eq!(reason_label("interrupted"), None);
         assert_eq!(
-            reason_zh("session lost").as_deref(),
+            reason_label("max_iterations").as_deref(),
+            Some("达到步数上限")
+        );
+        assert_eq!(reason_label("error: boom").as_deref(), Some("出错：boom"));
+        assert_eq!(
+            reason_label("session lost").as_deref(),
             Some("出错：session lost")
         );
-        assert_eq!(Changes::NoWorktree.chinese(), None);
+        assert_eq!(Changes::NoWorktree.for_user(), None);
         let branch = Changes::Branch {
             branch: "agent/x".into(),
             commits: 2,
             dirty: 0,
         };
         assert_eq!(
-            branch.chinese().as_deref(),
+            branch.for_user().as_deref(),
             Some("分支 agent/x：2 个提交，没有未提交的改动")
         );
         assert_eq!(branch.english(), "branch agent/x: 2 commit(s), clean");

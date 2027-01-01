@@ -79,31 +79,37 @@ impl Entry {
     /// The result for the model, and in a few words for the user.
     fn outcome(&self, total: Duration) -> (String, String) {
         match &self.result {
-            None => ("still running".into(), "运行中".into()),
+            None => ("still running".into(), crate::tr!("engine.running").into()),
             Some(Err(Error::Cancelled)) => (
                 self.stopped_by.unwrap_or("stopped").to_owned(),
-                "已停止".into(),
+                crate::tr!("engine.stopped").into(),
             ),
-            Some(Err(err)) => (format!("failed to run: {err}"), "没能运行".into()),
+            Some(Err(err)) => (
+                format!("failed to run: {err}"),
+                crate::tr!("engine.run_failed").into(),
+            ),
             Some(Ok(output)) => {
                 if let Some(reason) = &output.stalled {
                     (
                         format!("stalled: stopped for lack of any activity. {reason}"),
-                        "卡住，已中止".into(),
+                        crate::tr!("engine.stalled_job").into(),
                     )
                 } else if output.timed_out {
                     (
                         format!("stopped at the {}s total limit", total.as_secs()),
-                        "到总时限，已中止".into(),
+                        crate::tr!("engine.total_limit").into(),
                     )
                 } else {
                     match output.code {
-                        Some(0) => ("exit code 0".into(), "退出码 0".into()),
+                        Some(0) => ("exit code 0".into(), crate::tr!("engine.exit_zero").into()),
                         Some(code) => (
                             format!("failed with exit code {code}"),
-                            format!("退出码 {code}"),
+                            crate::trf!("engine.exit_code"),
                         ),
-                        None => ("ended without an exit code".into(), "已结束".into()),
+                        None => (
+                            "ended without an exit code".into(),
+                            crate::tr!("engine.ended").into(),
+                        ),
                     }
                 }
             }
@@ -616,9 +622,9 @@ impl Jobs {
             .collect();
         let first = running.first()?;
         let mut text = if running.len() == 1 {
-            "等待后台命令".to_owned()
+            crate::tr!("engine.wait_job").to_owned()
         } else {
-            format!("等待 {} 个后台命令", running.len())
+            crate::trf!("engine.wait_count", running.len())
         };
         text.push_str(&format!(
             " · {} · {}",
@@ -627,9 +633,9 @@ impl Jobs {
         ));
         match first.tap.quiet() {
             Some(quiet) if quiet >= Duration::from_secs(10) => {
-                text.push_str(&format!(" · 已 {} 无活动", process::clock(quiet)));
+                text.push_str(&crate::trf!("engine.quiet", process::clock(quiet)));
             }
-            Some(_) => text.push_str(" · 活跃"),
+            Some(_) => text.push_str(crate::tr!("engine.active")),
             None => {}
         }
         Some(text)
@@ -662,8 +668,8 @@ impl Jobs {
             .iter()
             .filter(|entry| entry.background && entry.running())
             .map(|entry| {
-                format!(
-                    "#{} 运行 {} · {}",
+                crate::trf!(
+                    "engine.job_status",
                     entry.id,
                     process::clock(entry.started.elapsed()),
                     crate::text::clip_width(&crate::text::visible_row(&entry.command), 60)
@@ -702,8 +708,8 @@ impl Jobs {
                 entry.file(),
                 Self::tail_of(entry, NOTICE_TAIL),
             ));
-            finished.lines.push(format!(
-                "[后台] #{} 已结束：{short}，用时 {} · {}",
+            finished.lines.push(crate::trf!(
+                "engine.finished_job",
                 entry.id,
                 process::clock(entry.elapsed),
                 crate::text::short(&entry.command, 60)
@@ -1053,7 +1059,7 @@ mod tests {
         let finished = jobs.take_finished().unwrap();
         let (notice, lines) = (finished.notice.unwrap(), finished.lines);
         assert!(notice.contains("result: stalled"), "{notice}");
-        assert!(notice.contains("没有任何活动"), "{notice}");
+        assert!(notice.contains("lack of any activity"), "{notice}");
         assert!(lines[0].contains("卡住，已中止"), "{lines:?}");
     }
 

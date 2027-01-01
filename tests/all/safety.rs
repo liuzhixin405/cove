@@ -88,7 +88,7 @@ fn cli(root: &Path, data: &Path, url: &str, mode: &str) -> Command {
 
 /// [`cli`] with the task time limit in seconds.
 fn cli_with(root: &Path, data: &Path, url: &str, mode: &str, timeout: &str) -> Command {
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -242,7 +242,7 @@ async fn after_a_refusal_a_script_the_task_wrote_is_not_run_either() {
     assert!(!root.path().join("ran.txt").exists(), "{stderr}");
     let refused = tool_result(&requests[3]);
     assert!(
-        refused.contains("nobody can be asked") && refused.contains("不要用脚本绕过"),
+        refused.contains("nobody can be asked") && refused.contains("Do not use scripts"),
         "{refused}"
     );
     assert!(
@@ -495,7 +495,7 @@ async fn verification_reuses_the_models_own_passing_check_and_records_acceptance
         .unwrap();
     let stdout = String::from_utf8_lossy(&status.stdout);
     assert!(
-        stdout.contains("verification: passed") && stdout.contains("reused"),
+        stdout.contains("验证：通过") && stdout.contains("已复用"),
         "{stdout}{}",
         String::from_utf8_lossy(&status.stderr)
     );
@@ -677,7 +677,11 @@ async fn a_task_without_progress_stops_and_summarizes_in_print_mode() {
     );
     assert!(last.to_string().contains("cove stopped the task"), "{last}");
     // The warning came at round 7 (6 idle rounds).
-    assert!(requests[7].to_string().contains("[progress] 最近 6 轮"));
+    assert!(
+        requests[7]
+            .to_string()
+            .contains("[progress] No changes or new information in the last 6 rounds")
+    );
     assert!(!requests[6].to_string().contains("[progress]"));
     assert!(all.contains("[summary]"), "{all}");
     assert!(all.contains("因连续 12 轮没有进展提前停止"), "{all}");

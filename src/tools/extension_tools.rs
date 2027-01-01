@@ -160,7 +160,7 @@ impl ToolExecutor for ExtensionTools {
                 ) => Err(err),
                 Err(err) => Ok(ToolOutput {
                     failed: true,
-                    content: err.to_string(),
+                    content: super::model_error(&err),
                     ..Default::default()
                 }),
                 result => result,

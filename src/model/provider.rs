@@ -146,12 +146,10 @@ const BEDROCK_TRANSIENT_EXCEPTIONS: [&str; 5] = [
     "throttlingException",
 ];
 
-const REFUSAL: &str = "模型拒绝了本次请求（stop_reason=refusal）";
-
 /// Whether the service's safety check refused the request (`stop_reason=refusal`).
 /// The same context is refused again on every resend, so it is never transient.
 pub fn refused(err: &Error) -> bool {
-    matches!(err, Error::Provider(message) if message.starts_with(REFUSAL))
+    matches!(err, Error::Provider(message) if message.contains("stop_reason=refusal"))
 }
 
 /// Whether the request sent signed thinking that no longer matches what came before
@@ -1160,10 +1158,7 @@ impl HttpProvider {
                     emit(
                         &events,
                         &cancel,
-                        Event::Notice(format!(
-                            "API 限流冷却中（服务端要求等待），{} 秒后再发送请求",
-                            rest.as_secs()
-                        )),
+                        Event::Notice(crate::trf!("engine.cooldown", rest.as_secs())),
                     )
                     .await?;
                 }
@@ -1205,8 +1200,8 @@ impl HttpProvider {
                         emit(
                             &events,
                             &cancel,
-                            Event::Notice(format!(
-                                "API key #{} 被拒绝（HTTP {}）；正在尝试下一个 key",
+                            Event::Notice(crate::trf!(
+                                "engine.key_rejected",
                                 key_index + 1,
                                 status.as_u16()
                             )),
@@ -1237,15 +1232,15 @@ impl HttpProvider {
                     if account_blocked(&Error::Provider(message(0))) {
                         if self.keys.len() > 1 && self.keys.reject(key_index) {
                             emit(
-                                    &events,
-                                    &cancel,
-                                    Event::Notice(format!(
-                                        "API key #{} 无法使用（HTTP {}，余额、配额或账号问题）；正在尝试下一个 key",
-                                        key_index + 1,
-                                        status.as_u16()
-                                    )),
-                                )
-                                .await?;
+                                &events,
+                                &cancel,
+                                Event::Notice(crate::trf!(
+                                    "engine.key_unavailable",
+                                    key_index + 1,
+                                    status.as_u16()
+                                )),
+                            )
+                            .await?;
                             continue;
                         }
                         return Err(Error::Provider(message(attempt)));
@@ -1272,7 +1267,9 @@ impl HttpProvider {
                 // in transit go back to the caller: the task loop sends the request
                 // again after a pause (`transient`), as a model request changes
                 // nothing outside.
-                Err(err) if err.is_connect() && attempt < RETRIES => (None, "连接失败".to_owned()),
+                Err(err) if err.is_connect() && attempt < RETRIES => {
+                    (None, crate::tr!("engine.connection_failed").to_owned())
+                }
                 Err(_) => {
                     return Err(Error::Provider("HTTP request failed (check endpoint, proxy, certificates and connectivity)".into()));
                 }
@@ -1285,10 +1282,7 @@ impl HttpProvider {
                 emit(
                     &events,
                     &cancel,
-                    Event::Notice(format!(
-                        "{reason}；{}s 后第 {attempt}/{RETRIES} 次重试",
-                        wait.as_secs()
-                    )),
+                    Event::Notice(crate::trf!("engine.retry_api", wait.as_secs())),
                 )
                 .await?;
             }
@@ -1384,8 +1378,8 @@ impl StreamLimits {
 
     fn check_total(&self, bytes: usize) -> Result<()> {
         if bytes > self.total {
-            return Err(Error::Provider(format!(
-                "响应超过 {} MiB",
+            return Err(Error::Provider(crate::trf!(
+                "engine.response_limit",
                 self.total / MIB
             )));
         }
@@ -1428,7 +1422,10 @@ impl SseDecoder {
                 }
             } else if let Some(data) = Self::payload(line) {
                 if self.data.len() + data.len() > limit {
-                    return Err(Error::Provider(format!("SSE 帧超过 {} MiB", limit / MIB)));
+                    return Err(Error::Provider(crate::trf!(
+                        "engine.frame_limit",
+                        limit / MIB
+                    )));
                 }
                 self.data.extend_from_slice(data);
                 self.data.push(b'\n');
@@ -1438,7 +1435,10 @@ impl SseDecoder {
         self.pending.drain(..consumed);
         let pending = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
         if Self::payload(pending).unwrap_or(pending).len() > limit {
-            return Err(Error::Provider(format!("SSE 行超过 {} MiB", limit / MIB)));
+            return Err(Error::Provider(crate::trf!(
+                "engine.line_limit",
+                limit / MIB
+            )));
         }
         Ok(frames)
     }
@@ -1763,9 +1763,7 @@ impl Collector {
                     | "blocklist" | "spii"),
                 ),
             ) => {
-                return Err(Error::Provider(format!(
-                    "模型服务因安全或内容策略中止生成（finish_reason={reason}）"
-                )));
+                return Err(Error::Provider(crate::trf!("engine.policy_stop")));
             }
             (Protocol::Openai, None)
                 if self.done
@@ -1787,7 +1785,7 @@ impl Collector {
                 ));
             }
             (Protocol::Anthropic, Some("refusal")) => {
-                return Err(Error::Provider(REFUSAL.into()));
+                return Err(Error::Provider(crate::tr!("engine.refusal_reason").into()));
             }
             (_, Some("length" | "max_tokens" | "pause_turn")) => false,
             (_, Some(other)) => {

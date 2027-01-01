@@ -84,9 +84,9 @@ impl ReplyProblem {
 
     pub fn message(self) -> &'static str {
         match self {
-            Self::Truncated => "模型输出被截断（truncated），本次回复中的工具都没有执行",
-            Self::NotAssistant => "模型没有返回助手回复",
-            Self::InvalidToolCalls => "工具调用的 ID 或输入无效或重复，没有执行任何工具",
+            Self::Truncated => crate::tr!("engine.truncated"),
+            Self::NotAssistant => crate::tr!("engine.not_assistant"),
+            Self::InvalidToolCalls => crate::tr!("engine.invalid_tools"),
         }
     }
 
@@ -94,10 +94,10 @@ impl ReplyProblem {
     pub fn next_step(self) -> &'static str {
         match self {
             Self::Truncated => {
-                "可用 /config max_output_tokens <数值> 调大输出上限，再输入 /continue 重试"
+                crate::tr!("engine.raise_limit")
             }
             Self::NotAssistant | Self::InvalidToolCalls => {
-                "输入 /continue 重试；反复出现时用 /model <名称> 换一个模型"
+                crate::tr!("engine.retry_model")
             }
         }
     }

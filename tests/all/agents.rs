@@ -219,7 +219,7 @@ fn cli(root: &Path, data: &Path, url: &str) -> Command {
 }
 
 fn cli_with(root: &Path, data: &Path, url: &str, timeout: &str) -> Command {
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -868,7 +868,7 @@ fn fast_cli(root: &Path, data: &Path, url: &str) -> Command {
         .to_string(),
     )
     .unwrap();
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command
         .args(["--permission", "bypass", "--timeout", "60", "--config"])
         .arg(&config)
@@ -952,7 +952,7 @@ async fn explore_runs_on_the_fast_model_in_parallel_and_is_billed_at_its_prices(
     // The parent sees the evidence check and the model of each result.
     let result = server.requests("parent")[1].to_string();
     assert!(result.contains("citations: 1 ok, 1 invalid"), "{result}");
-    assert!(result.contains("[未核实：文件不存在]"), "{result}");
+    assert!(result.contains("[unverified: file not found]"), "{result}");
     assert!(result.contains("model: deepseek-v4-flash"), "{result}");
     // Session and usage ledger bill the fast model's calls at the fast model's prices.
     let entries: Vec<Value> = std::fs::read_dir(data.path().join("usage"))
@@ -1645,7 +1645,7 @@ async fn an_overlay_plan_needs_writes_and_falls_back_to_main_without_a_confirmat
         ),
     ])
     .await;
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",

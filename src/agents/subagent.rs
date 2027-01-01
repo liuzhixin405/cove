@@ -378,6 +378,7 @@ pub struct Activity {
     pub ended: Option<Instant>,
     pub task: String,
     pub last_step: String,
+    pub(super) model_step: String,
 }
 
 #[derive(Default)]
@@ -398,7 +399,8 @@ impl ActivityBoard {
                 started: Instant::now(),
                 ended: None,
                 task: crate::text::short(task, 120),
-                last_step: "启动中".into(),
+                last_step: crate::tr!("engine.starting").into(),
+                model_step: "starting".into(),
             });
             // Keep the most recent finished entries only.
             while entries.len() > 64 {
@@ -412,11 +414,12 @@ impl ActivityBoard {
         }
     }
 
-    pub fn step(&self, id: &str, step: &str) {
+    pub fn step(&self, id: &str, step: &str, model_step: &str) {
         if let Ok(mut entries) = self.entries.lock()
             && let Some(entry) = entries.iter_mut().find(|entry| entry.id == id)
         {
             entry.last_step = crate::text::short(step, 120);
+            entry.model_step = crate::text::short(model_step, 120);
         }
     }
 
@@ -706,7 +709,11 @@ impl ScopedTools {
             let outcome = claims
                 .claim(task, &key, cancel, |owner| {
                     if let Some((board, id)) = &activity {
-                        board.step(id, &format!("waiting for {owner} to finish with {path}"));
+                        board.step(
+                            id,
+                            &crate::trf!("engine.wait_writer"),
+                            &format!("waiting for {owner} to finish with {path}"),
+                        );
                     }
                 })
                 .await?;
@@ -900,7 +907,7 @@ impl Exit {
             Err(Error::Approval(text) | Error::Denied(text) | Error::Unattended(text)) => {
                 Self::ApprovalDenied(text.clone())
             }
-            Err(err) => Self::Error(err.to_string()),
+            Err(err) => Self::Error(crate::tools::model_error(err)),
         }
     }
 
@@ -1398,7 +1405,11 @@ impl AgentHub {
                     }
                     Event::ToolStarted { name, .. } => {
                         answering = false;
-                        hub.activity.step(&id, &format!("运行 {name}"));
+                        hub.activity.step(
+                            &id,
+                            &crate::trf!("engine.run_tool"),
+                            &format!("running {name}"),
+                        );
                         hub.progress.line(format!("[{id}] -> {name}"), false).await;
                     }
                     Event::ToolFinished {
@@ -1412,7 +1423,15 @@ impl AgentHub {
                         let status = if failed { "failed" } else { "ok" };
                         hub.activity.step(
                             &id,
-                            &format!("{name} {}：{first}", if failed { "失败" } else { "成功" }),
+                            &crate::trf!(
+                                "engine.tool_status",
+                                if failed {
+                                    crate::tr!("engine.failed")
+                                } else {
+                                    crate::tr!("engine.ok")
+                                }
+                            ),
+                            &format!("{name} {status}: {first}"),
                         );
                         hub.progress
                             .line(format!("[{id}] [{status}] {name}: {first}"), failed)
@@ -1425,7 +1444,8 @@ impl AgentHub {
                     }
                     Event::Text(_) | Event::Reasoning(_) if !answering => {
                         answering = true;
-                        hub.activity.step(&id, "模型回答中");
+                        hub.activity
+                            .step(&id, crate::tr!("engine.answering"), "model responding");
                     }
                     _ => {}
                 }
@@ -1518,7 +1538,10 @@ impl AgentHub {
                 progress.attach(None);
                 drop(events);
                 let _ = forward.await;
-                outcome.exit = Exit::Error(format!("sub-agent not started: {err}"));
+                outcome.exit = Exit::Error(format!(
+                    "sub-agent not started: {}",
+                    crate::tools::model_error(&err)
+                ));
                 self.activity.finish(&request.id, Lifecycle::Failed);
                 return outcome;
             }
@@ -1678,7 +1701,7 @@ impl WithSubAgent {
         }
         let kind = match self.resolve_type(&args) {
             Ok(kind) => kind,
-            Err(err) => return failed(err.to_string()),
+            Err(err) => return failed(crate::tools::model_error(&err)),
         };
         if args.background {
             if args.worktree.is_some() {
@@ -1715,7 +1738,7 @@ impl WithSubAgent {
                     | Error::Cancelled
                     | Error::Uncertain(_)),
                 ) => Err(err),
-                Err(err) => failed(err.to_string()),
+                Err(err) => failed(crate::tools::model_error(&err)),
             };
         }
         if args.isolation.is_some() {
@@ -1731,7 +1754,7 @@ impl WithSubAgent {
                 }
                 let root = match self.hub.worktrees.resolve(branch, &cancel).await {
                     Ok(root) => root,
-                    Err(err) => return failed(err.to_string()),
+                    Err(err) => return failed(crate::tools::model_error(&err)),
                 };
                 let workspace = Arc::new(Workspace::new(root.clone(), self.hub.store.clone())?);
                 workspace.begin()?;
@@ -1814,7 +1837,7 @@ impl WithSubAgent {
                 | Error::Cancelled
                 | Error::Uncertain(_)),
             ) => Err(err),
-            Err(err) => failed(err.to_string()),
+            Err(err) => failed(crate::tools::model_error(&err)),
         }
     }
 }
@@ -1835,7 +1858,7 @@ impl ToolExecutor for WithSubAgent {
                  (when to delegate: see the system prompt); foreground read-only agents in one response run in parallel, so split unrelated areas. \
                  Its prompt: the question (not your guess to confirm), facts you have, directions ruled out, and thoroughness (quick, normal or thorough). \
                  It answers with Conclusion, Evidence (path:line) and Not determined: cite the evidence without re-reading it; read only the key lines \
-                 before changing code on it or when it contradicts what you know. [未核实] or citations: none means a lead, not a fact.",
+                 before changing code on it or when it contradicts what you know. [unverified: ...] or citations: none means a lead, not a fact.",
                 if max_turns == u32::MAX {
                     // No call limit (0092): it stops when it makes no progress.
                     String::new()

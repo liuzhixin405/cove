@@ -74,10 +74,10 @@ impl Collector {
         }
         self.usage.input = usage["input_tokens"]
             .as_u64()
-            .ok_or_else(|| Error::Provider("Responses 缺少输入用量".into()))?;
+            .ok_or_else(|| Error::Provider(crate::tr!("engine.missing_input").into()))?;
         self.usage.output = usage["output_tokens"]
             .as_u64()
-            .ok_or_else(|| Error::Provider("Responses 缺少输出用量".into()))?;
+            .ok_or_else(|| Error::Provider(crate::tr!("engine.missing_output").into()))?;
         self.usage.cache_read = usage["input_tokens_details"]["cached_tokens"]
             .as_u64()
             .unwrap_or(0)
@@ -110,7 +110,7 @@ impl Collector {
             Some("response.output_text.delta" | "response.reasoning_summary_text.delta") => {
                 let delta = frame["delta"]
                     .as_str()
-                    .ok_or_else(|| Error::Provider("Responses 缺少增量文字".into()))?;
+                    .ok_or_else(|| Error::Provider(crate::tr!("engine.missing_delta").into()))?;
                 return Ok(vec![if frame["type"] == "response.output_text.delta" {
                     Event::Text(delta.into())
                 } else {
@@ -124,33 +124,37 @@ impl Collector {
         let response = frame
             .get_mut("response")
             .filter(|v| v.is_object())
-            .ok_or_else(|| Error::Provider("Responses 终帧缺少响应对象".into()))?;
+            .ok_or_else(|| Error::Provider(crate::tr!("engine.missing_response").into()))?;
         self.responses_usage(response)?;
         let status = if complete { "completed" } else { "incomplete" };
         if response["status"] != status {
-            return Err(Error::Provider("Responses 终帧与状态不一致".into()));
+            return Err(Error::Provider(crate::tr!("engine.status_mismatch").into()));
         }
         if !complete && response["incomplete_details"]["reason"] != "max_output_tokens" {
-            return Err(Error::Provider("Responses 因非输出上限原因中止".into()));
+            return Err(Error::Provider(crate::tr!("engine.incomplete").into()));
         }
         // Only the terminal snapshot commits output. Deltas can interleave across items.
         let Value::Array(items) = response["output"].take() else {
-            return Err(Error::Provider("Responses 终帧缺少输出列表".into()));
+            return Err(Error::Provider(crate::tr!("engine.missing_list").into()));
         };
         for item in items {
             match item["type"].as_str() {
                 Some("message") => {
-                    let parts = item["content"]
-                        .as_array()
-                        .ok_or_else(|| Error::Provider("Responses 消息缺少内容".into()))?;
+                    let parts = item["content"].as_array().ok_or_else(|| {
+                        Error::Provider(crate::tr!("engine.missing_content").into())
+                    })?;
                     for part in parts {
                         if part["type"] == "refusal" {
-                            return Err(Error::Provider(REFUSAL.into()));
+                            return Err(Error::Provider(
+                                crate::tr!("engine.refusal_reason").into(),
+                            ));
                         }
                         let text = part["text"]
                             .as_str()
                             .filter(|_| part["type"] == "output_text")
-                            .ok_or_else(|| Error::Provider("Responses 消息内容无效".into()))?;
+                            .ok_or_else(|| {
+                                Error::Provider(crate::tr!("engine.invalid_content").into())
+                            })?;
                         self.output.push(Block::Text(text.into()));
                     }
                 }
@@ -158,13 +162,13 @@ impl Collector {
                 Some("function_call") if !complete => continue,
                 Some("function_call") => {
                     if !item["status"].is_null() && item["status"] != "completed" {
-                        return Err(Error::Provider("Responses 工具调用未完成".into()));
+                        return Err(Error::Provider(crate::tr!("engine.incomplete_tool").into()));
                     }
                     let field = |key: &str| {
                         item[key]
                             .as_str()
                             .filter(|s| key == "arguments" || !s.is_empty())
-                            .ok_or_else(|| Error::Provider(format!("Responses 工具调用缺少 {key}")))
+                            .ok_or_else(|| Error::Provider(crate::trf!("engine.missing_key")))
                     };
                     let input = tool_input(field("arguments")?);
                     self.output.push(Block::ToolUse {
@@ -174,7 +178,11 @@ impl Collector {
                         extra: None,
                     });
                 }
-                _ => return Err(Error::Provider("Responses 返回了不支持的输出项".into())),
+                _ => {
+                    return Err(Error::Provider(
+                        crate::tr!("engine.unsupported_item").into(),
+                    ));
+                }
             }
         }
         self.stop = Some(if complete { "completed" } else { "length" }.into());

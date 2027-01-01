@@ -816,7 +816,7 @@ impl Page<'_> {
         if let Some(error) = result.get("errorText").and_then(Value::as_str) {
             if self.browser.guard.document_blocked.load(Ordering::Relaxed) {
                 return Err(Error::Approval(format!(
-                    "请求防护拒绝了这次浏览器导航：{}",
+                    "Request guard blocked this navigation: {}",
                     self.browser.guard.reasons().join("; ")
                 )));
             }

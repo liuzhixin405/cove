@@ -216,39 +216,35 @@ fn durations(prepared: &Prepared, concurrency: usize, factor: f64) -> Option<(f6
     Some((serial, critical.max(serial / concurrency.max(1) as f64)))
 }
 
-/// The plan as the user confirms it (Chinese, like the rest of the interface).
+/// The plan as the user confirms it.
 pub fn plan_text(
     prepared: &Prepared,
     concurrency: usize,
     factor: (f64, usize),
     prices: Option<(f64, f64)>,
 ) -> String {
-    let mut text = String::from(
-        "\n[覆盖层拆分计划] 每个条目在自己的覆盖层里改，全部结束后合并进工作区，最后统一构建和测试。\n",
-    );
+    let mut text = String::from(crate::tr!("engine.plan"));
     for (position, item) in prepared.items.iter().enumerate() {
         let depends = if prepared.depends[position].is_empty() {
-            "无".to_owned()
+            crate::tr!("engine.none").to_owned()
         } else {
             prepared.depends[position].join(", ")
         };
         let estimate = item
             .estimate_minutes
-            .map_or(String::new(), |minutes| format!("，预估 {minutes} 分钟"));
-        text.push_str(&format!(
-            "  {} {}\n    写集合：{}；依赖：{depends}{estimate}\n",
+            .map_or(String::new(), |minutes| crate::trf!("engine.estimate"));
+        text.push_str(&crate::trf!(
+            "engine.writes",
             item.id,
             crate::text::short(&item.title, 80),
             prepared.writes[position].summary(8)
         ));
     }
     if !prepared.implicit.is_empty() {
-        text.push_str(
-            "自动加的依赖（写同一个文件、没有分开的 ::符号，后一个叠在前一个的层上）：\n",
-        );
+        text.push_str(crate::tr!("engine.implicit"));
         for implicit in &prepared.implicit {
-            text.push_str(&format!(
-                "  {} 在 {} 之后：{}\n",
+            text.push_str(&crate::trf!(
+                "engine.after",
                 prepared.items[implicit.later].id,
                 prepared.items[implicit.earlier].id,
                 implicit.files.join(", ")
@@ -258,28 +254,28 @@ pub fn plan_text(
     match durations(prepared, concurrency, factor.0) {
         Some((serial, parallel)) => {
             let basis = if factor.1 == 0 {
-                "没有历史记录，按模型的预估".to_owned()
+                crate::tr!("engine.no_history").to_owned()
             } else {
-                format!("按最近 {} 次的实际/预估比 {:.1} 校准", factor.1, factor.0)
+                crate::trf!("engine.calibration", factor.1, factor.0)
             };
-            text.push_str(&format!(
-                "预计：串行约 {} 分钟，并行（同时最多 {concurrency} 个）约 {} 分钟（{basis}）。\n",
+            text.push_str(&crate::trf!(
+                "engine.projection",
                 serial.round() as u64,
                 parallel.round() as u64
             ));
         }
-        None => text.push_str("预计：条目没有写预估时长。\n"),
+        None => text.push_str(crate::tr!("engine.no_estimate")),
     }
     let tokens = TOKENS_PER_ITEM * prepared.items.len() as u64;
     let cost = prices.map_or(String::new(), |(input, _)| {
-        format!("，约 ${:.2}", tokens as f64 / 1_000_000.0 * input)
+        crate::trf!("engine.price_estimate", tokens as f64 / 1_000_000.0 * input)
     });
-    text.push_str(&format!(
-        "额外开销：{} 个子 Agent 各自重新读背景，约 {} 万 token{cost}；有冲突的条目会再重做一次。\n",
+    text.push_str(&crate::trf!(
+        "engine.overhead",
         prepared.items.len(),
         (tokens as f64 / 10_000.0).round() as u64
     ));
-    text.push_str("选择：1 确认  2 改为普通方式（isolation=main）  3 取消 [1/2/3] ");
+    text.push_str(crate::tr!("engine.choice"));
     text
 }
 
@@ -328,7 +324,7 @@ pub async fn decide(
             let answer = input
                 .ask_or_fallback(
                     crate::domain::Prompt::confirm(question, &['1', '2', '3']),
-                    "按并行计划运行".into(),
+                    crate::tr!("engine.parallel").into(),
                     cancel,
                 )
                 .await?;
@@ -1090,7 +1086,7 @@ pub async fn execute(
     report
 }
 
-/// The interface's one-line merge summary (Chinese).
+/// The interface's one-line merge summary.
 fn summary(counts: &HashMap<&'static str, usize>, beyond: usize) -> String {
     let count = |label: &str| counts.get(label).copied().unwrap_or(0);
     let written = count("direct write")
@@ -1098,8 +1094,8 @@ fn summary(counts: &HashMap<&'static str, usize>, beyond: usize) -> String {
         + count("line merge")
         + count("structural merge")
         + count("merged after redo");
-    let mut text = format!(
-        "[合并] 覆盖层合并进工作区：写入 {written} 个文件（直接写入 {}，锚点重放 {}，行级合并 {}，结构化合并 {}，重做后合并 {}）",
+    let mut text = crate::trf!(
+        "engine.merge",
         count("direct write"),
         count("anchor replay"),
         count("line merge"),
@@ -1108,10 +1104,10 @@ fn summary(counts: &HashMap<&'static str, usize>, beyond: usize) -> String {
     );
     let conflicts = count("conflict unresolved");
     if conflicts > 0 {
-        text.push_str(&format!("；冲突未解决 {conflicts} 个，未写入"));
+        text.push_str(&crate::trf!("engine.conflicts"));
     }
     if beyond > 0 {
-        text.push_str(&format!("；{beyond} 个条目有越界写入"));
+        text.push_str(&crate::trf!("engine.out_of_bounds"));
     }
     text
 }

@@ -122,17 +122,17 @@ static UNRESOLVED: LazyLock<Regex> = LazyLock::new(|| {
 fn marker(verdict: &cite::Verdict) -> Option<String> {
     Some(match verdict {
         cite::Verdict::Passed | cite::Verdict::Offset { .. } => return None,
-        cite::Verdict::Missing => "[未核实：文件不存在]".into(),
-        cite::Verdict::OutOfRange { lines } => format!("[未核实：超出文件行数 {lines}]"),
-        cite::Verdict::Ambiguous => "[未核实：有多个同名文件，无法确定是哪一个]".into(),
-        cite::Verdict::Elided { .. } => "[未核实：路径被省略，无法定位]".into(),
+        cite::Verdict::Missing => "[unverified: file not found]".into(),
+        cite::Verdict::OutOfRange { lines } => format!("[unverified: file has only {lines} lines]"),
+        cite::Verdict::Ambiguous => "[unverified: ambiguous file name]".into(),
+        cite::Verdict::Elided { .. } => "[unverified: incomplete path]".into(),
         // The parent can find it by the full path.
         cite::Verdict::Expanded { file, inner } => match marker(inner) {
-            Some(mark) => format!("{mark}（即 {file}）"),
-            None => format!("[路径被省略：即 {file}]"),
+            Some(mark) => format!("{mark} (path: {file})"),
+            None => format!("[abbreviated path: {file}]"),
         },
         cite::Verdict::Mismatch { .. } | cite::Verdict::Unverified => {
-            "[未核实：不在工作区内或无法读取]".into()
+            "[unverified: outside the workspace or unreadable]".into()
         }
     })
 }
@@ -399,11 +399,11 @@ mod tests {
         let (text, summary) = annotate(root.path(), answer, true);
         assert_eq!(summary.as_deref(), Some("citations: 2 ok, 2 invalid"));
         assert!(
-            text.contains("src/engine/agent.rs:90 超出 [未核实：超出文件行数 40]"),
+            text.contains("src/engine/agent.rs:90 超出 [unverified: file has only 40 lines]"),
             "{text}"
         );
         assert!(
-            text.contains("src/engine/missing.rs:3 不存在 [未核实：文件不存在]"),
+            text.contains("src/engine/missing.rs:3 不存在 [unverified: file not found]"),
             "{text}"
         );
         assert!(text.contains("src/engine/agent.rs:12-14 计费\n"), "{text}");
@@ -411,7 +411,7 @@ mod tests {
         let outside = "证据：\n- /etc/elsewhere/agent.rs:3 别处";
         let (text, summary) = annotate(root.path(), outside, true);
         assert_eq!(summary.as_deref(), Some("citations: 0 ok, 1 invalid"));
-        assert!(text.contains("[未核实："), "{text}");
+        assert!(text.contains("[unverified:"), "{text}");
     }
 
     #[test]

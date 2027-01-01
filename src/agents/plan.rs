@@ -577,9 +577,11 @@ pub async fn run_tasks(
         }
         let node = &mut nodes[position];
         if let Some(stack) = &node.task.overlay {
+            let changed = stack.changed_paths().len();
             hub.activity.step(
                 &node.task.id,
-                &format!("覆盖层：改了 {} 个文件", stack.changed_paths().len()),
+                &crate::trf!("engine.overlay", changed),
+                &format!("overlay: {changed} files changed"),
             );
         }
         node.steps += outcome.steps;

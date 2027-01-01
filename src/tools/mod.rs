@@ -67,9 +67,6 @@ pub const OVERLAY_SHELL_REFUSED: &str =
 /// Appended to an overlay sub-task's shell results.
 const OVERLAY_SHELL_NOTE: &str = "[note: this ran in the main workspace, which does not have this sub-task's overlay changes; use read, grep or glob to see your own changes]";
 
-/// What the user is told happens to a question nobody answers (unattended session).
-const UNANSWERED_FALLBACK: &str = "让模型按它认为最合理的选项继续";
-
 /// What the model hears when nobody answered its question (and any after it): in
 /// `auto` at once, in `bypass` after `ANSWER_TIMEOUT`.
 fn unanswered_question() -> String {
@@ -1353,9 +1350,7 @@ impl LocalTools {
 
     async fn ask(&self, call: Call, cancel: CancellationToken) -> Result<ToolOutput> {
         let Some(input) = &self.user_input else {
-            return Err(Error::Approval(
-                "没有交互终端，无法向你提问；请在交互模式下运行，或在任务描述中写明所需信息".into(),
-            ));
+            return Err(Error::Approval(crate::tr!("engine.no_terminal").into()));
         };
         match call {
             Call::Ask(args) => {
@@ -1365,7 +1360,7 @@ impl LocalTools {
                 let content = input
                     .ask_or_fallback(
                         crate::domain::Prompt::line(format!("{}\n> ", args.question)),
-                        UNANSWERED_FALLBACK.into(),
+                        crate::tr!("engine.unanswered_fallback").into(),
                         cancel,
                     )
                     .await?
@@ -1378,7 +1373,7 @@ impl LocalTools {
             }
             Call::Question(args) => {
                 if let Err(err) = args.validate() {
-                    return Ok(failed(err.to_string()));
+                    return Ok(failed(model_error(&err)));
                 }
                 let mut answers = Vec::new();
                 // The first question answered in the user's own words: later ones may no
@@ -1388,12 +1383,14 @@ impl LocalTools {
                     if cancel.is_cancelled() {
                         return Err(Error::Cancelled);
                     }
-                    let prefix = own_words
-                        .is_some()
-                        .then_some("（上一题是你自己写的回答；这题不再适用可直接回车跳过）\n");
+                    let prefix = own_words.is_some().then_some(crate::tr!("engine.previous"));
                     let prompt = args.structured_prompt(index, prefix);
                     let Some(raw) = input
-                        .ask_or_fallback(prompt, UNANSWERED_FALLBACK.into(), cancel.clone())
+                        .ask_or_fallback(
+                            prompt,
+                            crate::tr!("engine.unanswered_fallback").into(),
+                            cancel.clone(),
+                        )
                         .await?
                     else {
                         // Nobody is there for this question or the ones after it.
@@ -1599,20 +1596,14 @@ impl LocalTools {
                     idle.as_secs(),
                     total.as_secs()
                 ),
-                format!(
-                    "命令运行超过 {}，已转到后台继续（#{id}）；完成后会自动交给模型",
-                    process::clock(wait)
-                ),
+                crate::trf!("engine.moved", process::clock(wait)),
             ),
             jobs::Kind::Detached => (
                 format!(
                     "[background #{id}] Started in the background. Full output: {file}\n\
                      It runs until stopped (shell_task stop, id {id}) or the session ends; it is not waited for when your turn ends, and if it exits on its own its result is delivered to you. Do not poll or sleep."
                 ),
-                format!(
-                    "已在后台启动（#{id}）：{}；停止前一直运行，会话结束时自动停止",
-                    crate::text::short(command, 60)
-                ),
+                crate::trf!("engine.started_job", crate::text::short(command, 60)),
             ),
         };
         if let Some(progress) = &self.progress {
@@ -1904,7 +1895,7 @@ impl ToolExecutor for LocalTools {
         Box::pin(async move {
             let call = match Call::parse(&name, input) {
                 Ok(call) => call,
-                Err(err) => return Ok(failed(err.to_string())),
+                Err(err) => return Ok(failed(model_error(&err))),
             };
             if matches!(call, Call::Ask(_) | Call::Question(_)) {
                 return self.ask(call, cancel).await;
@@ -1970,7 +1961,7 @@ impl ToolExecutor for LocalTools {
             };
             let effect = match effect {
                 Ok(effect) => effect,
-                Err(err) => return Ok(failed(err.to_string())),
+                Err(err) => return Ok(failed(model_error(&err))),
             };
             let approval = self.authorizer.authorize(effect, cancel.clone());
             match (&call, &self.workspace) {
@@ -2030,7 +2021,7 @@ impl ToolExecutor for LocalTools {
                     ..Default::default()
                 }),
                 Err(err @ (Error::Cancelled | Error::Uncertain(_))) => Err(err),
-                Err(err) => Ok(failed(err.to_string())),
+                Err(err) => Ok(failed(model_error(&err))),
             }
         })
     }
@@ -2052,7 +2043,8 @@ fn shell_outcome(result: Result<ToolOutput>) -> Result<ToolOutput> {
         Ok(output) => Ok(output),
         Err(err @ (Error::Cancelled | Error::Uncertain(_))) => Err(err),
         Err(err) => Ok(failed(format!(
-            "{err}\n[note: the command may have run, but its result could not be collected; check whether it took effect before running it again]"
+            "{}\n[note: the command may have run, but its result could not be collected; check whether it took effect before running it again]",
+            model_error(&err)
         ))),
     }
 }
@@ -2060,6 +2052,17 @@ fn shell_outcome(result: Result<ToolOutput>) -> Result<ToolOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_errors_keep_user_text_but_not_localized_labels() {
+        let err = Error::Workspace("missing 文件.txt".into());
+        assert_eq!(model_error(&err), "Workspace: missing 文件.txt");
+        let err = Error::Provider(crate::tr!("engine.refusal_reason").into());
+        assert_eq!(
+            model_error(&err),
+            "The model refused the request (stop_reason=refusal)"
+        );
+    }
 
     #[test]
     fn a_shell_error_inside_cove_goes_to_the_model_as_a_failed_call() {

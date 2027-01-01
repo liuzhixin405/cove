@@ -228,12 +228,12 @@ impl Progress {
                 let (signature, label) = match detector(first) {
                     Some(detector) => (
                         hash(("refused", name, detector)),
-                        format!("{name} `{argument}` → 被拦下（{detector}）"),
+                        format!("{name} `{argument}` → blocked ({detector})"),
                     ),
                     None => (
                         hash(("refused", name, normalize(first))),
                         format!(
-                            "{name} `{argument}` → 被拒绝：{}",
+                            "{name} `{argument}` → denied: {}",
                             crate::text::short(first, 80)
                         ),
                     ),
@@ -457,10 +457,10 @@ impl Progress {
             .repeated(1)
             .into_iter()
             .next()
-            .map(|(label, count)| format!("（反复出现：{label} ×{count}）"))
+            .map(|(label, count)| format!(" (repeated: {label} ×{count})"))
             .unwrap_or_default();
         format!(
-            "[progress] 最近 {} 轮没有新的改动或新信息{repeated}。先说明是什么挡住了你，再换一个不同的做法；如果缺的是外部条件（服务、权限、依赖），直接说明并结束。",
+            "[progress] No changes or new information in the last {} rounds{repeated}. Explain what is blocking you, then try a different approach. If an external service, permission or dependency is missing, say so and stop.",
             self.idle
         )
     }
@@ -564,7 +564,7 @@ mod tests {
         assert_eq!(first_stall(&verdicts), Some(12));
         let repeated = progress.repeated(3);
         assert_eq!(repeated.len(), 1, "{repeated:?}");
-        assert_eq!(repeated[0].0, "shell `ls missing` → 被拦下（guardrail）");
+        assert_eq!(repeated[0].0, "shell `ls missing` → blocked (guardrail)");
         assert_eq!(repeated[0].1, 12);
     }
 
@@ -706,7 +706,7 @@ mod tests {
             }),
         );
         assert_eq!(first_stall(&verdicts), Some(12));
-        assert!(progress.repeated(1)[0].0.ends_with("被拦下（guardrail）"));
+        assert!(progress.repeated(1)[0].0.ends_with("blocked (guardrail)"));
     }
 
     #[test]

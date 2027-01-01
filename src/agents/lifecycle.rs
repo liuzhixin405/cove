@@ -82,14 +82,14 @@ impl Lifecycle {
         }
     }
 
-    pub fn zh(self) -> &'static str {
+    pub fn localized(self) -> &'static str {
         match self {
-            Self::Running => "运行中",
-            Self::Paused => "已暂停",
-            Self::Interrupted => "已中断",
-            Self::Finished => "已完成",
-            Self::Failed => "失败",
-            Self::Discarded => "已丢弃",
+            Self::Running => crate::tr!("engine.running"),
+            Self::Paused => crate::tr!("engine.paused"),
+            Self::Interrupted => crate::tr!("engine.interrupted"),
+            Self::Finished => crate::tr!("engine.completed"),
+            Self::Failed => crate::tr!("engine.failed"),
+            Self::Discarded => crate::tr!("engine.discarded"),
         }
     }
 

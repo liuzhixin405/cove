@@ -35,11 +35,11 @@ pub fn freezes_after(err: &Error, mode: Mode) -> bool {
 /// Why the task froze, in the user's words.
 pub fn cause(err: &Error) -> &'static str {
     if crate::model::provider::account_blocked(err) {
-        "API key、余额、配额或账号有问题，重试只会增加失败请求，可能让账号被限制"
+        crate::tr!("engine.account")
     } else if crate::model::provider::refused(err) {
-        "模型拒绝了本次请求，原样重发会再次被拒"
+        crate::tr!("engine.refused")
     } else {
-        "请求被服务端拒绝，原样重发结果不会变"
+        crate::tr!("engine.rejected")
     }
 }
 

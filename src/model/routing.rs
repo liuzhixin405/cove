@@ -195,10 +195,7 @@ impl State {
             self.record_fast(true);
         }
         self.task = Some(self.main.clone());
-        Some(format!(
-            "{why}；本任务接下来改用 {}（不再用 {fast}）",
-            self.main
-        ))
+        Some(crate::trf!("engine.escalate", self.main))
     }
 }
 
@@ -382,12 +379,12 @@ impl ModelRouter {
         let model = match which.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => {
                 state.pin_next = None;
-                return Ok("auto（恢复自动路由）".into());
+                return Ok(crate::tr!("engine.auto").into());
             }
             "main" => state.main.clone(),
             "fast" => state
                 .fast_distinct()
-                .ok_or_else(|| "没有配置快速模型".to_owned())?
+                .ok_or_else(|| crate::tr!("engine.no_fast").to_owned())?
                 .to_owned(),
             name => name.to_owned(),
         };
@@ -411,7 +408,7 @@ impl ModelPolicy for ModelRouter {
         if let Some(pinned) = state.pin_next.take() {
             state.pinned = true;
             state.routed_fast = state.fast_distinct() == Some(pinned.as_str());
-            state.announce = Some(format!("本任务用 {pinned}（/model next 指定）"));
+            state.announce = Some(crate::trf!("engine.pinned"));
             state.task = Some(pinned);
             return;
         }
@@ -456,9 +453,7 @@ impl ModelPolicy for ModelRouter {
         }
         state.routed_fast = model == fast;
         // Only a switch away from the main model is worth a line.
-        state.announce = state
-            .routed_fast
-            .then(|| format!("简单任务，交给快速模型 {model}"));
+        state.announce = state.routed_fast.then(|| crate::trf!("engine.simple"));
         state.task = Some(model);
     }
 
@@ -471,7 +466,8 @@ impl ModelPolicy for ModelRouter {
     }
 
     fn verification_failed(&self) -> Option<String> {
-        self.state().escalate("验证失败")
+        self.state()
+            .escalate(crate::tr!("engine.verification_failed"))
     }
 
     fn batch_finished(&self, all_failed: bool) -> Option<String> {
@@ -485,7 +481,7 @@ impl ModelPolicy for ModelRouter {
             return None;
         }
         state.failed_batches = 0;
-        state.escalate("连续三批工具调用失败")
+        state.escalate(crate::tr!("engine.tool_batches_failed"))
     }
 
     fn end_task(&self, completed: bool) {
@@ -549,7 +545,7 @@ impl ModelRouter {
                 .to_owned(),
         };
         if !caller.shows_notices() {
-            let notice = format!("{model} 可能不支持图片；本次请求改用 {vision}");
+            let notice = crate::trf!("engine.vision_once");
             return Some((vision, Some(notice)));
         }
         state.vision = Some(vision.clone());
@@ -562,17 +558,14 @@ impl ModelRouter {
             state.announce = None;
             if state.pinned {
                 // A model chosen with `/model next` is never replaced silently.
-                let mut notice =
-                    format!("{model}（/model next 指定）可能不支持图片；本任务改用 {vision}");
+                let mut notice = crate::trf!("engine.vision_task");
                 if first_choice {
-                    notice.push_str("，之后带图片的请求也都用它（切换模型前不再提示）");
+                    notice.push_str(crate::tr!("engine.vision_more"));
                 }
                 return Some((vision, Some(notice)));
             }
         }
-        let notice = first_choice.then(|| {
-            format!("{model} 可能不支持图片；之后带图片的请求都改用 {vision}（切换模型前不再提示）")
-        });
+        let notice = first_choice.then(|| crate::trf!("engine.vision_default"));
         Some((vision, notice))
     }
 
@@ -638,9 +631,7 @@ impl ModelRouter {
                         emit(
                             &events,
                             &cancel,
-                            Event::Notice(format!(
-                                "{model} 可能不支持图片，且没有配置视觉模型；图片已替换为文字说明"
-                            )),
+                            Event::Notice(crate::trf!("engine.missing_vision")),
                         )
                         .await?;
                         downgrade_images(&mut request, &model);
@@ -665,11 +656,11 @@ impl ModelRouter {
                 let session = caller == Caller::Session;
                 let alternative = match status {
                     Some(404) if state.fast_distinct() == Some(model.as_str()) => {
-                        Some((state.main.clone(), "不存在（请检查 model_fast）"))
+                        Some((state.main.clone(), crate::tr!("engine.missing_fast")))
                     }
-                    Some(429 | 500..=599) if !session || !state.fell_back => {
-                        state.other(&model).map(|other| (other, "过载或被限流"))
-                    }
+                    Some(429 | 500..=599) if !session || !state.fell_back => state
+                        .other(&model)
+                        .map(|other| (other, crate::tr!("engine.overload"))),
                     _ => None,
                 }
                 .filter(|(other, _)| !images || models::vision_capable(other));
@@ -688,9 +679,9 @@ impl ModelRouter {
                 return Err(error);
             };
             let notice = if caller == Caller::Session {
-                format!("模型 {model} {why}；改用 {other} 继续")
+                crate::trf!("engine.fallback_task")
             } else {
-                format!("模型 {model} {why}；本次请求改用 {other}")
+                crate::trf!("engine.fallback_once")
             };
             emit(&events, &cancel, Event::Notice(notice)).await?;
             request.model = Some(other);

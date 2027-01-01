@@ -80,9 +80,9 @@ impl QuestionArgs {
         }
         if !question.options.is_empty() {
             out.push_str(if question.multiple {
-                "输入编号（可多选，如 1,3），或直接输入你的回答\n"
+                crate::tr!("engine.multi")
             } else {
-                "输入编号，或直接输入你的回答\n"
+                crate::tr!("engine.single")
             });
         }
         out.push_str("> ");
@@ -162,7 +162,7 @@ impl QuestionArgs {
             _ => raw.to_owned(),
         };
         format!(
-            "[Q{}] {}\nAnswer: {selected}",
+            "[Q{}] {}\nUser reply: {selected}",
             index + 1,
             question.question.trim()
         )
@@ -187,15 +187,15 @@ mod tests {
             prompt.starts_with("[Q1/2] Storage\nWhich DB?\n  1. Postgres - server\n  2. SQLite\n"),
             "{prompt}"
         );
-        assert_eq!(args.answer(0, "2"), "[Q1] Which DB?\nAnswer: SQLite");
+        assert_eq!(args.answer(0, "2"), "[Q1] Which DB?\nUser reply: SQLite");
         assert!(!args.own_words(0, "2") && !args.own_words(0, " "));
         assert!(args.own_words(0, "first get Jira access working"));
         assert!(args.own_words(0, "9"));
-        assert_eq!(args.answer(0, "1,2"), "[Q1] Which DB?\nAnswer: 1,2");
-        assert_eq!(args.answer(1, "1, 3"), "[Q2] Features?\nAnswer: a, c");
+        assert_eq!(args.answer(0, "1,2"), "[Q1] Which DB?\nUser reply: 1,2");
+        assert_eq!(args.answer(1, "1, 3"), "[Q2] Features?\nUser reply: a, c");
         assert_eq!(
             args.answer(1, "use redis"),
-            "[Q2] Features?\nAnswer: use redis"
+            "[Q2] Features?\nUser reply: use redis"
         );
     }
 }

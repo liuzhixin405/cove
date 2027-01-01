@@ -52,9 +52,9 @@ pub enum Incomplete {
 impl std::fmt::Display for Incomplete {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Truncated => "模型回答被截断",
-            Self::ToolUse => "模型回答里有工具调用",
-            Self::Empty => "模型回答为空",
+            Self::Truncated => crate::tr!("engine.reply_truncated"),
+            Self::ToolUse => crate::tr!("engine.reply_tools"),
+            Self::Empty => crate::tr!("engine.reply_empty"),
         })
     }
 }
@@ -94,7 +94,7 @@ pub async fn call(
         (response, ()) = async { tokio::join!(stream, drain) } => response,
         () = tokio::time::sleep(timeout) => {
             cancel.cancel();
-            Err(Error::Provider(format!("模型调用超时（{} 秒）", timeout.as_secs())))
+            Err(Error::Provider(crate::trf!("engine.timeout", timeout.as_secs())))
         }
         () = cancel.cancelled() => Err(Error::Cancelled),
     };
