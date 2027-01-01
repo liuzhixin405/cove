@@ -29,6 +29,9 @@ pub enum EffectClass {
 pub struct ToolMeta {
     pub name: &'static str,
     pub effect: EffectClass,
+    pub concurrent: bool,
+    pub keep_head: bool,
+    pub output_tokens: usize,
     /// Exempt from repeated-call loop detection (`read`, `question`, etc.).
     pub loop_exempt: bool,
     /// Tracked for repeated identical read output (`guard.rs`).
@@ -100,6 +103,9 @@ fn always(_input: &Value) -> bool {
 pub const REGISTRY: &[ToolMeta] = &[
     ToolMeta {
         name: "read",
+        concurrent: true,
+        keep_head: true,
+        output_tokens: 6000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: true,
@@ -111,6 +117,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "glob",
+        concurrent: true,
+        keep_head: true,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: true,
@@ -122,6 +131,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "grep",
+        concurrent: true,
+        keep_head: true,
+        output_tokens: 6000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: true,
@@ -133,6 +145,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "repo_map",
+        concurrent: true,
+        keep_head: true,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: true,
@@ -144,6 +159,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "write",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Mutating,
         loop_exempt: false,
         idempotent_probe: false,
@@ -155,6 +173,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "edit",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Mutating,
         loop_exempt: false,
         idempotent_probe: false,
@@ -166,6 +187,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "shell",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 3000,
         effect: EffectClass::Conditional {
             snapshot: shell_mutates,
             invalidates_checks: shell_mutates,
@@ -180,6 +204,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "shell_task",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -191,6 +218,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "todo",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: true,
         idempotent_probe: false,
@@ -202,6 +232,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "question",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: true,
         idempotent_probe: false,
@@ -213,6 +246,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "ask_user",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: true,
         idempotent_probe: false,
@@ -224,6 +260,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "skill",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: false,
@@ -235,6 +274,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "memory",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Conditional {
             snapshot: never,
             invalidates_checks: memory_mutates,
@@ -249,6 +291,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "mcp",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Conditional {
             snapshot: mcp_mutates,
             invalidates_checks: mcp_mutates,
@@ -263,6 +308,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "web_fetch",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 3000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: true,
@@ -274,6 +322,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "web_search",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 3000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: false,
@@ -285,6 +336,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "draw_image",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Mutating,
         loop_exempt: false,
         idempotent_probe: false,
@@ -296,6 +350,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "browser",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Conditional {
             snapshot: browser_mutates,
             invalidates_checks: browser_mutates,
@@ -310,6 +367,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "agent",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Conditional {
             snapshot: agent_mutates,
             invalidates_checks: always,
@@ -324,6 +384,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "agent_control",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -335,6 +398,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "execute_plan",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Mutating,
         loop_exempt: false,
         idempotent_probe: false,
@@ -346,6 +412,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "worktree",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Mutating,
         loop_exempt: false,
         idempotent_probe: false,
@@ -357,6 +426,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "exit_worktree",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Mutating,
         loop_exempt: false,
         idempotent_probe: false,
@@ -368,6 +440,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "regression",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -379,6 +454,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "check",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -390,6 +468,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "plan_mode",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -401,6 +482,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "exit_plan_mode",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -412,6 +496,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "project_rules",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -423,6 +510,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "task",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -434,6 +524,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "task_list",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: false,
@@ -445,6 +538,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "task_get",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: false,
@@ -456,6 +552,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "task_output",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: false,
@@ -467,6 +566,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "task_update",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -478,6 +580,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "task_stop",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -489,6 +594,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "team_create",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::Mutating,
         loop_exempt: false,
         idempotent_probe: false,
@@ -500,6 +608,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "team_delete",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -511,6 +622,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "send_message",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,
@@ -522,6 +636,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "brief",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::ReadOnly,
         loop_exempt: true,
         idempotent_probe: false,
@@ -533,6 +650,9 @@ pub const REGISTRY: &[ToolMeta] = &[
     },
     ToolMeta {
         name: "sleep",
+        concurrent: false,
+        keep_head: false,
+        output_tokens: 4000,
         effect: EffectClass::SessionOnly,
         loop_exempt: false,
         idempotent_probe: false,

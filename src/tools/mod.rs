@@ -1859,7 +1859,7 @@ impl ToolExecutor for LocalTools {
     }
 
     fn concurrent(&self, name: &str, _input: &Value) -> bool {
-        matches!(name, "read" | "glob" | "grep" | "repo_map")
+        meta::of(name).is_some_and(|tool| tool.concurrent)
     }
 
     fn jobs(&self) -> Option<Arc<jobs::Jobs>> {

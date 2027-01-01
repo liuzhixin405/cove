@@ -163,11 +163,7 @@ impl OutputPolicy {
 
     /// Token cap of one result of `name`.
     pub fn limit(&self, name: &str) -> usize {
-        let base = match name {
-            "read" | "grep" => 6000.0,
-            "shell" | "web_fetch" | "web_search" => 3000.0,
-            _ => 4000.0,
-        };
+        let base = crate::tools::meta::of(name).map_or(4000, |tool| tool.output_tokens) as f64;
         ((base * self.scale().min(MAX_SCALE)) as usize).min(self.window / 8)
     }
 
@@ -184,7 +180,7 @@ impl OutputPolicy {
             .max(256);
         let budget = text::head(&content, budget.min(content.len())).len();
         let notice = format!("[result cut to about {limit} tokens to fit the context]");
-        if matches!(name, "read" | "grep" | "glob" | "repo_map") {
+        if crate::tools::meta::of(name).is_some_and(|tool| tool.keep_head) {
             let head = text::head(&content, budget);
             let head = &head[..head.rfind('\n').map_or(head.len(), |end| end + 1)];
             let mut out = format!("{head}... {notice}");
