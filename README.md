@@ -1,152 +1,157 @@
 # cove
 
-**终端里的中文 AI 编程助手：读代码、改代码、跑命令和测试，改坏了整体撤销，花费逐笔可查。**
+English · [简体中文](README.zh-CN.md)
 
-一个可执行文件，不用装运行时。支持 DeepSeek、OpenAI、Anthropic、AWS Bedrock、通义、Kimi、智谱、豆包、OpenRouter，以及任何 OpenAI 兼容接口（包括本地模型）。
+**A bilingual AI coding assistant for your terminal. Read and edit code, run commands and tests, undo an entire task, and track what each call costs.**
 
-需要 OpenAI Responses API 时，设置 `OPENAI_API_KEY`，用 `cove --provider openai-responses --model <模型名>`。仅对识别出的推理模型请求加密推理内容并发送已配置的 `effort`。`openai` 和 `openai-compatible` 仍走 Chat Completions。详见[供应商配置](docs/reference.md)。
+One executable, no runtime to install. Use DeepSeek, OpenAI, Anthropic, AWS Bedrock, Qwen, Kimi, Zhipu, Doubao, OpenRouter or any OpenAI-compatible endpoint, including local models.
 
-![cove 演示：先找出并修好一个失败的测试，再加一个会员折扣需求并补上测试](docs/assets/demo.gif)
+For the OpenAI Responses API, set `OPENAI_API_KEY` and run `cove --provider openai-responses --model <model>`. cove requests encrypted reasoning content and sends the configured `effort` only for recognized reasoning models. `openai` and `openai-compatible` still use Chat Completions. See [provider configuration](docs/reference.md).
 
-<sub>真实录制，没有剪辑：先修好一个边界条件 bug，再加会员折扣需求、补 4 个测试，共 6 个测试通过，花费 $0.01。</sub>
+![cove fixing the $100 discount boundary and running two tests](docs/assets/demo-en.gif)
 
-## 和同类工具的不同
+<sub>Condensed terminal replay with a local mock model. cove edits a real Python file and runs the tests. [Original uncut demo in Chinese](docs/assets/demo.gif).</sub>
 
-- **撤销包括 Shell 的改动。** 每个任务动手前，cove 把工作区快照到一个私有 Git 仓库（不碰你的 `.git`）；脚本改的文件也能 `/undo`，恢复本身也能再撤销。
-- **改完自己验证。** 改过文件后自动推断并运行构建和测试，失败的输出交回模型修，最多 3 轮；pytest 和 `go test` 会排除改动前就失败的用例；模型没做任何改动就回复时不再白跑一遍。模型自己原样跑通的测试，提交前和收尾时按内容复用，不重跑。
-- **原地打转会停。** 连续 12 轮既没有新改动、也没有拿到新信息，cove 停下来，列出反复出现的错误，问你停下、换思路还是继续。
-- **记住你的纠正。** 你纠正过的做法写进 `.cove/rules.md`，跟着仓库走；之后每个任务都遵守，提交前的 AI 审查也按它检查。
-- **花费算得准。** 按实际作答的模型计价，缓存读写分开算；输入行上方的状态行一直显示上下文长度和本会话花费。
+## What sets cove apart
 
-## 安装
+- **Undo shell changes too.** Before a task makes changes, cove snapshots the workspace in a private Git repository, leaving your `.git` alone. `/undo` restores files changed by scripts, and you can undo a restore.
+- **Verify changes automatically.** After edits, cove detects and runs builds and tests, sending failures back to the model for up to three rounds of fixes. For pytest and `go test`, it discounts tests that already failed before the changes. No edits means no unnecessary run. If the model already ran the exact checks successfully, cove reuses the results for matching content at commit time and at the end of the task.
+- **Stop when stuck.** After 12 consecutive rounds without changes or new information, cove lists recurring errors and asks whether to stop, try another approach or continue.
+- **Remember corrections.** Corrections go in `.cove/rules.md` and travel with the repository. They apply to future tasks and pre-commit AI reviews.
+- **See what you spend.** cove prices the model that actually answered, accounting for cache reads and writes separately. The status line above the input shows context size and session cost.
 
-**预编译版**：在 Releases 页面下载对应平台的文件（Windows 是 `cove-x86_64-pc-windows-msvc.exe`），改名为 `cove.exe`，放进 `PATH` 里的一个目录。
+## Installation
 
-**从源码构建**（Rust stable）：
+**Prebuilt binary**: download the file for your platform from Releases. On Windows, rename `cove-x86_64-pc-windows-msvc.exe` to `cove.exe` and place it in a directory on your `PATH`.
+
+**Build from source** (stable Rust):
 
 ```powershell
 cargo build --release --locked
-# 产物：target\release\cove.exe
+# Output: target\release\cove.exe
 ```
 
-主要在 Windows 上开发和测试。Windows MSVC 工具链需要 Visual Studio C++ Build Tools，见[构建](docs/reference.md#构建)。
+cove is developed and tested primarily on Windows. The Windows MSVC toolchain requires Visual Studio C++ Build Tools. See [building](docs/reference.md#build).
 
-## 60 秒上手
+## Get started in 60 seconds
 
-1. 进入项目目录，启动：
+1. Start cove in your project:
 
    ```powershell
    cd D:\my-project
    cove
    ```
 
-2. 第一次运行会进入设置向导：选服务商、确认地址和模型、输入 API key。配置存到 `%USERPROFILE%\.cove\config.json`，之后 `/config setup` 可以重来。
-3. 直接说要做什么：
+2. On first launch, the setup wizard asks you to choose a provider, confirm the endpoint and model, and enter an API key. Settings go in `%USERPROFILE%\.cove\config.json`. Run `/config setup` to start over.
+3. Tell cove what you need:
 
    ```text
-   > 这个项目的入口在哪里，整体结构是怎样的
-   > 修复 OrderServiceTests 里失败的测试，并跑一遍相关测试
-   > 给 /api/orders 加分页参数，照着现有接口的写法来
+   > Where's the entry point? How is this project organized?
+   > Fix the failing test in OrderServiceTests and run the related tests.
+   > Add pagination to /api/orders following the conventions of the other endpoints.
    ```
 
-每一步都显示在屏幕上：读了哪个文件、改了哪几行、命令的退出码；结束时列出模型调用次数、token 和花费。连不上或报错时，运行 `cove --doctor` 检查配置、密钥和网络。
+Watch each step: files read, lines edited and command exit codes. When the task finishes, cove reports model calls, tokens and cost. If you see connection or setup errors, run `cove --doctor` to check configuration, credentials and connectivity.
 
-## 常用操作
+## Common tasks
 
-输入 `/` 列出所有命令，`/help <命令>` 看某一条的用法。
+Type `/` for all commands, or `/help <command>` for details.
 
-| 想做什么 | 怎么做 |
+| Goal | How |
 | --- | --- |
-| 附上文件或截图 | 消息里写 `@路径`（Tab 补全）；把图片拖进终端；Windows 上 Alt+V 粘贴剪贴板图片 |
-| 换行不发送 | Ctrl+Enter、Shift+Enter 或 Alt+Enter；终端分不出 Ctrl+Enter 时用 Ctrl+J |
-| 运行中补充要求 | 直接输入，下一步交给模型；开头加 `!` 立即打断当前回答 |
-| 停下当前任务 | 连按两次 Esc，或 Ctrl+C |
-| 跳过收尾检查 | 收尾自动验证或审查运行期间按 Ctrl+S |
-| 看任务进度、后台命令和子代理 | Alt+M 打开或关闭任务面板 |
-| 接着上次做 | 输入 `继续`，或 `/continue` |
-| 看改了什么 | `/diff` |
-| 撤销 | `/undo` 列出回滚点，`/undo #n` 预览，`/undo confirm` 执行。当前会话已识别出外部改动的文件受保护，重读后继续编辑也不会解除撤销保护 |
-| 提交 | `/commit 消息`：先验证、再 AI 审查，有问题就不提交；`--no-review` 跳过审查；从不推送 |
-| 管理规则和偏好 | `/rules` 查看；`/rules add <规则>`、`/rules add global <偏好>` |
-| 找回旧会话 | `/resume`：打字筛选，Enter 恢复，Tab 预览，Ctrl+R 改名 |
-| 换个话题 | `/handoff`：写一份交接摘要，在新会话里接着做；空会话提示用 `/resume` 找回旧任务。`/back` 回原会话，`/new` 从空白开始 |
-| 回看问答 | `/turns`：只看每轮的提问和结论 |
-| 看完整工具输出 | `/expand`，或 `/expand 3` 看 `#3` |
-| 看花费 | `/usage`（本会话），`/cost`（按月，可导出 CSV） |
-| 换模型 | `/model <名称>`；`/model fast <名称>` 设快速模型 |
-| 退出 | `/exit` 或 Ctrl+D，会话自动保存 |
+| Attach files or screenshots | Type `@path` (Tab completes paths), drag images into the terminal or press Alt+V on Windows to paste an image |
+| Insert a line break without sending | Ctrl+Enter, Shift+Enter or Alt+Enter; use Ctrl+J if the terminal cannot distinguish Ctrl+Enter |
+| Add instructions mid-task | Type normally to send them at the next step, or prefix with `!` to interrupt the current response immediately |
+| Stop the current task | Press Esc twice or Ctrl+C |
+| Skip final checks | Press Ctrl+S during final verification or review |
+| Check progress, background commands and subagents | Alt+M toggles the task panel |
+| Pick up where you left off | Type `continue` or `/continue` |
+| Inspect changes | `/diff` |
+| Undo | `/undo` lists checkpoints, `/undo #n` previews one, `/undo confirm` restores it. Files identified as externally modified in this session remain protected from undo even after rereading and editing them |
+| Commit | `/commit message` runs verification and AI review first. Problems block the commit. `--no-review` skips review. Never pushes |
+| Manage rules and preferences | `/rules` lists them; `/rules add <rule>` and `/rules add global <preference>` add them |
+| Recover a session | `/resume`: type to filter, Enter to resume, Tab to preview, Ctrl+R to rename |
+| Change topics | `/handoff` summarizes the work for a new session. In an empty session it suggests `/resume` to recover previous tasks. `/back` returns to the previous session; `/new` starts fresh |
+| Review questions and answers | `/turns` shows only each turn's question and conclusion |
+| See full tool output | `/expand`, or `/expand 3` for `#3` |
+| Check costs | `/usage` for this session, `/cost` for monthly totals and CSV export |
+| Switch models | `/model <name>`; `/model fast <name>` sets the fast model |
+| Exit | `/exit` or Ctrl+D. Sessions save automatically |
 
-**不进交互界面**：`-p` 运行一次就退出，不会询问你。
+**Non-interactive use**: `-p` runs once and exits without prompting.
 
 ```powershell
-cove -p "解释这个项目的入口"
-Get-Content error.log | cove -p "这个报错是什么原因"    # 管道内容附在提示词后面
-cove -p "分析这段代码的问题" --permission plan          # 只读
+cove -p "Explain the entry point of this project"
+Get-Content error.log | cove -p "What caused this error?"  # Piped input follows the prompt
+cove -p "Analyze the problems in this code" --permission plan  # Read-only
 ```
 
-**收尾验证**：Shell 改动也会参与检查。用 `run_in_background` 启动的常驻服务不阻塞验证。检查通过但工作区内容在检查期间改变时，收尾和提交前验证最多重试一次。最终验证失败时会列出未通过的命令，任务记为中断，可用 `/continue` 继续修复。`-p` 非零退出，ACP 返回错误。
+**Final verification** includes shell changes. Persistent services started with `run_in_background` do not block it. If checks pass but workspace contents change during the run, final and pre-commit verification retry at most once. A final failure lists the failing commands and marks the task interrupted. Use `/continue` to resume fixing it. `-p` exits with a nonzero status and ACP returns an error.
 
-**接入支持 ACP v1 的编辑器**：将编辑器的 Agent 命令设为 `cove --acp`。ACP 使用 stdin/stdout 上的 JSON-RPC；要在编辑器里逐项审批，请同时传 `--permission default`（默认仍是 `bypass`）。支持图片、内嵌文本和图片资源、会话恢复、工具与计划更新、审批、取消和 stdio MCP。客户端请求的版本号在 0–65535 范围内时，cove 均回复 v1。当前不支持编辑器文件系统/终端协议、音频或 HTTP/SSE MCP。详见[技术参考](docs/reference.md#项目命令诊断与命令行)。
+**Editors supporting ACP v1**: set the editor's agent command to `cove --acp`. ACP uses JSON-RPC over stdin/stdout. Add `--permission default` for individual approvals in the editor (the default remains `bypass`). Supported features include images, embedded text and image resources, session resumption, tool and plan updates, approvals, cancellation and stdio MCP. cove responds with v1 for client version requests in the range 0–65535. Editor filesystem and terminal protocols, audio and HTTP/SSE MCP are not supported yet. See the [technical reference](docs/reference.md#project-commands-diagnostics-and-cli).
 
-自动验证 .NET 项目时，如果改动涉及较多测试项目，且根目录唯一的简单 `.slnx` 确认包含这些项目，cove 会用一次 `dotnet test` 代替逐项目运行。`/doctor trace` 可区分压缩请求和摘要实际应用的结果。
+When many .NET test projects are affected and a single simple `.slnx` in the root is confirmed to include them, automatic verification runs `dotnet test` once instead of testing each project separately. `/doctor trace` distinguishes compaction requests from the summaries actually applied.
 
-## 权限与安全
+## Permissions and safety
 
-**默认是 `bypass` 模式**：除了拒绝规则和灾难命令，什么都直接做，不询问。想先审批再执行，用 `--permission default` 启动，或在会话里 `/mode default save`（写入配置的 `permission_mode`）。
+**The default mode is `bypass`**: everything runs without asking except actions blocked by deny rules and catastrophic commands. For approvals, start with `--permission default` or run `/mode default save` in a session to set `permission_mode`.
 
-| 模式 | 效果 |
+| Mode | Behavior |
 | --- | --- |
-| `bypass`（默认） | 全部直接做，只拦拒绝规则和灾难命令 |
-| `default` | 读代码、改项目内的文件、构建、测试、本地 git 提交直接做；删改文件的命令、推送远端、装软件、改系统设置、写项目外的文件先问你 |
-| `auto` | 无人值守：和 `bypass` 一样全部直接做，另外**不提问**，模型的提问、计划确认等一律立即按默认处理，也不会停下来等你确认 |
-| `plan` | 只读，适合先分析、出方案 |
+| `bypass` (initial setting) | Run directly except for deny rules and catastrophic commands |
+| `default` | Read code, edit project files, build, test and commit locally without prompting. Ask before running commands that delete or modify files, pushing to remotes, installing software, changing system settings or writing outside the project |
+| `auto` | Unattended: allow the same actions as `bypass` and **skip questions**. Model questions and plan confirmations immediately take their default action without waiting |
+| `plan` | Read-only analysis and planning |
 
-**随时切换**：按 **Shift+Tab** 在 `default → auto → bypass` 之间切换，任务运行中也立即生效（也可输入 `/mode auto`）。输入框上方的工作区那一行一直显示当前模式，例如 `cove (main) · auto 模式：无人值守，全部放行（Shift+Tab 切换）`，bypass 显示 `bypass 模式：提问等待10分钟（Shift+Tab 切换）`。
+**Switch at any time** with **Shift+Tab** to cycle through `default → auto → bypass`, even mid-task. You can also enter `/mode auto`. The workspace line above the input always shows the mode, e.g. `cove (main) · auto mode: unattended, allow all (Shift+Tab to switch)` or `bypass mode: wait 10 minutes for answers (Shift+Tab to switch)`.
 
-**无人值守的长任务用 `auto`**：不审批，也不提问。"没有进展怎么办"、模型的提问、模型自己提交的计划等询问立即按默认处理（提问让模型自行决定并在总结里说明），每个任务开头还会告诉模型你不在、不要请求确认，自己选方案做到完成。`bypass` 也不审批，但询问照常显示给你（状态行按秒倒计时），等 10 分钟没人回答再按默认处理。模型服务暂时不可用时 `auto` 一直重试到服务恢复（15 分钟后每 5 分钟一次，1 小时后每 10 分钟一次），余额、key、账号这类重试解决不了的问题则冻结任务，等你处理好后用 `/continue` 恢复；`bypass` 下持续不可用导致任务中断时会自动继续，任务不会停在那里等你。`default` 下这些询问会一直等你回答。
+**Use `auto` for long unattended tasks.** There are no approvals or questions. No-progress prompts, model questions and model-submitted plans immediately take the default action. For questions, the model decides and explains its choice in the summary. At the start of each task the model is told you are away and to choose a solution and finish without asking for confirmation. `bypass` also skips approvals but displays questions with a countdown in seconds and waits 10 minutes before taking the default. In `default`, questions wait indefinitely.
 
-需要审批时，提示是这样的：
+During temporary model outages, `auto` retries until recovery, every five minutes after 15 minutes and every ten minutes after an hour. Issues that retries cannot solve, such as balance, key or account problems, freeze the task until you fix the issue and run `/continue`. In `bypass`, a task interrupted by a prolonged outage resumes automatically rather than waiting for you.
+
+An approval prompt looks like this:
 
 ```text
-┌ 需要批准 · 原因：推送到远端（git push）
-│ 运行 shell 命令（无沙箱）：git push origin main
-  1. 允许这一次 (y)
-  2. 本次会话不再询问 (s) - git 常规操作（push、pull、merge 等；--force、reset、clean 仍会询问）
-  3. 本项目以后都不再询问 (a) - git 常规操作（push、pull、merge 等；--force、reset、clean 仍会询问）
-  4. 拒绝 (n) - 或直接输入理由，告诉模型该怎么做
-└ 按 y/s/a 直接选，或上下键选择后回车；直接回车 = 拒绝
+┌ Approval required · Reason: push to a remote (git push)
+│ Run shell command (no sandbox): git push origin main
+  1. Allow once (y)
+  2. Allow for this session (s) - routine git operations (push, pull, merge, etc.; --force, reset and clean still prompt)
+  3. Always allow for this project (a) - routine git operations (push, pull, merge, etc.; --force, reset and clean still prompt)
+  4. Deny (n) - or type a reason to tell the model what to do
+└ Press y/s/a or use the arrow keys and Enter; Enter alone = deny
 ```
 
-不想用 y/n 时可以直接打字，比如"先别推送，等我看完"：这句话作为理由交给模型，任务继续。
+Instead of y/n, type a reason such as “Don't push until I've reviewed this.” The model receives the reason and the task continues.
 
-使用前请知道：
+Before you start:
 
-- 任何模式都拦截灾难命令，比如删除整个磁盘或家目录、格式化、下载后直接执行脚本。但这只是护栏，不是沙箱：Shell 命令拥有你的系统权限。重要项目先提交，或在新分支上做。
-- `/undo` 只恢复工作区里的文件，撤销不了已经推送的提交、已经发出的请求。
-- 会话、记忆和快照存在 `%USERPROFILE%\.cove`，含代码片段、没有加密，不要共享这个目录。
-- 费用是按单价估算的，以服务商账单为准。后台代理恢复运行后，只把新增用量、各模型明细和 API 耗时计入父会话。
-- `/model profile switch <名>` 切换后，下一任务和新建子代理使用新限额；需重启才能生效的设置会单独提示。
+- Every mode blocks catastrophic commands such as deleting a whole drive or home directory, formatting disks or downloading and immediately executing scripts. These are guardrails, **not a sandbox**. Shell commands run with your system privileges. Commit important work first or use a new branch.
+- `/undo` restores only workspace files. It cannot undo pushes or requests already sent.
+- Sessions, memory and snapshots in `%USERPROFILE%\.cove` contain unencrypted code snippets. Do not share this directory.
+- Costs are estimates based on unit prices. Your provider's bill is authoritative. When a background agent resumes, only incremental usage, per-model figures and API time count toward the parent session.
+- After `/model profile switch <name>`, the next task and newly created subagents use the new limits. Settings requiring a restart are called out separately.
 
-规则细节、`policies.json` 和被拒后的脚本限制见[权限与限额](docs/reference.md#权限与限额)。
+For detailed rules, `policies.json` and script restrictions after denial, see [permissions and limits](docs/reference.md#permissions-and-limits).
 
-## 配置
+## Configuration
 
-- **用户配置**：`%USERPROFILE%\.cove\config.json`，可以写多套 `profiles` 用 `--profile` 切换。完整示例见 [config.example.json](docs/config.example.json)，字段表见[配置文件](docs/reference.md#配置文件)。
-- **界面里直接改**：`/model`、`/config api_key`、`/config effort high`，立即生效并写回配置。
-- **API key**：也可以用环境变量，如 `COVE_API_KEY`、`DEEPSEEK_API_KEY`、`ANTHROPIC_API_KEY`。
-- **项目配置**：项目根目录的 `.cove.json`。会执行命令或花钱的字段，要先 `/config trust` 信任这个项目才生效，见[项目信任](docs/reference.md#项目信任与-covejson)。
+- **Interface language**: set the root `language` field in your user configuration to `auto` (default), `zh` or `en`. `auto` selects Chinese on Chinese-language systems and English otherwise, including when detection fails. `/config language [auto|zh|en]` shows the setting without an argument or switches and saves it immediately with one. `COVE_LANG` overrides the setting. Changing the interface leaves model input unchanged: built-in prompts, tool definitions, tool results and their raw previews, and built-in skill instructions use English. The model still replies in your language.
+- **User configuration**: `%USERPROFILE%\.cove\config.json` supports multiple `profiles`, selected with `--profile`. See [config.example.json](docs/config.example.json) and the [field reference](docs/reference.md#configuration-file).
+- **Live settings**: `/model`, `/config api_key` and `/config effort high` take effect immediately and save to the configuration file.
+- **API keys**: environment variables such as `COVE_API_KEY`, `DEEPSEEK_API_KEY` and `ANTHROPIC_API_KEY` also work.
+- **Project configuration**: `.cove.json` at the project root. Fields that run commands or incur costs require `/config trust` first. See [project trust](docs/reference.md#project-trust-and-covejson).
 
-### 本地模型示例：llama.cpp + Qwen4-35B-A3B
+### Local model example: llama.cpp + Qwen4-35B-A3B
 
-不花 API 费用、数据不出本机。下面是实际长期稳定运行的一套，对应 [config.example.json](docs/config.example.json) 里的 `local` 配置。
+No API fees and data stays on your machine. This setup has run reliably over an extended period and corresponds to the `local` profile in [config.example.json](docs/config.example.json).
 
-**电脑配置**：支持 Vulkan 的 GPU，显存要放得下整个 Q4_K_M 模型（约 34 GB）；显存不够时调小 `-ngl`，落到 CPU 的层会占用系统内存，速度也明显下降。
+**Hardware**: a Vulkan-capable GPU with enough VRAM for the entire Q4_K_M model (about 34 GB). If VRAM is limited, lower `-ngl`. Layers moved to the CPU consume system RAM and slow inference considerably.
 
-**推理服务**：[llama.cpp](https://github.com/ggml-org/llama.cpp) 的 `llama-server`，用 Windows Vulkan 预编译包（本机目录 `llama-b11060-bin-win-vulkan-x64`）。
+**Inference server**: `llama-server` from [llama.cpp](https://github.com/ggml-org/llama.cpp), using the prebuilt Windows Vulkan package (local directory `llama-b11060-bin-win-vulkan-x64`).
 
-**模型**：Qwen4-35B-A3B（MoE，总参数 35B、每个 token 约激活 3B），Unsloth 的 `UD-Q4_K_M` 量化，GGUF 分两卷共约 34 GB（`Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` 和 `-00002-of-00002.gguf`，放在同一目录，启动时指第一卷即可）。
+**Model**: Qwen4-35B-A3B (MoE, 35B total parameters, about 3B active per token), Unsloth `UD-Q4_K_M` quantization. The two GGUF shards total about 34 GB. Put `Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf` and its `-00002-of-00002.gguf` counterpart in one directory and point the server at the first.
 
-**启动脚本**（`run-qwen4-server-vulkan-64k.bat` 的核心命令）：
+**Startup script** (core command from `run-qwen4-server-vulkan-64k.bat`):
 
 ```bat
 llama-server.exe ^
@@ -160,21 +165,25 @@ llama-server.exe ^
     --host 127.0.0.1 --port 8080
 ```
 
-| 参数 | 作用 |
+| Argument | Purpose |
 | --- | --- |
-| `--alias qwen4-35b-a3b` | 对外的模型名，要和 cove 配置里的 `model` 一致 |
-| `-ngl 99` | 所有层都放到 GPU（Vulkan） |
-| `-np 1` | 只开 1 个并发槽位，64K 上下文全给它；cove 的主任务、后台压缩和子代理只能排队用这一个槽位（排队太久会撞上 cove 的无响应上限，见下），所以不要再配 `model_fast` |
-| `-c 65536` | 总上下文 64K，`-np 1` 时整份都给一个请求，要和 cove 的 `context_window` 一致；开多个槽位时每槽位分到 `-c / -np` |
-| `-fa on -ctk f16 -ctv f16` | 开 Flash Attention，KV 缓存用 f16 |
-| `-ub 2048 -b 2048` | 提示处理的批大小，长提示（读大文件、长会话）更快 |
-| `--jinja` | 用模型自带的聊天模板，工具调用必须开 |
-| `--spec-type draft-mtp --spec-draft-n-max 2` | 用模型自带的 MTP 预测头做推测解码，每步最多预测 2 个 token |
-| `--host 127.0.0.1` | 只监听本机，不暴露到局域网 |
+| `--alias qwen4-35b-a3b` | Exposed model name; must match `model` in cove |
+| `-ngl 99` | Put all layers on the GPU (Vulkan) |
+| `-np 1` | Give a single slot the full 64K context. Main tasks, background compaction and subagents all queue for this slot and can time out (see below). Do not also configure `model_fast` |
+| `-c 65536` | Total 64K context. With `-np 1` a single request gets all of it; match `context_window` in cove. Multiple slots get `-c / -np` each |
+| `-fa on -ctk f16 -ctv f16` | Enable Flash Attention and use f16 for the KV cache |
+| `-ub 2048 -b 2048` | Batch sizes for faster processing of long prompts (large files or long sessions) |
+| `--jinja` | Use the model's chat template; required for tool calls |
+| `--spec-type draft-mtp --spec-draft-n-max 2` | Speculative decoding with the model's MTP prediction head, drafting up to two tokens per step |
+| `--host 127.0.0.1` | Listen locally only, not on the LAN |
 
-**并发要注意**：本机地址（`localhost`、`127.0.0.1`、`[::1]`）上的服务，cove 等响应头最多 600 秒（远程服务 180 秒），等两个流式分片之间最多 180 秒。超时或断开时整条请求重发：从 2 秒起翻倍、最长隔 60 秒，连续失败 15 分钟才结束任务（`auto` 下不结束，之后改为每 5 分钟、再往后每 10 分钟重发一次）；每次重发都要再排一轮槽位，提示也要从头处理一遍。本地服务一个槽位一次只处理一个请求，排队期间后面的请求收不到任何数据。按下面实测的约 21 token/s，单次生成超过约 3,800 token 就会占满 180 秒；这期间发起的压缩或子代理请求只能排队，超时后再重发。因此本机和局域网地址上的服务，cove 不在后台提前写压缩摘要，到阈值才压缩；提交前的 AI 审查最长 15 分钟，到时按跳过处理，不挡提交。所以一次只跑一个任务，别把子代理、长压缩和主任务叠在一起；确实要并发就加槽位，但 KV 缓存按槽位各占一份：`-np 2 -c 131072` 保持每槽位 64K（显存占用翻倍），或 `-np 2 -c 65536` 让每槽位 32K，并把 cove 的 `context_window` 改成 32768。
+**Concurrency matters.** For local endpoints (`localhost`, `127.0.0.1`, `[::1]`), cove waits up to 600 seconds for response headers (180 seconds for remote endpoints) and up to 180 seconds between streaming chunks. A timeout or disconnect resends the entire request. Delays start at two seconds, double up to 60 seconds and stop after 15 minutes of continuous failure. `auto` continues, switching to five-minute and later ten-minute intervals. Each retry queues for a slot and processes the prompt from scratch.
 
-**cove 配置**（写进 `%USERPROFILE%\.cove\config.json` 的 `profiles`，用 `cove --profile local` 启动）：
+One slot serves one request at a time. Queued requests receive no data. At the measured rate of about 21 tokens/s, generating roughly 3,800 tokens takes 180 seconds. Compaction and subagent requests started during that time may queue, time out and retry. For local and LAN endpoints, cove therefore waits until the compaction threshold instead of drafting summaries in the background. Pre-commit AI review has a 15-minute limit; a timeout skips review without blocking the commit.
+
+Run one task at a time and avoid overlapping subagents, long compactions and the main task. If concurrency is essential, add slots, but budget for a KV cache per slot: `-np 2 -c 131072` keeps 64K per slot and doubles cache memory, while `-np 2 -c 65536` gives 32K per slot and requires `context_window` of 32768 in cove.
+
+**cove configuration** (insert under `profiles` in `%USERPROFILE%\.cove\config.json`, then start with `cove --profile local`):
 
 ```json
 "local": {
@@ -190,39 +199,56 @@ llama-server.exe ^
 }
 ```
 
-- `provider.name` 用 `anthropic`：llama-server 提供 `/v1/messages` 接口，cove 走 Anthropic 协议；`api_key` 随便填，服务端不校验。走这条路 cove 还会带上 `anthropic-version`、`anthropic-beta` 头和 `cache_control` 标记。
-- `thinking`、`effort` 是 Anthropic 服务的扩展字段（`{"type":"adaptive"}`、`output_config.effort`），cove 按协议照发，但 llama-server 不实现它们，这两个值不会改变本地的思考长短；留着是为了这档配置切回云端 Claude 时直接能用。如果你的 llama-server 因为不认识的字段报错，删掉这两行即可。
-- **限制本地模型的思考长度**要在 llama-server 启动参数里设：`--reasoning-budget N` 给思考设 token 上限（`-1` 不限，是默认值；`0` 立即结束思考），`--reasoning-budget-message` 可以在用完时插一句提示，`--reasoning off` 整个关掉思考（见 llama.cpp [server 文档](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)；旧版本未必有这些参数，以 `llama-server --help` 为准）。不设上限时，一次回复可能把整个输出上限（64k 窗口下是 16384 tokens）都花在思考上，什么也没做成。
-- `context_window` 显式写成和 `-c` 相同的值，免得被探测结果带偏（写了这个值，cove 就不再向回环地址发 `GET /props` 探测）；改大 `-c` 时两边一起改，KV 缓存占用随之增加。不写时，cove 在交互启动和每次用 `/model` 改设置（换模型、切换思考模式等）之后都会探测一次，并按服务报告的窗口计算主任务和子代理的上下文预算。
-- 走 Anthropic 协议还会让“完成后追问一次是否做完”默认不触发（`done_check` 的 `auto` 只对非 Anthropic 协议生效，见[完成闸门](docs/reference.md#完成闸门)）；需要这个追问就显式写 `"done_check": "on"`。
+- Set `provider.name` to `anthropic`: llama-server exposes `/v1/messages`, so cove uses the Anthropic protocol. Any `api_key` works because this server does not validate it. cove also sends `anthropic-version`, `anthropic-beta` and `cache_control` markers.
+- `thinking` and `effort` are Anthropic extensions (`{"type":"adaptive"}`, `output_config.effort`). cove sends them, but llama-server does not implement them, so they do not affect local reasoning length. Keeping them makes switching the profile back to cloud Claude easier. Remove both lines if your llama-server rejects unknown fields.
+- **Limit local reasoning** in the llama-server arguments. `--reasoning-budget N` sets a token cap (`-1` is the default, unlimited; `0` ends reasoning immediately). `--reasoning-budget-message` can insert a hint when the budget runs out. `--reasoning off` disables reasoning entirely. See the llama.cpp [server documentation](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md) and check `llama-server --help` for older versions. Without a cap, a response can spend its entire output budget (16384 tokens for a 64K window) thinking without doing any work.
+- Set `context_window` explicitly to match `-c` to avoid incorrect detection. This disables the loopback `GET /props` probe. Increase both together and allow for a larger KV cache. Without this setting, cove probes at interactive startup and after each `/model` change (model switch, reasoning mode, etc.) and budgets context for the main task and subagents from the reported window.
+- The Anthropic protocol also disables the default extra completion check (`done_check` set to `auto` applies only to non-Anthropic protocols; see [completion gates](docs/reference.md#completion-gates)). Set `"done_check": "on"` to request it explicitly.
 
-**实测速度**（在 2026-12 用上面这套参数，对本机服务发 150 token 的短提示）：生成约 21 token/s，MTP 推测解码接受率约 60%（81/134）。长提示会明显变慢：此前用旧参数（`-fa off -c 55296`）实测 7000 token 的提示，处理约 244 token/s、生成约 11 token/s，新参数下未重测。所以本地模型适合小而明确的改动和问答；大范围调查仍建议用云端模型。
+**Measured performance** (December 2026, 150-token prompt sent to the local server with the arguments above): about 21 tokens/s generation and 60% MTP draft acceptance (81/134). Long prompts are considerably slower. With older settings (`-fa off -c 55296`), a 7000-token prompt processed at about 244 tokens/s and generated at about 11 tokens/s. That workload has not been retested with the new settings. Local models suit small, well-defined edits and questions. For broad investigations, a cloud model is still recommended.
 
-## 进阶功能
+## Advanced features
 
-| 功能 | 一句话 | 详细说明 |
+| Feature | How it works | Details |
 | --- | --- | --- |
-| 快速模型分工 | 配了 `model_fast` 后，简单任务和压缩、标题等后台调用走快速模型 | [快速模型与路由](docs/reference.md#快速模型与路由) |
-| 拆成子任务并行 | 说"拆成几个子任务并行做"；大任务先给你拆分计划确认，各自在覆盖层里改，最后统一合并 | [多个子任务怎么分发](docs/reference.md#多个子任务怎么分发) |
-| 大范围调查 | 要看很多文件的问题交给只读的 explore 子代理，主上下文只收结论和 `路径:行` 证据 | [子 Agent 类型](docs/reference.md#子-agent-类型) |
-| 后台 Agent | 在各自的 git worktree 里干活，`/status agents` 看进度、决定合并哪个 | [后台 Agent 与生命周期](docs/reference.md#后台-agent-与生命周期) |
-| 一个需求两个方案 | `/race 需求`：两个模型各做一版，同一组命令验证，选一个应用 | [/race](docs/reference.md#一个需求两个方案race) |
-| 项目自己的审查 | `.cove.json` 里写 `review_commands`，改完自动跑，有问题交回模型修 | [完成闸门](docs/reference.md#完成闸门) |
-| 改动影响 | 收尾时查改动的函数被谁调用、有没有测试，删除或改了签名、调用方又没测试时交给模型核对（不显示给你）；`/changes impact` 手动查看，`/changes impact origin/main...HEAD` 审 MR | [完成闸门](docs/reference.md#完成闸门) |
-| 先出方案再改 | `/mode review` 让每个任务先提交计划，批准后才改 | [计划模式与审阅流程](docs/reference.md#计划模式与审阅流程) |
-| 长会话 | 旧工具输出和旧的写入参数外置；新任务开始时上下文超过 10 万 token 就先压缩之前的任务，否则到 40 万 token 前自动压缩；`/compact` 手动压缩 | [上下文与回退边界](docs/reference.md#上下文与回退边界) |
-| 记忆与偏好 | 项目约定自动记下；所有项目都遵守的做法放进全局偏好 | [记忆](docs/reference.md#记忆)、[全局偏好](docs/reference.md#全局偏好) |
-| 交互式浏览器 | 零依赖直接拉起可见 Chrome/Edge，你扫码或过验证后 AI 按无障碍树 `[ref]` 接力点按、填表、传图，也支持联调 localhost | [draw_image 与 browser 工具](docs/reference.md#draw_image-与-browser-工具) |
-| MCP | 在配置里加 `mcp_servers`，需要登录的用 `/mcp login <名字>`；模型按需列举工具，不把动态清单写进工具描述 | [MCP](docs/reference.md#mcp) |
-| 技能 | `/skills` 列出，`/技能名` 直接用，`/config skills marketplace` 浏览市场 | [Skills](docs/reference.md#skills) |
-| Hooks 与插件 | 兼容 Claude Code 格式的 `hooks.json` 和插件，可用 `/config plugins install <git URL>` 安装 | [扩展](docs/extensions.md) |
+| Fast model routing | Set `model_fast` to use a fast model for simple tasks and background calls such as compaction and title generation | [Fast models and routing](docs/reference.md#fast-models-and-routing) |
+| Parallel subtasks | Ask to split work into parallel subtasks. For large tasks, approve the split first. Units edit separate overlays and merge together at the end | [Dispatching multiple subtasks](docs/reference.md#dispatching-multiple-subtasks) |
+| Broad investigations | Read-only explore subagents inspect many files and return only conclusions and `path:line` evidence to the main context | [Subagent types](docs/reference.md#subagent-types) |
+| Background agents | Each works in its own Git worktree. Check `/status agents` and choose which results to merge | [Background agents and lifecycle](docs/reference.md#background-agents-and-lifecycle) |
+| Two solutions to one request | `/race request`: two models implement their own solutions. Verify both with the same commands and pick one to apply | [/race](docs/reference.md#two-solutions-to-one-request-race) |
+| Project-specific reviews | Set `review_commands` in `.cove.json` to run checks after edits and send issues back to the model for fixes | [Completion gates](docs/reference.md#completion-gates) |
+| Change impact | At the end of a task, cove checks callers and test coverage. For deletions or signature changes with untested callers, the model gets a private reminder to check. Use `/changes impact` manually or `/changes impact origin/main...HEAD` for a merge request | [Completion gates](docs/reference.md#completion-gates) |
+| Plan before editing | `/mode review` requires a plan for each task and approval before editing | [Plan mode and review workflow](docs/reference.md#plan-mode-and-review-workflow) |
+| Long sessions | Old tool output and write arguments move out of context. Above 100,000 tokens at task start, cove compacts previous tasks first. Otherwise it compacts automatically before 400,000 tokens. Use `/compact` manually | [Context and rollback boundaries](docs/reference.md#context-and-rollback-boundaries) |
+| Memory and preferences | Project conventions are remembered automatically. Put cross-project practices in global preferences | [Memory](docs/reference.md#memory), [Global preferences](docs/reference.md#global-preferences) |
+| Interactive browser | Launch visible Chrome/Edge without extra dependencies. After you scan a QR code or complete verification, the AI uses accessibility tree `[ref]` entries to click, fill forms and upload images. Works with localhost too | [draw_image and browser tools](docs/reference.md#draw_image-and-browser-tools) |
+| MCP | Configure `mcp_servers`. Use `/mcp login <name>` when authentication is needed. The model discovers tools on demand instead of embedding dynamic lists in tool descriptions | [MCP](docs/reference.md#mcp) |
+| Skills | `/skills` lists skills, `/<skill-name>` invokes one (e.g. `/task-split`), and `/config skills marketplace` browses the marketplace | [Skills](docs/reference.md#skills) |
+| Hooks and plugins | Supports Claude Code-style `hooks.json` and plugins. Install with `/config plugins install <git URL>` | [Extensions](docs/extensions.md) |
 
-## 文档
+## Documentation
 
-- [技术参考](docs/reference.md)：所有命令、配置项和行为细节
-- [扩展](docs/extensions.md)：MCP、技能、Hooks、插件
-- [架构设计](docs/design.md)：模块划分、实现原理和各模块的设计取舍
-- [性能说明](docs/performance.md)：提速机制与测量口径
-- [开发须知](AGENTS.md)：改代码前必读
+- [Technical reference](docs/reference.md): commands, settings and detailed behavior
+- [Extensions](docs/extensions.md): MCP, skills, hooks and plugins
+- [Architecture](docs/design.md) (Chinese): modules, implementation and design trade-offs
+- [Performance](docs/performance.md) (Chinese): optimizations and measurement methods
+- [Contributor instructions](AGENTS.md): read before editing the code
+
+### English–Chinese glossary
+
+| English | 中文 | Meaning |
+| --- | --- | --- |
+| Workspace | 工作区 | Project directory where the current task runs |
+| Session | 会话 | Conversation and tasks that can be saved and resumed |
+| Task | 任务 | Work from a user request until completion or interruption |
+| Checkpoint | 回滚点 | Workspace state that `/undo` can restore |
+| Permission mode | 权限模式 | Rules determining which actions are allowed or need approval |
+| Approval | 审批 | Decision on whether to allow a specific action |
+| Profile | 配置档 | Selectable group of model, provider and runtime settings |
+| Context compaction | 上下文压缩 | Replacing older conversation content with a summary to make room for further work |
+| Subagent | 子代理 | Agent responsible for work delegated by the main agent |
+| Overlay | 覆盖层 | Isolated layer holding one subtask's edits until the merge |
+| Skill | 技能 | Model instructions loaded on demand without granting extra permissions |
+| Final verification | 收尾验证 | Builds and tests run against changes at the end of a task |
 
 MIT License

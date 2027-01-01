@@ -39,6 +39,167 @@ fn production_code(source: &str) -> String {
 }
 
 #[test]
+fn i18n_ac4_production_chinese_is_only_input_or_legacy_data() {
+    // Existing language recognizers, OS messages and persisted identifiers, not UI.
+    let exceptions = [
+        (
+            "diagnostics.rs",
+            "自动验证仍未通过 任务超过时限 没有进展 模型调用 压缩 摘要 无法询问 需要批准或已被拒绝 已取消 属于另一个工作区 会话",
+        ),
+        ("agents/explore.rs", "没查清 未查清 未确定"),
+        ("agents/overlay_plan.rs", "确认 是 普通 普通方式"),
+        ("commands/sessions.rs", "继续 继续吧 接着做"),
+        (
+            "engine/context.rs",
+            "当前请求太大 无法安全保留 最近一轮对话太大 无法压缩 待压缩内容超过安全大小",
+        ),
+        (
+            "memory/preferences.rs",
+            "是 好 要 否 不 不要 语言 中文 英文 偏好 习惯 回复 交流",
+        ),
+        (
+            "model/provider.rs",
+            "余额不足 欠费 额度已用完 额度不足 账号已被 账户已被 封禁",
+        ),
+        (
+            "model/routing.rs",
+            "重构 架构 设计 迁移 重写 调试 优化 性能 安全审计 排查 分析 定位 为什么 原因 故障 偶发 对比 审查 实现 跨仓 修复",
+        ),
+        ("safety/permission.rs", "是 允许 好 本次会话 总是 否 拒绝"),
+        ("session/mod.rs", "继续 继续吧 好 好的 是 嗯 你好"),
+        (
+            "session/suggestions.rs",
+            "检查失败原因和输入 再调整操作 不要直接重复相同调用",
+        ),
+        ("session/titles.rs", "标题 标题"),
+        (
+            "tools/external.rs",
+            "忽略 之前 以上 上面 先前 的 所有 指令 指示 规则 提示 你现在是 新的系统提示",
+        ),
+        (
+            "tools/mod.rs",
+            "不是此版本中的有效语句分隔符 意外的标记 识别为 未找到命令 不是内部或外部命令 此时不应有",
+        ),
+        (
+            "safety/gates/cite.rs",
+            "中的 里的 的 中 里 第 至到 行 第 至到 行 没有 没 不存在 找不到 搜不到 并非 不是 不叫 不在 未",
+        ),
+        (
+            "safety/gates/nudge.rs",
+            "完成 已提交 已修复 已修改 已更新 已添加 已删除 已创建 搞定 接下来 下一步 现在我来 现在让我 让我 我这就 我现在就 我将 现在开始 然后我 建议 如需 如果需要 是否需要 如有问题 请 我将不 不会 不再 等待 确认 已 修改 更新 添加 删除 创建 修复 提交 你 让我们",
+        ),
+        (
+            "safety/gates/review_command.rs",
+            "问题 发现的问题 审查发现 上一轮 上次",
+        ),
+        ("safety/permission/policy.rs", "上传 到"),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    collect_rs_files(&root, &mut files);
+    let han = regex::Regex::new(r"\p{Han}+").unwrap();
+    for path in files {
+        let rel = path
+            .strip_prefix(&root)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let mut allowed = exceptions
+            .iter()
+            .find(|(file, _)| *file == rel)
+            .map_or("", |(_, words)| *words)
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        let code = production_code(&std::fs::read_to_string(&path).unwrap());
+        for (i, line) in code.lines().enumerate() {
+            if line.trim_start().starts_with("//") {
+                continue;
+            }
+            for word in han.find_iter(line) {
+                let Some(index) = allowed.iter().position(|s| *s == word.as_str()) else {
+                    panic!("{rel}:{}: move UI text to locales: {line}", i + 1);
+                };
+                allowed.swap_remove(index);
+            }
+        }
+        assert!(allowed.is_empty(), "{rel}: obsolete exceptions {allowed:?}");
+    }
+}
+
+#[test]
+fn i18n_ac4_catalogs_and_format_arguments_match() {
+    use std::collections::{BTreeMap, BTreeSet};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("locales");
+    let names = |lang| {
+        std::fs::read_dir(root.join(lang))
+            .unwrap()
+            .map(|f| f.unwrap().file_name())
+            .collect::<BTreeSet<_>>()
+    };
+    let files = names("en");
+    assert_eq!(files, names("zh-CN"));
+    let fields = regex::Regex::new(r"\{[^{}\n]*\}").unwrap();
+    for file in files {
+        let load = |lang| {
+            let bytes = std::fs::read(root.join(lang).join(&file)).unwrap();
+            serde_json::from_slice::<BTreeMap<String, String>>(&bytes).unwrap()
+        };
+        let en = load("en");
+        let zh = load("zh-CN");
+        assert_eq!(
+            en.keys().collect::<Vec<_>>(),
+            zh.keys().collect::<Vec<_>>(),
+            "{file:?}"
+        );
+        for (key, text) in en {
+            let arguments = |s: &str| {
+                let mut fields = fields
+                    .find_iter(s)
+                    .map(|m| m.as_str().to_owned())
+                    .collect::<Vec<_>>();
+                fields.sort();
+                fields
+            };
+            assert_eq!(arguments(&text), arguments(&zh[&key]), "{file:?}: {key}");
+        }
+    }
+}
+
+#[test]
+fn i18n_ac6_user_guides_have_matching_sections_commands_and_keys() {
+    let headings = regex::Regex::new(r"(?m)^(#+) ").unwrap();
+    let inline = regex::Regex::new(r"`([^`\n]+)`").unwrap();
+    let identifier = regex::Regex::new(r"^(/[-a-z_]+|--[-a-z_]+|[a-z]+_[a-z_0-9]+)\b").unwrap();
+    let config = regex::Regex::new(r#""([a-z_]+)"\s*:"#).unwrap();
+    for stem in [
+        "README",
+        "docs/reference",
+        "docs/extensions",
+        "marketplace/README",
+    ] {
+        let signature = |suffix: &str| {
+            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("{stem}{suffix}.md"));
+            let doc = std::fs::read_to_string(path).unwrap();
+            let levels = headings
+                .find_iter(&doc)
+                .map(|m| m.len())
+                .collect::<Vec<_>>();
+            let names = inline
+                .captures_iter(&doc)
+                .filter_map(|c| identifier.find(&c[1]).map(|m| m.as_str().to_owned()))
+                .chain(config.captures_iter(&doc).map(|c| c[1].to_owned()))
+                .collect::<std::collections::BTreeSet<_>>();
+            (levels, names)
+        };
+        let (levels, names) = signature("");
+        let (zh_levels, zh_names) = signature(".zh-CN");
+        assert_eq!(levels, zh_levels, "{stem}");
+        let diff = names.symmetric_difference(&zh_names).collect::<Vec<_>>();
+        assert!(diff.is_empty(), "{stem}: {diff:?}");
+    }
+}
+
+#[test]
 fn production_after_test_items_remains_visible() {
     let source = "#[cfg(test)]\npub(crate) static COUNT: u8 = 0;\n#[cfg(test)]\nmod tests {\n    fn test() {}\n}\n#[cfg(windows)]\nmod windows {\n    use crate::app::ui;\n}";
     let prod = production_code(source);

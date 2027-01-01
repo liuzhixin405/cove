@@ -1,35 +1,40 @@
-# cove 技能市场
+# cove skill marketplace
 
-这个目录是 cove 内置的技能市场，编译时嵌入程序，`/config skills marketplace` 和
-`/config skills install <名字>` 默认离线使用它。
+English · [简体中文](README.zh-CN.md)
 
-## 结构
+cove embeds this directory at build time. `/config skills marketplace` and
+`/config skills install <name>` use it offline by default.
+
+## Layout
 
 ```
 marketplace/
-  registry.json              技能清单
-  skills/<名字>/SKILL.md      技能正文（YAML frontmatter：name、description）
+  registry.json             Skill catalog
+  skills/<name>/SKILL.md    Instructions with name and description in YAML front matter
 ```
 
-`registry.json` 是一个数组，每项：
+Each item in the `registry.json` array looks like this:
 
 ```json
-{"name": "dockerize", "description": "一句话说明", "url": "skills/dockerize/SKILL.md", "author": "作者"}
+{"name": "dockerize", "description": "Docker: Dockerfile, compose, build, push.", "description_zh": "容器化：编写 Dockerfile 和 Compose 配置，构建并推送镜像。", "url": "skills/dockerize/SKILL.md", "author": "Author"}
 ```
 
-`url` 可以是相对于 `registry.json` 所在位置的路径，也可以是完整的 `https://` 地址。
+`url` is a path relative to `registry.json` or an absolute `https://` URL.
+Use the same `name` in both languages. The Chinese UI uses `description_zh`
+when available and falls back to `description`. Built-in `SKILL.md` descriptions
+and instructions stay in English regardless of the interface language.
 
-## 新增技能
+## Add a skill
 
-1. 新建 `skills/<名字>/SKILL.md`，名字只用小写字母、数字和 `-`；
-2. 在 `registry.json` 里加一项；
-3. 在 `src/extensions/skills.rs` 的 `MARKETPLACE_SKILLS` 里加上对应文件（嵌入程序）。
+1. Create `skills/<name>/SKILL.md`. Use only lowercase letters, digits and hyphens in the name.
+2. Add an entry to `registry.json`.
+3. Add the file to `MARKETPLACE_SKILLS` in `src/extensions/skills.rs` so the build includes it.
 
-## 使用其他市场
+## Use another marketplace
 
-在用户配置 `~/.cove/config.json` 顶层设置 `skills_registry`：
+Set `skills_registry` at the root of `~/.cove/config.json` to either:
 
-- `https://…/registry.json`：从网络读取，相对 `url` 按该地址解析；
-- 本地路径：`registry.json` 文件，或包含它的目录。
+- `https://…/registry.json` to load over HTTPS and resolve relative URLs against that address;
+- a local `registry.json` file or the directory that contains it.
 
-把本目录原样发布到任意静态文件服务（例如 Git 仓库的 raw 地址）即可作为远程市场。
+To host a remote marketplace, publish this directory unchanged on any static file server, including a Git host's raw file service.
