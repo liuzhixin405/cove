@@ -63,17 +63,14 @@ pub async fn git_raw(
 pub async fn git(dir: &Path, args: &[&str], cancel: &CancellationToken) -> Result<Vec<u8>> {
     let output = git_raw(dir, args, None, PATCH_LIMIT + 1, cancel).await?;
     if !output.success() {
-        return Err(Error::Tool(format!(
-            "git {} failed: {}",
+        return Err(Error::Tool(crate::trf!(
+            "storage.git_error",
             args.join(" "),
             output.stderr_text().trim()
         )));
     }
     if output.stdout.len() > PATCH_LIMIT {
-        return Err(Error::Tool(format!(
-            "git {} output exceeds 4 MiB",
-            args.join(" ")
-        )));
+        return Err(Error::Tool(crate::trf!("storage.git_size", args.join(" "))));
     }
     Ok(output.stdout)
 }
@@ -99,15 +96,11 @@ impl Baseline {
     pub async fn capture(dir: &Path, clean: bool, cancel: &CancellationToken) -> Result<Self> {
         let root = dir.canonicalize()?;
         if !root.join(".git").exists() {
-            return Err(Error::Tool(
-                "需要在本地 Git 仓库的根目录（含 .git）中运行；无法模拟隔离环境".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.git_required").into()));
         }
         let top = git_text(&root, &["rev-parse", "--show-toplevel"], cancel).await?;
         if PathBuf::from(&top).canonicalize()? != root {
-            return Err(Error::Tool(
-                "需要在 Git 项目根目录运行，而不是子目录；请用 --cwd 指向仓库根目录".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.git_root").into()));
         }
         if clean {
             let status = git(
@@ -117,15 +110,12 @@ impl Baseline {
             )
             .await?;
             if !status.is_empty() {
-                return Err(Error::Tool(
-                    "需要干净的仓库（没有已跟踪的改动和未跟踪文件），以免遗漏或覆盖你的改动；请先提交（/commit）或 git stash"
-                        .into(),
-                ));
+                return Err(Error::Tool(crate::tr!("storage.git_clean").into()));
             }
         }
         let commit = git_text(&root, &["rev-parse", "--verify", "HEAD^{commit}"], cancel)
             .await
-            .map_err(|_| Error::Tool("仓库需要至少有一次提交（HEAD）；请先提交".into()))?;
+            .map_err(|_| Error::Tool(crate::tr!("storage.git_head").into()))?;
         let branch = git_raw(
             &root,
             &["symbolic-ref", "--quiet", "HEAD"],
@@ -209,7 +199,10 @@ impl Baseline {
         match removed {
             Ok(Ok(_)) if !path.exists() => None,
             _ if !path.exists() => None,
-            _ => Some(format!("worktree left at {}", crate::paths::display(path))),
+            _ => Some(crate::trf!(
+                "storage.worktree_left",
+                crate::paths::display(path)
+            )),
         }
     }
 
@@ -217,9 +210,7 @@ impl Baseline {
     pub async fn check(&self, cancel: &CancellationToken) -> Result<Self> {
         let now = Self::capture(&self.root, true, cancel).await?;
         if !now.same(self) {
-            return Err(Error::Tool(
-                "项目根目录、分支或基准提交在基线之后发生了变化".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.baseline_changed").into()));
         }
         Ok(now)
     }
@@ -228,15 +219,13 @@ impl Baseline {
     /// is not cancellable (a half-applied patch is worse than waiting).
     pub async fn apply(&self, patch: &[u8], hash: &str, cancel: &CancellationToken) -> Result<()> {
         if patch.is_empty() {
-            return Err(Error::Tool("这个变更集没有补丁".into()));
+            return Err(Error::Tool(crate::tr!("storage.no_patch").into()));
         }
         if hash.is_empty() || sha256_hex(patch) != hash {
-            return Err(Error::Tool("补丁哈希不匹配".into()));
+            return Err(Error::Tool(crate::tr!("storage.patch_hash").into()));
         }
         if self.branch.is_empty() {
-            return Err(Error::Tool(
-                "基线没有分支（detached HEAD）；请改用 export 导出补丁".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.detached").into()));
         }
         self.check(cancel).await?;
         let checked = git_raw(
@@ -248,8 +237,8 @@ impl Baseline {
         )
         .await?;
         if !checked.success() {
-            return Err(Error::Tool(format!(
-                "git apply --check 失败：{}",
+            return Err(Error::Tool(crate::trf!(
+                "storage.apply_check",
                 checked.stderr_text().trim()
             )));
         }
@@ -263,8 +252,8 @@ impl Baseline {
         )
         .await?;
         if !applied.success() {
-            return Err(Error::Tool(format!(
-                "git apply 失败：{}；重试前请先检查 `git status`",
+            return Err(Error::Tool(crate::trf!(
+                "storage.apply_error",
                 applied.stderr_text().trim()
             )));
         }
@@ -302,9 +291,7 @@ pub async fn capture_patch(
     )
     .await?;
     if !ignored.is_empty() {
-        return Err(Error::Tool(
-            "candidate keeps ignored files that cannot be part of the patch".into(),
-        ));
+        return Err(Error::Tool(crate::tr!("storage.ignored").into()));
     }
     git(dir, &["add", "-A", "--", "."], cancel).await?;
     let entries = git(dir, &["ls-files", "--stage", "-z"], cancel).await?;
@@ -314,12 +301,10 @@ pub async fn capture_patch(
     {
         let entry = String::from_utf8_lossy(entry);
         let Some((meta, path)) = entry.split_once('\t') else {
-            return Err(Error::Tool("unreadable index entry".into()));
+            return Err(Error::Tool(crate::tr!("storage.unreadable_index").into()));
         };
         if !safe_patch_path(path) || !(meta.starts_with("100644 ") || meta.starts_with("100755 ")) {
-            return Err(Error::Tool(format!(
-                "unsafe candidate path or mode (symlink, submodule or nested repository): {path:?}"
-            )));
+            return Err(Error::Tool(crate::trf!("storage.candidate_path")));
         }
     }
     git(
@@ -408,9 +393,9 @@ pub async fn run_checks(
                 attempt,
                 duration_ms: 0,
                 output: if failed {
-                    "not run after an earlier failure".into()
+                    crate::tr!("storage.skipped_failed").into()
                 } else {
-                    "not run: deadline or cancellation".into()
+                    crate::tr!("storage.skipped_cancelled").into()
                 },
             });
             continue;
@@ -449,17 +434,17 @@ pub async fn run_checks(
 
 pub fn validate_argvs(commands: &[Vec<String>]) -> Result<()> {
     if commands.len() > 16 {
-        return Err(Error::Tool("at most 16 verifier commands".into()));
+        return Err(Error::Tool(crate::tr!("storage.verifier_limit").into()));
     }
     for argv in commands {
         if argv.is_empty() || argv[0].trim().is_empty() {
-            return Err(Error::Tool("empty verifier command".into()));
+            return Err(Error::Tool(crate::tr!("storage.verifier_empty").into()));
         }
         if argv
             .iter()
             .any(|arg| arg.contains('\0') || arg.len() > 4096)
         {
-            return Err(Error::Tool("invalid verifier argument".into()));
+            return Err(Error::Tool(crate::tr!("storage.verifier_arg").into()));
         }
     }
     Ok(())
@@ -487,7 +472,7 @@ impl Decision {
         match text {
             "accepted" | "accept" => Ok(Self::Accepted),
             "rejected" | "reject" => Ok(Self::Rejected),
-            _ => Err(Error::Tool("评审结论只能是 accepted 或 rejected".into())),
+            _ => Err(Error::Tool(crate::tr!("storage.review").into())),
         }
     }
 }
@@ -535,22 +520,30 @@ impl Changeset {
 
     pub fn summary(&self) -> String {
         let checks = if self.checks.is_empty() {
-            "no checks".to_owned()
+            crate::tr!("storage.unchecked").to_owned()
         } else if self.checks_passed() {
-            "checks passed".to_owned()
+            crate::tr!("storage.passed").to_owned()
         } else {
-            "checks NOT passed".to_owned()
+            crate::tr!("storage.failed").to_owned()
         };
-        format!(
-            "{:<44} {:?}/{:?} {} bytes, {checks}{} - {}",
+        crate::trf!(
+            "storage.changes_summary",
             self.id,
-            self.kind,
-            self.review,
+            match self.kind {
+                Kind::Race => crate::tr!("storage.race_kind"),
+                Kind::Turn => crate::tr!("storage.turn_kind"),
+            },
+            match self.review {
+                Decision::Pending => crate::tr!("storage.pending_review"),
+                Decision::Accepted => crate::tr!("storage.accepted_review"),
+                Decision::Rejected => crate::tr!("storage.rejected_review"),
+                Decision::Applied => crate::tr!("storage.applied_review"),
+            },
             self.patch_bytes,
             self.not_applicable
                 .as_ref()
-                .map_or(String::new(), |reason| format!(
-                    ", not applicable: {reason}"
+                .map_or(String::new(), |reason| crate::trf!(
+                    "storage.not_applicable"
                 )),
             self.title
         )
@@ -560,10 +553,10 @@ impl Changeset {
         let path = self
             .patch_path
             .as_ref()
-            .ok_or_else(|| Error::Tool("这个变更集没有保存的补丁".into()))?;
+            .ok_or_else(|| Error::Tool(crate::tr!("storage.no_saved_patch").into()))?;
         let bytes = std::fs::read(path)?;
         if bytes.len() != self.patch_bytes || sha256_hex(&bytes) != self.patch_sha256 {
-            return Err(Error::Tool("保存的补丁大小或哈希不匹配".into()));
+            return Err(Error::Tool(crate::tr!("storage.patch_mismatch").into()));
         }
         Ok(bytes)
     }
@@ -572,27 +565,23 @@ impl Changeset {
     /// drift), last checks passed, patch size and hash. Returns the patch.
     pub async fn preflight(&self, project: &Path, cancel: &CancellationToken) -> Result<Vec<u8>> {
         if let Some(reason) = &self.not_applicable {
-            return Err(Error::Tool(format!("这个变更集不能应用：{reason}")));
+            return Err(Error::Tool(crate::trf!("storage.cannot_apply")));
         }
         match self.review {
-            Decision::Applied => return Err(Error::Tool("这个变更集已经应用过了".into())),
-            Decision::Rejected => return Err(Error::Tool("这个变更集已被拒绝".into())),
+            Decision::Applied => return Err(Error::Tool(crate::tr!("storage.applied").into())),
+            Decision::Rejected => return Err(Error::Tool(crate::tr!("storage.rejected").into())),
             _ => {}
         }
         let baseline = self
             .baseline
             .as_ref()
-            .ok_or_else(|| Error::Tool("这个变更集没有基线".into()))?;
+            .ok_or_else(|| Error::Tool(crate::tr!("storage.no_baseline").into()))?;
         let current = Baseline::capture(project, true, cancel).await?;
         if !current.same(baseline) {
-            return Err(Error::Tool(
-                "项目根目录、分支或基准提交与变更集的基线不一致；请切回原分支和提交，或改用 export 导出补丁".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.wrong_baseline").into()));
         }
         if !self.checks_passed() {
-            return Err(Error::Tool(
-                "最近一次记录的验证没有通过（或没有记录）；请先重新验证".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.reverify").into()));
         }
         self.load_patch()
     }
@@ -608,7 +597,7 @@ pub async fn project_lock(
         .join("changesets")
         .join(format!("{}.lock", project_key(project)));
     crate::persist::try_lock_async(&path, timeout, |_| {
-        Error::Tool("另一个应用操作正占用这个项目的锁；请稍后重试".into())
+        Error::Tool(crate::tr!("storage.applying").into())
     })
     .await
 }
@@ -622,20 +611,18 @@ pub fn new_outside_file(path: &Path, project: &Path) -> Result<PathBuf> {
     };
     let parent = absolute
         .parent()
-        .ok_or_else(|| Error::Tool("输出路径没有上级目录".into()))?
+        .ok_or_else(|| Error::Tool(crate::tr!("storage.missing_parent").into()))?
         .canonicalize()?;
     let target = parent.join(
         absolute
             .file_name()
-            .ok_or_else(|| Error::Tool("输出路径没有文件名".into()))?,
+            .ok_or_else(|| Error::Tool(crate::tr!("storage.missing_filename").into()))?,
     );
     if target.starts_with(project.canonicalize()?) {
-        return Err(Error::Tool(
-            "不能导出到项目目录内；请选择项目外的路径".into(),
-        ));
+        return Err(Error::Tool(crate::tr!("storage.export_outside").into()));
     }
     if std::fs::symlink_metadata(&target).is_ok() {
-        return Err(Error::Tool("输出文件已存在；请换一个文件名".into()));
+        return Err(Error::Tool(crate::tr!("storage.file_exists").into()));
     }
     Ok(target)
 }

@@ -102,7 +102,7 @@ pub fn top_level_servers(file: &serde_json::Value) -> Result<BTreeMap<String, Se
         return Ok(BTreeMap::new());
     };
     let servers: BTreeMap<String, GoServer> = serde_json::from_value(servers.clone())
-        .map_err(|err| Error::Tool(format!("mcp_servers 配置无效：{err}")))?;
+        .map_err(|err| Error::Tool(crate::trf!("storage.mcp_config")))?;
     let mut out = BTreeMap::new();
     for (name, server) in servers {
         let transport = match server
@@ -120,9 +120,7 @@ pub fn top_level_servers(file: &serde_json::Value) -> Result<BTreeMap<String, Se
                 McpTransport::Http
             }
             Some(other) => {
-                return Err(Error::Tool(format!(
-                    "mcp_servers.{name}：未知的 type {other:?}（可用 stdio、sse、http）"
-                )));
+                return Err(Error::Tool(crate::trf!("storage.mcp_type")));
             }
         };
         if server.env.len() > 64
@@ -130,7 +128,7 @@ pub fn top_level_servers(file: &serde_json::Value) -> Result<BTreeMap<String, Se
                 k.is_empty() || k.contains(['=', '\0']) || v.len() > 32 * 1024 || v.contains('\0')
             })
         {
-            return Err(Error::Tool(format!("mcp_servers.{name}：env 无效")));
+            return Err(Error::Tool(crate::trf!("storage.mcp_env")));
         }
         out.insert(
             name,
@@ -203,7 +201,7 @@ impl Manifest {
     pub fn load(path: &Path) -> Result<Self> {
         let manifest: Self = read_json(path)?;
         if manifest.version != 1 || !identifier(&manifest.name) {
-            return Err(Error::Tool("invalid plugin name/version".into()));
+            return Err(Error::Tool(crate::tr!("storage.plugin_invalid").into()));
         }
         Ok(manifest)
     }
@@ -282,7 +280,7 @@ impl Catalog {
         let manifest = Manifest::load(&path)?;
         let base = path
             .parent()
-            .ok_or_else(|| Error::Tool("plugin has no parent".into()))?;
+            .ok_or_else(|| Error::Tool(crate::tr!("storage.plugin_parent").into()))?;
         let mut catalog = Self {
             skills: Vec::new(),
             servers: Vec::new(),
@@ -304,9 +302,7 @@ impl Catalog {
             || catalog.hooks.len() > 64
             || catalog.skills.len() > 32
         {
-            return Err(Error::Tool(
-                "plugin resources escape directory or exceed catalog limits".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.plugin_resources").into()));
         }
         Ok(manifest)
     }
@@ -326,22 +322,22 @@ impl Catalog {
             .chain(registry.snapshot()?.installed.into_values())
             .collect::<Vec<_>>();
         if paths.len() > 32 {
-            return Err(Error::Tool("at most 32 plugins".into()));
+            return Err(Error::Tool(crate::tr!("storage.plugin_limit").into()));
         }
         for path in paths {
             let path = path.canonicalize()?;
             let manifest = Manifest::load(&path)?;
             let name = manifest.name;
             if catalog.plugins.insert(name.clone(), path.clone()).is_some() {
-                return Err(Error::Tool(format!("duplicate plugin {name}")));
+                return Err(Error::Tool(crate::trf!("storage.plugin_duplicate")));
             }
             let base = path
                 .parent()
-                .ok_or_else(|| Error::Tool("plugin has no parent".into()))?;
+                .ok_or_else(|| Error::Tool(crate::tr!("storage.plugin_parent").into()))?;
             for skill in &manifest.skills {
                 let root = base.join(skill).canonicalize()?;
                 if !root.starts_with(base) {
-                    return Err(Error::Tool("plugin skill escaped its directory".into()));
+                    return Err(Error::Tool(crate::tr!("storage.plugin_skill").into()));
                 }
             }
             catalog.append(
@@ -353,7 +349,7 @@ impl Catalog {
             )?;
         }
         if catalog.servers.len() > 16 || catalog.hooks.len() > 64 || catalog.skills.len() > 32 {
-            return Err(Error::Tool("extension catalog limits exceeded".into()));
+            return Err(Error::Tool(crate::tr!("storage.catalog_limit").into()));
         }
         Ok(catalog)
     }
@@ -368,7 +364,7 @@ impl Catalog {
         for root in skills {
             let root = base.join(root).canonicalize()?;
             if !root.is_dir() {
-                return Err(Error::Tool("skill root must be a directory".into()));
+                return Err(Error::Tool(crate::tr!("storage.skill_root").into()));
             }
             self.skills.push(Sourced {
                 id: String::new(),
@@ -397,13 +393,13 @@ impl Catalog {
                     .any(|s| s.is_empty() || s.contains(['=', '\0']))
                 || server.tools.len() > 256
             {
-                return Err(Error::Tool(format!("invalid MCP configuration: {name}")));
+                return Err(Error::Tool(crate::trf!("storage.mcp_invalid")));
             }
             let id = plugin
                 .as_ref()
                 .map_or(name.clone(), |p| format!("{p}/{name}"));
             if self.servers.iter().any(|s| s.id == id) {
-                return Err(Error::Tool(format!("duplicate MCP server {id}")));
+                return Err(Error::Tool(crate::trf!("storage.mcp_duplicate")));
             }
             self.servers.push(Sourced {
                 id,
@@ -421,13 +417,13 @@ impl Catalog {
                     .as_deref()
                     .is_some_and(|m| crate::extensions::hooks::matcher_regex(m).is_err())
             {
-                return Err(Error::Tool("invalid lifecycle hook configuration".into()));
+                return Err(Error::Tool(crate::tr!("storage.hook_invalid").into()));
             }
             let id = plugin
                 .as_ref()
                 .map_or(hook.name.clone(), |p| format!("{p}/{}", hook.name));
             if self.hooks.iter().any(|h| h.id == id) {
-                return Err(Error::Tool(format!("duplicate hook {id}")));
+                return Err(Error::Tool(crate::trf!("storage.hook_duplicate")));
             }
             self.hooks.push(Sourced {
                 id,

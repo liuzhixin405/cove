@@ -69,12 +69,12 @@ pub enum Action {
 impl Workflow {
     pub fn read(path: &Path) -> Result<Self> {
         if std::fs::metadata(path)?.len() > MAX_WORKFLOW {
-            return Err(Error::Tool("workflow exceeds 64 KiB".into()));
+            return Err(Error::Tool(crate::tr!("storage.workflow_size").into()));
         }
         let bytes = std::fs::read(path)?;
         let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
         let workflow: Self = serde_json::from_slice(bytes)
-            .map_err(|err| Error::Tool(format!("invalid workflow: {err}")))?;
+            .map_err(|err| Error::Tool(crate::trf!("storage.workflow_invalid")))?;
         workflow.validate()?;
         Ok(workflow)
     }
@@ -86,10 +86,10 @@ impl Workflow {
                 .is_some_and(|url| matches!(url.scheme(), "http" | "https"))
         };
         if !http(&self.url) {
-            return Err(Error::Tool("workflow url must be http(s)".into()));
+            return Err(Error::Tool(crate::tr!("storage.workflow_url").into()));
         }
         if self.steps.is_empty() || self.steps.len() > MAX_STEPS {
-            return Err(Error::Tool(format!("workflow needs 1..{MAX_STEPS} steps")));
+            return Err(Error::Tool(crate::trf!("storage.workflow_steps")));
         }
         if !self.steps.iter().any(|step| {
             matches!(
@@ -97,12 +97,10 @@ impl Workflow {
                 Action::AssertText | Action::AssertVisible | Action::AssertUrl
             )
         }) {
-            return Err(Error::Tool(
-                "workflow needs at least one explicit assertion".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.assertion").into()));
         }
         for (index, step) in self.steps.iter().enumerate() {
-            let fail = |what: &str| Err(Error::Tool(format!("step {}: {what}", index + 1)));
+            let fail = |what: &str| Err(Error::Tool(crate::trf!("storage.step", index + 1)));
             let selector = step
                 .selector
                 .as_deref()
@@ -110,26 +108,26 @@ impl Workflow {
             match step.action {
                 Action::Navigate | Action::AssertUrl => {
                     if !step.url.as_deref().is_some_and(http) {
-                        return fail("needs an http(s) url");
+                        return fail(crate::tr!("storage.step_url"));
                     }
                 }
                 Action::Click | Action::AssertVisible if !selector => {
-                    return fail("needs a selector");
+                    return fail(crate::tr!("storage.selector"));
                 }
                 Action::Fill => {
                     if !selector {
-                        return fail("needs a selector");
+                        return fail(crate::tr!("storage.selector"));
                     }
                     match (&step.text, &step.fixture) {
                         (Some(_), None) => {}
                         (None, Some(name)) if self.fixtures.contains_key(name) => {}
-                        _ => return fail("needs text or a known fixture"),
+                        _ => return fail(crate::tr!("storage.fixture")),
                     }
                 }
                 Action::AssertText
                     if !selector || step.text.as_deref().is_none_or(str::is_empty) =>
                 {
-                    return fail("needs a selector and text");
+                    return fail(crate::tr!("storage.selector_text"));
                 }
                 _ => {}
             }
@@ -141,7 +139,9 @@ impl Workflow {
                 .step_timeout_ms
                 .is_some_and(|ms| !(100..=60_000).contains(&ms))
         {
-            return Err(Error::Tool("timeouts out of range".into()));
+            return Err(Error::Tool(
+                crate::tr!("storage.workflow_timeout_range").into(),
+            ));
         }
         Ok(())
     }
@@ -153,6 +153,16 @@ pub enum Status {
     Pass,
     Fail,
     Unverified,
+}
+
+impl Status {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Pass => crate::tr!("storage.browser_pass"),
+            Self::Fail => crate::tr!("storage.browser_fail"),
+            Self::Unverified => crate::tr!("storage.unverified"),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -220,9 +230,9 @@ async fn step(
 ) -> std::result::Result<(), (Status, String)> {
     let unverified = |err: Error| match err {
         Error::Approval(reason) | Error::Denied(reason) | Error::Unattended(reason) => {
-            (Status::Unverified, format!("safety: {reason}"))
+            (Status::Unverified, crate::trf!("storage.browser_safety"))
         }
-        Error::Cancelled => (Status::Unverified, "cancelled".into()),
+        Error::Cancelled => (Status::Unverified, crate::tr!("storage.cancelled").into()),
         other => (Status::Unverified, other.to_string()),
     };
     let selector = step.selector.as_deref().map(literal).unwrap_or_default();
@@ -242,7 +252,10 @@ async fn step(
                     return Ok(value);
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    return Err((Status::Fail, "element not found in time".to_owned()));
+                    return Err((
+                        Status::Fail,
+                        crate::tr!("storage.element_timeout").to_owned(),
+                    ));
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -280,10 +293,7 @@ async fn step(
             ))
             .await?;
             if result == json!("password") {
-                return Err((
-                    Status::Unverified,
-                    "password fields are not filled by verification workflows".into(),
-                ));
+                return Err((Status::Unverified, crate::tr!("storage.password").into()));
             }
             Ok(())
         }
@@ -297,7 +307,7 @@ async fn step(
             if visible == json!(true) {
                 Ok(())
             } else {
-                Err((Status::Fail, "element is not visible".into()))
+                Err((Status::Fail, crate::tr!("storage.element_hidden").into()))
             }
         }
         Action::AssertText => {
@@ -313,7 +323,7 @@ async fn step(
                     return Ok(());
                 }
                 if tokio::time::Instant::now() >= deadline {
-                    return Err((Status::Fail, "expected text not present".into()));
+                    return Err((Status::Fail, crate::tr!("storage.missing_text").into()));
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -326,10 +336,7 @@ async fn step(
             if same(actual, expected) {
                 Ok(())
             } else {
-                Err((
-                    Status::Fail,
-                    "location does not match the expected URL".into(),
-                ))
+                Err((Status::Fail, crate::tr!("storage.location").into()))
             }
         }
     }
@@ -371,7 +378,7 @@ async fn viewport(
     };
     for (index, current) in std::iter::once(&start).chain(&workflow.steps).enumerate() {
         let outcome = tokio::select! {
-            _ = cancel.cancelled() => Err((Status::Unverified, "cancelled".to_owned())),
+            _ = cancel.cancelled() => Err((Status::Unverified, crate::tr!("storage.cancelled").to_owned())),
             outcome = step(&page, workflow, current, timeout) => outcome,
         };
         let status = match &outcome {
@@ -393,9 +400,9 @@ async fn viewport(
     if report.status == Status::Pass && report.blocked_requests > 0 {
         report.status = Status::Unverified;
         report.reason = Some(if browser.guard.network_failed() {
-            "network_unavailable: a subresource host did not resolve".into()
+            crate::tr!("storage.network_unavailable").into()
         } else {
-            "the request guard refused page requests".into()
+            crate::tr!("storage.request_guard").into()
         });
     }
     if !cancel.is_cancelled()
@@ -464,10 +471,7 @@ pub async fn run(
     };
     if let Some(workflow) = workflow {
         match browser::detect(browser_path) {
-            None => {
-                report.reason =
-                    Some("no Chrome/Edge found (set browser_path or COVE_BROWSER)".into())
-            }
+            None => report.reason = Some(crate::tr!("storage.browser_missing").into()),
             Some(executable) => {
                 let total = Duration::from_millis(workflow.timeout_ms.unwrap_or(120_000));
                 let run = async {
@@ -492,7 +496,7 @@ pub async fn run(
                         report.viewports = viewports;
                     }
                     Ok(Err(err)) => report.reason = Some(err.to_string()),
-                    Err(_) => report.reason = Some("workflow timeout".into()),
+                    Err(_) => report.reason = Some(crate::tr!("storage.workflow_timeout").into()),
                 }
             }
         }
@@ -516,10 +520,10 @@ pub fn list(data_dir: &Path, project: &Path) -> Vec<Report> {
 }
 
 pub fn render(report: &Report) -> String {
-    let mut text = format!(
-        "browser verification {} {:?}{} in {:.1}s\n",
+    let mut text = crate::trf!(
+        "storage.browser_verification",
         report.id,
-        report.status,
+        report.status.label(),
         report
             .reason
             .as_ref()
@@ -527,12 +531,12 @@ pub fn render(report: &Report) -> String {
         report.duration_ms as f64 / 1000.0
     );
     for viewport in &report.viewports {
-        text.push_str(&format!(
-            "  {} {}x{}: {:?}{} steps={} blocked={}{}\n",
+        text.push_str(&crate::trf!(
+            "storage.viewport",
             viewport.name,
             viewport.width,
             viewport.height,
-            viewport.status,
+            viewport.status.label(),
             viewport
                 .reason
                 .as_ref()
@@ -542,9 +546,11 @@ pub fn render(report: &Report) -> String {
             viewport
                 .artifact
                 .as_ref()
-                .map_or(String::new(), |a| format!(
-                    " evidence={} {}x{}",
-                    a.name, a.width, a.height
+                .map_or(String::new(), |a| crate::trf!(
+                    "storage.evidence",
+                    a.name,
+                    a.width,
+                    a.height
                 ))
         ));
     }

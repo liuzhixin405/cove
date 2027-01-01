@@ -370,7 +370,7 @@ impl Authorizer for RemoteAuthorizer {
                         Some(true) => Ok(()),
                         _ => {
                             self.inner.note_refusal();
-                            Err(Error::Approval(format!("{summary}（远程审批被拒绝或已过期）")))
+                            Err(Error::Approval(crate::trf!("storage.remote_expired")))
                         }
                     },
                 }
@@ -390,8 +390,8 @@ impl Authorizer for RemoteAuthorizer {
                                 self.inner.note_refusal();
                                 Err(Error::Denied(summary.clone()))
                             };
-                            let action = if approved { "已批准" } else { "已拒绝" };
-                            self.progress.warn(format!("[远程] {action}：{summary}")).await.and(decision)
+                            let action = if approved { crate::tr!("storage.approved") } else { crate::tr!("storage.denied") };
+                            self.progress.warn(crate::trf!("storage.remote")).await.and(decision)
                         }
                         // Expired or withdrawn: keep waiting for the local answer.
                         None => local.await,
@@ -509,18 +509,14 @@ fn validate_bind(options: &Options) -> Result<(SocketAddr, bool)> {
         _ => return Err(Error::Tool("--tls-cert and --tls-key go together".into())),
     };
     if ip.is_unspecified() {
-        return Err(Error::Tool("wildcard binds are refused".into()));
+        return Err(Error::Tool(crate::tr!("storage.wildcard").into()));
     }
     if !ip.is_loopback() {
         if !(private && options.allow_lan) {
-            return Err(Error::Tool(
-                "only loopback, or a private LAN address with --allow-lan, may be bound".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.loopback").into()));
         }
         if !tls {
-            return Err(Error::Tool(
-                "a LAN bind requires --tls-cert and --tls-key".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("storage.lan_tls").into()));
         }
     }
     Ok((address, tls))
@@ -531,17 +527,17 @@ fn tls_acceptor(cert: &Path, key: &Path) -> Result<tokio_rustls::TlsAcceptor> {
     use tokio_rustls::rustls;
     let certs = CertificateDer::pem_file_iter(cert)
         .and_then(|iter| iter.collect::<std::result::Result<Vec<_>, _>>())
-        .map_err(|_| Error::Tool("cannot read the TLS certificate".into()))?;
+        .map_err(|_| Error::Tool(crate::tr!("storage.tls_cert").into()))?;
     let key = PrivateKeyDer::from_pem_file(key)
-        .map_err(|_| Error::Tool("cannot read the TLS key".into()))?;
+        .map_err(|_| Error::Tool(crate::tr!("storage.tls_key").into()))?;
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .map_err(|err| Error::Tool(format!("TLS setup failed: {err}")))?
+    .map_err(|err| Error::Tool(crate::trf!("storage.tls_setup")))?
     .with_no_client_auth()
     .with_single_cert(certs, key)
-    .map_err(|err| Error::Tool(format!("TLS certificate rejected: {err}")))?;
+    .map_err(|err| Error::Tool(crate::trf!("storage.tls_rejected")))?;
     Ok(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }
 

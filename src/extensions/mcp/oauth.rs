@@ -84,9 +84,7 @@ fn now() -> u64 {
 }
 
 fn failed(what: &str, err: impl std::fmt::Display) -> Error {
-    Error::Tool(format!(
-        "MCP 登录失败（{what}）：{err}；检查网络或服务器设置后，可再次运行 /config mcp login <名称>"
-    ))
+    Error::Tool(crate::trf!("storage.oauth_error"))
 }
 
 /// URL-safe base64 without padding (PKCE, state).
@@ -229,16 +227,16 @@ impl OAuth {
             .form(form)
             .send()
             .await
-            .map_err(|err| failed("token request", err))?;
+            .map_err(|err| failed(crate::tr!("storage.token_request"), err))?;
         let status = response.status();
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
             return Err(failed(
-                "token request",
+                crate::tr!("storage.token_request"),
                 format!("HTTP {status}: {}", crate::text::clip_chars(&text, 300)),
             ));
         }
-        serde_json::from_str(&text).map_err(|err| failed("token response", err))
+        serde_json::from_str(&text).map_err(|err| failed(crate::tr!("storage.token_response"), err))
     }
 
     async fn json<T: serde::de::DeserializeOwned>(&self, url: &str) -> Option<T> {
@@ -265,7 +263,7 @@ impl OAuth {
             )
             .send()
             .await
-            .map_err(|err| failed("contacting the server", err))?;
+            .map_err(|err| failed(crate::tr!("storage.contact"), err))?;
         let (metadata_url, scope) = probe
             .headers()
             .get(reqwest::header::WWW_AUTHENTICATE)
@@ -286,7 +284,8 @@ impl OAuth {
             .as_ref()
             .and_then(|meta| meta.authorization_servers.first().cloned())
             .unwrap_or_else(|| server.origin().ascii_serialization());
-        let issuer = Url::parse(&issuer).map_err(|err| failed("authorization server", err))?;
+        let issuer =
+            Url::parse(&issuer).map_err(|err| failed(crate::tr!("storage.auth_server"), err))?;
         let mut candidates = well_known(&issuer, "oauth-authorization-server");
         candidates.extend(well_known(&issuer, "openid-configuration"));
         let mut metadata = None;
@@ -298,8 +297,8 @@ impl OAuth {
         }
         let metadata = metadata.ok_or_else(|| {
             failed(
-                "discovery",
-                format!("no authorization server metadata at {issuer}"),
+                crate::tr!("storage.discovery"),
+                crate::trf!("storage.metadata"),
             )
         })?;
         let scope = scope.or_else(|| {
@@ -316,7 +315,8 @@ impl OAuth {
 
     /// Signs in to `server` through the browser; `say` reports progress.
     pub async fn login(&self, server: &str, say: &(dyn Fn(&str) + Sync)) -> Result<()> {
-        let url = Url::parse(server).map_err(|err| failed("server URL", err))?;
+        let url =
+            Url::parse(server).map_err(|err| failed(crate::tr!("storage.server_url"), err))?;
         let (resource, metadata, scope) = self.discover(&url).await?;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let redirect = format!(
@@ -325,8 +325,8 @@ impl OAuth {
         );
         let registration = metadata.registration_endpoint.as_deref().ok_or_else(|| {
             failed(
-                "registration",
-                "服务器不支持动态客户端注册（dynamic client registration），无法自动登录；请联系服务器提供方，或改用该服务器的本地（stdio）版本",
+                crate::tr!("storage.registration"),
+                crate::tr!("storage.oauth_registration"),
             )
         })?;
         let registered: Value = self
@@ -341,20 +341,25 @@ impl OAuth {
             }))
             .send()
             .await
-            .map_err(|err| failed("registration", err))?
+            .map_err(|err| failed(crate::tr!("storage.registration"), err))?
             .json()
             .await
-            .map_err(|err| failed("registration response", err))?;
+            .map_err(|err| failed(crate::tr!("storage.registration_response"), err))?;
         let client_id = registered["client_id"]
             .as_str()
-            .ok_or_else(|| failed("registration", "no client_id in the response"))?
+            .ok_or_else(|| {
+                failed(
+                    crate::tr!("storage.registration"),
+                    crate::tr!("storage.client_id"),
+                )
+            })?
             .to_owned();
         let client_secret = registered["client_secret"].as_str().map(str::to_owned);
         let verifier = random();
         let challenge = encode(&Sha256::digest(verifier.as_bytes()));
         let state = random();
         let mut authorize = Url::parse(&metadata.authorization_endpoint)
-            .map_err(|err| failed("authorization endpoint", err))?;
+            .map_err(|err| failed(crate::tr!("storage.auth_endpoint"), err))?;
         {
             let mut query = authorize.query_pairs_mut();
             query
@@ -369,15 +374,18 @@ impl OAuth {
                 query.append_pair("scope", scope);
             }
         }
-        say(&format!(
-            "正在打开浏览器登录。如果没有自动打开，请访问：\n{authorize}\n"
-        ));
+        say(&crate::trf!("storage.oauth_browser"));
         if self.browser {
             open_browser(authorize.as_str());
         }
         let code = tokio::time::timeout(LOGIN_TIMEOUT, callback(&listener, &state))
             .await
-            .map_err(|_| failed("sign-in", "5 分钟内没有收到浏览器的回应"))??;
+            .map_err(|_| {
+                failed(
+                    crate::tr!("storage.sign_in"),
+                    crate::tr!("storage.oauth_timeout"),
+                )
+            })??;
         let mut form = vec![
             ("grant_type", "authorization_code".to_owned()),
             ("code", code),
@@ -424,15 +432,11 @@ async fn callback(listener: &tokio::net::TcpListener, state: &str) -> Result<Str
         }
         let pairs: HashMap<String, String> = url.query_pairs().into_owned().collect();
         let (status, body, outcome) = if pairs.get("state").map(String::as_str) != Some(state) {
-            (
-                "400 Bad Request",
-                "登录状态不匹配；请回到 cove 重试。",
-                None,
-            )
+            ("400 Bad Request", crate::tr!("storage.oauth_state"), None)
         } else if let Some(code) = pairs.get("code") {
             (
                 "200 OK",
-                "登录成功。可以关闭此页面并回到 cove。",
+                crate::tr!("storage.oauth_success"),
                 Some(Ok(code.clone())),
             )
         } else {
@@ -440,11 +444,11 @@ async fn callback(listener: &tokio::net::TcpListener, state: &str) -> Result<Str
                 .get("error_description")
                 .or(pairs.get("error"))
                 .cloned()
-                .unwrap_or_else(|| "no code returned".into());
+                .unwrap_or_else(|| crate::tr!("storage.oauth_no_code").into());
             (
                 "400 Bad Request",
-                "登录失败；原因请查看 cove。",
-                Some(Err(failed("authorization", error))),
+                crate::tr!("storage.oauth_failed"),
+                Some(Err(failed(crate::tr!("storage.authorization"), error))),
             )
         };
         let page = format!("<!doctype html><meta charset=utf-8><title>cove</title><p>{body}</p>");

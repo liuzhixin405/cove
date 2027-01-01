@@ -985,7 +985,7 @@ async fn an_mcp_call_the_server_refused_or_that_timed_out_does_not_end_the_task(
     // A timeout goes to the model, which is told to check before trying again.
     match mcp.execute(call("slow"), CancellationToken::new()).await {
         Err(cove::domain::Error::Tool(message)) => {
-            assert!(message.contains("远端可能已经执行"), "{message}");
+            assert!(message.contains("may have run remotely"), "{message}");
         }
         other => panic!("{other:?}"),
     }

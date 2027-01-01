@@ -116,7 +116,7 @@ fn mentions(body: &Value, needle: &str) -> bool {
 }
 
 fn cli(root: &Path, data: &Path, url: &str) -> Command {
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -868,8 +868,8 @@ async fn browser_verification_passes_locally_only_with_explicit_permission() {
     let (ok, stdout, stderr) = run(refused).await;
     assert!(ok, "{stderr}");
     // Without --allow-local a loopback page is never verified (or there is no browser).
-    assert!(stdout.contains("Unverified"), "{stdout}");
-    let has_browser = !stdout.contains("no Chrome/Edge found");
+    assert!(stdout.contains("未验证"), "{stdout}");
+    let has_browser = !stdout.contains("未找到 Chrome/Edge");
     let mut allowed = cli(root.path(), data.path(), &url);
     allowed.args([
         "-p",
@@ -881,9 +881,9 @@ async fn browser_verification_passes_locally_only_with_explicit_permission() {
     let (ok, stdout, stderr) = run(allowed).await;
     assert!(ok, "{stderr}");
     if has_browser {
-        assert!(stdout.contains("Pass in"), "{stdout}{stderr}");
+        assert!(stdout.contains("通过，用时"), "{stdout}{stderr}");
         assert!(
-            stdout.contains("desktop 1280x800: Pass") && stdout.contains("mobile 390x844: Pass"),
+            stdout.contains("desktop 1280x800：通过") && stdout.contains("mobile 390x844：通过"),
             "{stdout}"
         );
         let report = stdout
@@ -897,7 +897,7 @@ async fn browser_verification_passes_locally_only_with_explicit_permission() {
         );
         assert!(Path::new(report).with_file_name("desktop.png").exists());
     } else {
-        assert!(stdout.contains("Unverified"), "{stdout}");
+        assert!(stdout.contains("未验证"), "{stdout}");
     }
 }
 

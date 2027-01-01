@@ -198,12 +198,16 @@ pub fn load_hooks_json(data_dir: &Path) -> Result<(Vec<Sourced<HookConfig>>, Vec
         #[serde(default)]
         hooks: std::collections::BTreeMap<String, Vec<Value>>,
     }
-    let file: File = serde_json::from_str(data.trim_start_matches('\u{feff}'))
-        .map_err(|err| Error::Tool(format!("parse {}: {err}", crate::paths::display(&path))))?;
+    let file: File = serde_json::from_str(data.trim_start_matches('\u{feff}')).map_err(|err| {
+        Error::Tool(crate::trf!(
+            "storage.hook_parse",
+            crate::paths::display(&path)
+        ))
+    })?;
     let (mut hooks, mut warnings) = (Vec::new(), Vec::new());
     for (event_name, entries) in file.hooks {
         let Some(event) = json_event(&event_name) else {
-            warnings.push(format!("hooks.json：未知的 hook 事件 {event_name:?}"));
+            warnings.push(crate::trf!("storage.hook_unknown"));
             continue;
         };
         for (index, entry) in entries.into_iter().enumerate() {
@@ -216,11 +220,11 @@ pub fn load_hooks_json(data_dir: &Path) -> Result<(Vec<Sourced<HookConfig>>, Vec
                 }
             };
             if hook.command.trim().is_empty() || hook.command.len() > 64 * 1024 {
-                warnings.push(format!("{id}：命令为空或过长"));
+                warnings.push(crate::trf!("storage.hook_command"));
                 continue;
             }
             if let Err(err) = matcher_regex(&hook.matcher) {
-                warnings.push(format!("{id}：matcher 无效：{err}"));
+                warnings.push(crate::trf!("storage.hook_matcher"));
                 continue;
             }
             hooks.push(Sourced {
@@ -284,6 +288,7 @@ fn bounded_input(mut input: Value) -> String {
 enum ClaudeResult {
     Done(String),
     Block(String),
+    Ignored(String),
 }
 
 /// `{"continue": false, "message"}` (any key case) or `{"decision": "block", "reason"}`
@@ -333,7 +338,7 @@ impl Hooks {
             Ok(if event == HookEvent::BeforeTool {
                 ClaudeResult::Block(format!("{reason}; the tool call was not run"))
             } else {
-                ClaudeResult::Done(format!("failed (ignored): {reason}"))
+                ClaudeResult::Ignored(crate::trf!("storage.hook_ignored"))
             })
         };
         if !self.trusted {
@@ -390,15 +395,15 @@ impl Hooks {
                 if let Ok(output) = &result
                     && output.code != Some(0)
                 {
-                    let _ = progress.diagnostic(&format!(
-                        "[hook {id}] 异步 hook 退出码={:?}：{}",
+                    let _ = progress.diagnostic(&crate::trf!(
+                        "storage.hook_async",
                         output.code,
                         output.stderr.trim()
                     ));
                 }
             });
             return Ok(ClaudeResult::Done(
-                "started asynchronously; cannot block".into(),
+                crate::tr!("storage.hook_started").into(),
             ));
         }
         let output = match process::shell_configured(
@@ -423,9 +428,7 @@ impl Hooks {
         match output.code {
             Some(0) => Ok(match interpret(&output.stdout) {
                 ClaudeResult::Block(reason) if event != HookEvent::BeforeTool => {
-                    ClaudeResult::Done(format!(
-                        "asked to stop (only PreToolUse can block): {reason}"
-                    ))
+                    ClaudeResult::Done(crate::trf!("storage.hook_requested_stop"))
                 }
                 result => result,
             }),
@@ -433,9 +436,9 @@ impl Hooks {
                 let reason = Some(output.stderr.trim().to_owned())
                     .filter(|r| !r.is_empty())
                     .or_else(|| match interpret(&output.stdout) {
-                        ClaudeResult::Block(r) | ClaudeResult::Done(r) => {
-                            Some(r).filter(|r| !r.is_empty())
-                        }
+                        ClaudeResult::Block(r)
+                        | ClaudeResult::Done(r)
+                        | ClaudeResult::Ignored(r) => Some(r).filter(|r| !r.is_empty()),
                     })
                     .unwrap_or_else(|| "hook refused this operation with exit code 2".into());
                 Ok(ClaudeResult::Block(reason))
@@ -516,9 +519,7 @@ impl Lifecycle for Hooks {
                                 })
                             })
                     }) else {
-                        return Err(Error::Session(
-                            "未确认的 hook 执行太多；请用 /config hooks 查看，并用 /config hooks resolve <run-id> 确认".into(),
-                        ));
+                        return Err(Error::Session(crate::tr!("storage.hook_pending").into()));
                     };
                     session.hook_runs.remove(index);
                 }
@@ -539,10 +540,10 @@ impl Lifecycle for Hooks {
                         .await;
                     let run = &mut session.hook_runs[index];
                     match &result {
-                        Ok(ClaudeResult::Done(message)) => {
+                        Ok(ClaudeResult::Done(message) | ClaudeResult::Ignored(message)) => {
                             run.state = HookState::Completed;
                             run.outcome = bounded(message.clone());
-                            if message.starts_with("failed (ignored)") {
+                            if matches!(&result, Ok(ClaudeResult::Ignored(_))) {
                                 self.progress
                                     .warn(format!("[hook {}] {message}", config.id))
                                     .await?;
@@ -550,7 +551,7 @@ impl Lifecycle for Hooks {
                         }
                         Ok(ClaudeResult::Block(reason)) => {
                             run.state = HookState::Completed;
-                            run.outcome = bounded(format!("blocked: {reason}"));
+                            run.outcome = bounded(crate::trf!("storage.hook_blocked"));
                             run.blocked =
                                 Some(bounded(format!("Blocked by hook {}: {reason}", config.id)));
                         }
@@ -569,21 +570,38 @@ impl Lifecycle for Hooks {
                     continue;
                 }
                 let result = async {
-                    if !self.trusted { return Err(Error::Approval("hook 需要 --trust-extensions（或先用 /config trust 信任此项目并重启）".into())); }
+                    if !self.trusted {
+                        return Err(Error::Approval(crate::tr!("storage.hook_trust").into()));
+                    }
                     self.authorizer.authorize(Effect::Process(format!("hook {}: {}",config.id,config.value.command)),cancel.clone()).await?;
                     if session.current_checkpoint.is_some() { self.workspace.note_shell()?; }
                     let input = serde_json::to_string(&json!({"version":1,"event":event,"session_id":session.id,
                         "request":session.current_request,"detail":detail}))?;
-                    if input.len() > 64 * 1024 { return Err(Error::Tool("hook input exceeds 64 KiB".into())); }
+                    if input.len() > 64 * 1024 {
+                        return Err(Error::Tool(crate::tr!("storage.hook_input").into()));
+                    }
                     let output = process::shell_configured(&self.root, &config.value.command,
                         Duration::from_secs(config.value.timeout_seconds), cancel.clone(), Some(&input)).await?;
                     if output.code != Some(0) || output.timed_out || output.truncated || output.encoding_warning {
-                        return Err(Error::Tool(format!("hook {} failed: exit={:?}, timeout={}, truncated={}, encoding_warning={}, stderr={}",
-                            config.id,output.code,output.timed_out,output.truncated,output.encoding_warning,output.stderr)));
+                        return Err(Error::Tool(crate::trf!(
+                            "storage.hook_failed",
+                            config.id,
+                            output.code,
+                            output.timed_out,
+                            output.truncated,
+                            output.encoding_warning,
+                            output.stderr
+                        )));
                     }
                     if output.stdout.trim().is_empty() { return Ok(String::new()); }
                     let result: HookOutput = serde_json::from_str(output.stdout.trim())?;
-                    if matches!(result.decision, Decision::Deny) { return Err(Error::Approval(format!("hook {} denied: {}",config.id,result.message))); }
+                    if matches!(result.decision, Decision::Deny) {
+                        return Err(Error::Approval(crate::trf!(
+                            "storage.hook_denied",
+                            config.id,
+                            result.message
+                        )));
+                    }
                     Ok(result.message)
                 }.await;
                 match &result {
@@ -597,13 +615,19 @@ impl Lifecycle for Hooks {
                     }
                 }
                 persistence.save(session).map_err(|save| {
-                    Error::Uncertain(format!(
-                        "hook {} 结果 {:?}；保存失败：{save}",
+                    Error::Uncertain(crate::trf!(
+                        "storage.hook_save",
                         config.id,
                         result.as_ref().err()
                     ))
                 })?;
-                result.map_err(|err| Error::Uncertain(format!("hook {} 已停止；请检查其效果，再用 /config hooks resolve {} 确认后继续：{err}",config.id,session.hook_runs[index].id)))?;
+                result.map_err(|err| {
+                    Error::Uncertain(crate::trf!(
+                        "storage.hook_stop",
+                        config.id,
+                        session.hook_runs[index].id
+                    ))
+                })?;
             }
             Ok(())
         })

@@ -72,20 +72,20 @@ pub struct Lane {
 pub fn lanes(request: &str, main: &str, fast: Option<&str>) -> [Lane; 2] {
     let a = Lane {
         id: "a",
-        label: "主模型",
+        label: crate::tr!("storage.main"),
         model: main.to_owned(),
         prompt: request.to_owned(),
     };
     let b = match fast.filter(|fast| !fast.is_empty() && *fast != main) {
         Some(fast) => Lane {
             id: "b",
-            label: "快速模型",
+            label: crate::tr!("storage.fast"),
             model: fast.to_owned(),
             prompt: request.to_owned(),
         },
         None => Lane {
             id: "b",
-            label: "主模型·换思路",
+            label: crate::tr!("storage.alternative"),
             model: main.to_owned(),
             prompt: format!("{request}{OTHER_APPROACH}"),
         },
@@ -187,7 +187,7 @@ fn valid_run(id: &str) -> bool {
 
 pub fn load(data_dir: &Path, id: &str) -> Result<Report> {
     if !valid_run(id) {
-        return Err(Error::Tool("invalid race run ID".into()));
+        return Err(Error::Tool(crate::tr!("storage.race_id").into()));
     }
     let mut report: Report = read_json(&directory(data_dir).join(id).join("report.json"))?;
     if report.status == Status::Running {
@@ -237,19 +237,19 @@ pub fn changesets(data_dir: &Path, project: &Path) -> Result<Vec<Changeset>> {
                     .unwrap_or_default()
             };
             let not_applicable = if candidate.patch_bytes == 0 {
-                Some("candidate produced no patch".to_owned())
+                Some(crate::tr!("storage.candidate_empty").to_owned())
             } else if !candidate.correct {
-                Some("候选方案没有通过共享验证".to_owned())
+                Some(crate::tr!("storage.candidate_failed").to_owned())
             } else if report.selected.is_some() && review != Decision::Applied {
-                Some("another candidate of this run was applied".to_owned())
+                Some(crate::tr!("storage.other_applied").to_owned())
             } else {
                 None
             };
             sets.push(Changeset {
                 id,
                 kind: Kind::Race,
-                title: format!(
-                    "{} {}：{}",
+                title: crate::trf!(
+                    "storage.race_title",
                     candidate.label,
                     candidate.model,
                     crate::text::short(&report.request, 60)
@@ -275,7 +275,7 @@ pub fn changesets(data_dir: &Path, project: &Path) -> Result<Vec<Changeset>> {
 pub fn record(data_dir: &Path, run: &str, candidate: &str, decision: Decision) -> Result<()> {
     let mut report = load(data_dir, run)?;
     if !report.candidates.iter().any(|c| c.id == candidate) {
-        return Err(Error::Tool("unknown race candidate".into()));
+        return Err(Error::Tool(crate::tr!("storage.candidate_unknown").into()));
     }
     if decision == Decision::Applied {
         report.selected = Some(candidate.into());
@@ -396,14 +396,14 @@ async fn candidate(
                 summary: crate::text::short(&outcome.output, 300),
             });
             if timed_out {
-                result.error = Some("generation timed out".into());
+                result.error = Some(crate::tr!("storage.generation_timeout").into());
             } else if let Some(detail) = outcome.exit.detail() {
                 result.error = Some(crate::text::short(detail, 300));
             }
             !timed_out && matches!(outcome.exit, Exit::Completed | Exit::Unverified)
         }
         Err(err) => {
-            result.error = Some(format!("lane not started: {err}"));
+            result.error = Some(crate::trf!("storage.lane_start"));
             false
         }
     };
@@ -422,19 +422,19 @@ async fn candidate(
                         result.patch_bytes = patch.len();
                         (result.files, result.added, result.removed) = diff_stat(&patch);
                     }
-                    Err(err) => result.error = Some(format!("cannot store patch: {err}")),
+                    Err(err) => result.error = Some(crate::trf!("storage.store_patch")),
                 }
             }
-            Ok(_) => result.error = Some("no changes".into()),
+            Ok(_) => result.error = Some(crate::tr!("storage.race_unchanged").into()),
             Err(err) => {
                 result.correct = false;
-                result.error = Some(format!("patch capture failed: {err}"));
+                result.error = Some(crate::trf!("storage.patch_failed"));
             }
         }
     } else if generated {
         result.error = Some("cancelled".into());
     } else if result.error.is_none() {
-        result.error = Some("generation did not complete".into());
+        result.error = Some(crate::tr!("storage.generation_incomplete").into());
     }
     result.cleanup = baseline.remove_worktree(&tree).await;
     result
@@ -454,14 +454,12 @@ pub async fn run(
     cancel: &CancellationToken,
 ) -> Result<Report> {
     if request.trim().is_empty() {
-        return Err(Error::Tool("用法：/race <需求>".into()));
+        return Err(Error::Tool(crate::tr!("storage.race_usage").into()));
     }
     changes::validate_argvs(&verify)?;
     let baseline = Baseline::capture(project, true, cancel).await?;
     if baseline.branch.is_empty() {
-        return Err(Error::Tool(
-            "race 需要目标分支，不能在 detached HEAD 上运行；请先 git switch 到一个分支".into(),
-        ));
+        return Err(Error::Tool(crate::tr!("storage.race_branch").into()));
     }
     let started = std::time::Instant::now();
     let deadline = tokio::time::Instant::now() + timeout;
@@ -517,33 +515,33 @@ pub fn latest(data_dir: &Path, project: &Path) -> Result<Option<Report>> {
 
 pub fn render(report: &Report) -> String {
     let status = match report.status {
-        Status::Running => "进行中",
-        Status::Completed => "已完成",
-        Status::Timeout => "超时",
-        Status::Cancelled => "已取消",
+        Status::Running => crate::tr!("storage.running"),
+        Status::Completed => crate::tr!("storage.completed"),
+        Status::Timeout => crate::tr!("storage.timeout"),
+        Status::Cancelled => crate::tr!("storage.cancelled"),
     };
-    let mut text = format!(
-        "竞速 {}（{status}，{:.0} 秒）：{}\n",
+    let mut text = crate::trf!(
+        "storage.race",
         &report.id[..report.id.len().min(8)],
         report.duration_ms as f64 / 1000.0,
         crate::text::short(&report.request, 80)
     );
     let verify = if report.verify.is_empty() {
-        "未验证（推断不出验证命令；可配置 done_verify_commands）".to_owned()
+        crate::tr!("storage.no_verify").to_owned()
     } else {
         report
             .verify
             .iter()
             .map(|argv| argv.join(" "))
             .collect::<Vec<_>>()
-            .join("；")
+            .join(crate::tr!("storage.separator"))
     };
-    text.push_str(&format!("  验证：{verify}\n"));
+    text.push_str(&crate::trf!("storage.verification"));
     for candidate in &report.candidates {
         let checks = if candidate.checks.is_empty() {
-            "未验证".to_owned()
+            crate::tr!("storage.unverified").to_owned()
         } else if candidate.correct {
-            "验证 ✓".to_owned()
+            crate::tr!("storage.verified").to_owned()
         } else {
             let failed: Vec<String> = candidate
                 .checks
@@ -551,18 +549,23 @@ pub fn render(report: &Report) -> String {
                 .filter(|check| check.status != CheckStatus::Passed)
                 .map(|check| check.argv.join(" "))
                 .collect();
-            format!("验证 ✗ {}", failed.join("；"))
+            crate::trf!(
+                "storage.verify_failed",
+                failed.join(crate::tr!("storage.separator"))
+            )
         };
         let generation = candidate.generation.as_ref();
         let cost = generation
             .and_then(|g| g.cost_usd)
-            .map_or("费用未知".into(), crate::text::usd);
+            .map_or(crate::tr!("storage.unknown_cost").into(), crate::text::usd);
         let change = if candidate.patch_bytes == 0 {
-            "无改动".to_owned()
+            crate::tr!("storage.race_unchanged").to_owned()
         } else {
-            format!(
-                "改动 {} 个文件 +{} -{}",
-                candidate.files, candidate.added, candidate.removed
+            crate::trf!(
+                "storage.changed",
+                candidate.files,
+                candidate.added,
+                candidate.removed
             )
         };
         text.push_str(&format!(
@@ -574,7 +577,7 @@ pub fn render(report: &Report) -> String {
                 .error
                 .as_ref()
                 .filter(|_| candidate.patch_bytes == 0 || !candidate.correct)
-                .map_or(String::new(), |err| format!("（{err}）"))
+                .map_or(String::new(), |err| crate::trf!("storage.race_error"))
         ));
         if let Some(generation) = generation
             && !generation.summary.is_empty()
@@ -592,15 +595,8 @@ fn next_step(report: &Report) -> String {
         candidate.patch_bytes > 0 && candidate.correct && !candidate.checks.is_empty()
     });
     match applicable {
-        Some(candidate) => format!(
-            "  /changes diff race:{id}:{lane} 查看补丁；/changes apply race:{id}:{lane} confirm 应用\n",
-            id = report.id,
-            lane = candidate.id
-        ),
-        None => format!(
-            "  没有可以直接应用的方案（未通过验证、未验证或没有改动）；/changes diff race:{}:<a|b> 查看补丁，/changes export 可导出\n",
-            report.id
-        ),
+        Some(candidate) => crate::trf!("storage.race_apply", id = report.id, lane = candidate.id),
+        None => crate::trf!("storage.race_diff", report.id),
     }
 }
 

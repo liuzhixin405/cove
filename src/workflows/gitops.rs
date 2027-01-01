@@ -30,7 +30,7 @@ async fn git_in(dir: &Path, index: Option<&Path>, args: &[&str]) -> Result<Strin
 fn bounded(mut text: String) -> String {
     if text.len() > DIFF_LIMIT {
         text.truncate(text.floor_char_boundary(DIFF_LIMIT));
-        text.push_str("\n[diff 超过 256 KiB，已截断]\n");
+        text.push_str(crate::tr!("storage.diff_limit"));
     }
     text
 }
@@ -39,14 +39,20 @@ fn bounded(mut text: String) -> String {
 pub async fn diff(cwd: &Path, stat: bool) -> Result<String> {
     let sections: &[(&str, &[&str])] = if stat {
         &[
-            ("Staged", &["diff", "--cached", "--stat"]),
-            ("Unstaged", &["diff", "--stat"]),
-            ("Untracked", &["ls-files", "--others", "--exclude-standard"]),
+            (
+                crate::tr!("storage.staged"),
+                &["diff", "--cached", "--stat"],
+            ),
+            (crate::tr!("storage.unstaged"), &["diff", "--stat"]),
+            (
+                crate::tr!("storage.untracked"),
+                &["ls-files", "--others", "--exclude-standard"],
+            ),
         ]
     } else {
         &[
-            ("Staged (git diff --cached)", &["diff", "--cached"]),
-            ("Unstaged (git diff)", &["diff"]),
+            (crate::tr!("storage.staged_diff"), &["diff", "--cached"]),
+            (crate::tr!("storage.unstaged_diff"), &["diff"]),
         ]
     };
     let mut out = String::new();
@@ -57,7 +63,7 @@ pub async fn diff(cwd: &Path, stat: bool) -> Result<String> {
         }
     }
     if out.is_empty() {
-        out.push_str("没有 Git 改动。\n");
+        out.push_str(crate::tr!("storage.no_diff"));
     }
     Ok(bounded(out))
 }
@@ -103,7 +109,7 @@ pub fn parse_commit(args: &[&str]) -> std::result::Result<CommitArgs, String> {
                 .iter()
                 .position(|arg| *arg == "--")
                 .filter(|end| *end >= 2)
-                .ok_or_else(|| format!("用法：{COMMIT_USAGE}"))?;
+                .ok_or_else(|| crate::trf!("storage.commit_usage"))?;
             let paths = rest[1..end].iter().map(|path| (*path).to_owned()).collect();
             rest = &rest[end + 1..];
             Scope::Only(paths)
@@ -111,7 +117,7 @@ pub fn parse_commit(args: &[&str]) -> std::result::Result<CommitArgs, String> {
         _ => Scope::Staged,
     };
     if let Some(flag) = rest.first().filter(|arg| arg.starts_with("--")) {
-        return Err(format!("未知的 /commit 选项 {flag}；用法：{COMMIT_USAGE}"));
+        return Err(crate::trf!("storage.commit_flag"));
     }
     let message = rest.join(" ");
     let message = message
@@ -169,7 +175,7 @@ impl Git {
                     .strip_prefix(&self.root)
                     .ok()
                     .filter(|relative| !path.is_empty() && !relative.as_os_str().is_empty())
-                    .ok_or_else(|| Error::Tool(format!("提交的路径必须在仓库内：{path}")))?;
+                    .ok_or_else(|| Error::Tool(crate::trf!("storage.commit_path")))?;
                 Ok(relative.to_string_lossy().replace('\\', "/"))
             })
             .collect()

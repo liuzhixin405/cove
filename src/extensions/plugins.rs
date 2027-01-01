@@ -74,13 +74,14 @@ fn read_manifest(dir: &Path) -> Result<Manifest> {
         if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
             let text = read_text(&path, 256 * 1024)?;
             return serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|err| {
-                Error::Tool(format!("解析 {} 失败：{err}", crate::paths::display(&path)))
+                Error::Tool(crate::trf!(
+                    "storage.plugin_parse",
+                    crate::paths::display(&path)
+                ))
             });
         }
     }
-    Err(Error::Tool(
-        "没有 manifest.json 或 .claude-plugin/plugin.json，不是 cove 插件".into(),
-    ))
+    Err(Error::Tool(crate::tr!("storage.manifest_missing").into()))
 }
 
 fn has_manifest(dir: &Path) -> bool {
@@ -124,9 +125,7 @@ impl Plugins {
                 .unwrap_or_default();
             // A tool directory parked here is not broken: say how to silence it.
             if !has_manifest(&dir) {
-                plugins.warnings.push(format!(
-                    "{dir_name} 不是 cove 插件（没有 manifest.json 或 .claude-plugin/plugin.json），已跳过；不想看到这条提示，就把它移出 plugins 目录，或把目录名改成以 .disabled 结尾"
-                ));
+                plugins.warnings.push(crate::trf!("storage.plugin_skipped"));
                 continue;
             }
             match read_manifest(&dir) {
@@ -137,13 +136,13 @@ impl Plugins {
                     if !identifier(&manifest.name) {
                         plugins
                             .warnings
-                            .push(format!("插件 {dir_name}：名称无效 {:?}", manifest.name));
+                            .push(crate::trf!("storage.plugin_name", manifest.name));
                         continue;
                     }
                     if plugins.list.iter().any(|p| p.name == manifest.name) {
                         plugins
                             .warnings
-                            .push(format!("插件 {dir_name}：名称重复 {}", manifest.name));
+                            .push(crate::trf!("storage.plugin_clash", manifest.name));
                         continue;
                     }
                     plugins.list.push(Plugin {
@@ -154,9 +153,9 @@ impl Plugins {
                     });
                 }
                 Err(Error::Tool(message)) => {
-                    plugins.warnings.push(format!("插件 {dir_name}：{message}"))
+                    plugins.warnings.push(crate::trf!("storage.plugin_message"))
                 }
-                Err(err) => plugins.warnings.push(format!("插件 {dir_name}：{err}")),
+                Err(err) => plugins.warnings.push(crate::trf!("storage.plugin_error")),
             }
         }
         plugins
@@ -295,8 +294,8 @@ pub async fn git(args: &[&str], cwd: &Path, cancel: &CancellationToken) -> Resul
         .await?;
     let text = format!("{}{}", output.stdout_text(), output.stderr_text());
     if !output.ok {
-        return Err(Error::Tool(format!(
-            "git {} 失败：{}",
+        return Err(Error::Tool(crate::trf!(
+            "storage.git_error",
             args.first().unwrap_or(&""),
             crate::text::clip_chars(text.trim(), 2000)
         )));
@@ -320,9 +319,7 @@ pub async fn install_git(
     cancel: &CancellationToken,
 ) -> Result<Plugin> {
     if !is_git_url(url) {
-        return Err(Error::Tool(
-            "plugin source must be an https://, ssh:// or git@host:path URL".into(),
-        ));
+        return Err(Error::Tool(crate::tr!("storage.plugin_url").into()));
     }
     install_validated_git(root, url, subdir, name, cancel).await
 }
@@ -357,7 +354,7 @@ async fn install_validated_git(
         let source = match subdir {
             Some(subdir) => staging.join(
                 relative(subdir)
-                    .ok_or_else(|| Error::Tool("invalid plugin path in index".into()))?,
+                    .ok_or_else(|| Error::Tool(crate::tr!("storage.plugin_path").into()))?,
             ),
             None => staging.clone(),
         };
@@ -366,8 +363,8 @@ async fn install_validated_git(
             manifest.name = name.map_or_else(|| name_from_url(url), str::to_owned);
         }
         if !identifier(&manifest.name) {
-            return Err(Error::Tool(format!(
-                "invalid plugin name {:?}",
+            return Err(Error::Tool(crate::trf!(
+                "storage.plugin_bad_name",
                 manifest.name
             )));
         }
@@ -384,8 +381,8 @@ async fn install_validated_git(
         }
         let dest = root.join(&manifest.name);
         if dest.exists() || root.join(format!("{}.disabled", manifest.name)).exists() {
-            return Err(Error::Tool(format!(
-                "plugin {} already installed",
+            return Err(Error::Tool(crate::trf!(
+                "storage.plugin_installed",
                 manifest.name
             )));
         }
@@ -420,7 +417,7 @@ pub fn parse_marketplace(text: &str) -> Result<Vec<Entry>> {
     let plugins = value
         .get("plugins")
         .and_then(Value::as_array)
-        .ok_or_else(|| Error::Tool("marketplace index has no plugins".into()))?;
+        .ok_or_else(|| Error::Tool(crate::tr!("storage.marketplace_empty").into()))?;
     let mut out = Vec::new();
     for plugin in plugins.iter().take(2000) {
         let Some(name) = plugin.get("name").and_then(Value::as_str) else {

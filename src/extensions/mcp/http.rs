@@ -224,7 +224,7 @@ impl HttpTransport {
             let (tx, base, stop) = (sender.clone(), url.clone(), stop.clone());
             tokio::spawn(async move {
                 if let Err(error) = pump(response, tx, Some((base, announce)), stop).await {
-                    let _ = diagnostic(&format!("[MCP] SSE 流已结束：{error}"));
+                    let _ = diagnostic(&crate::trf!("storage.sse_end"));
                 }
             });
         } else {

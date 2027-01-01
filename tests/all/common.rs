@@ -10,6 +10,12 @@ pub fn exe() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_cove"))
 }
 
+pub fn command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(exe());
+    command.env("COVE_LANG", "zh");
+    command
+}
+
 /// `output()` with stdin closed. tokio's `output()` inherits stdin, so every
 /// launch saw whatever the test runner's stdin was (an idle pipe under an IDE
 /// or a background shell) and `-p` waited on it; tests must not depend on that.

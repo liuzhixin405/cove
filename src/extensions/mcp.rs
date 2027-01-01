@@ -81,7 +81,7 @@ impl Connection {
             )));
         }
         if !stderr.trim().is_empty() {
-            (self.diagnostic)(&format!("[MCP 错误输出] {stderr}"))?;
+            (self.diagnostic)(&crate::trf!("storage.mcp_stderr"))?;
         }
         Ok(())
     }
@@ -129,7 +129,7 @@ fn tools_output(tools: &[Tool], name: Option<&str>, offset: usize) -> Result<Too
         let Some(tool) = tools.iter().find(|tool| tool.name == name) else {
             return Ok(ToolOutput {
                 failed: true,
-                content: "当前允许的 MCP 清单中没有这个工具，请用 action=tools 重新列举".into(),
+                content: "This tool is not in the current list of allowed MCP tools. List them again with action=tools.".into(),
                 ..Default::default()
             });
         };
@@ -151,7 +151,7 @@ fn tools_output(tools: &[Tool], name: Option<&str>, offset: usize) -> Result<Too
         let rest = body
             .get(offset..)
             .filter(|rest| !rest.is_empty())
-            .ok_or_else(|| Error::Tool("无效的 MCP 清单偏移量，请重新列举".into()))?;
+            .ok_or_else(|| Error::Tool("Invalid MCP list offset. List the tools again.".into()))?;
         let fragment = crate::text::head(rest, (TEXT_LIMIT - 128) / 2);
         let mut page = json!({"json_fragment": fragment});
         if fragment.len() < rest.len() {
@@ -213,7 +213,7 @@ impl Mcp {
         let url = self.http_url(id)?;
         self.authorizer
             .authorize(
-                Effect::Network(format!("sign in to MCP {id}: {}", shown_url(&url))),
+                Effect::Network(crate::trf!("storage.mcp_login", shown_url(&url))),
                 CancellationToken::new(),
             )
             .await?;
@@ -233,11 +233,9 @@ impl Mcp {
         let server = self
             .servers
             .get(id)
-            .ok_or_else(|| Error::Tool(format!("unknown MCP server {id}")))?;
+            .ok_or_else(|| Error::Tool(crate::trf!("storage.mcp_unknown")))?;
         if server.config.value.transport == McpTransport::Stdio {
-            return Err(Error::Tool(format!(
-                "{id} 是本地进程；登录只适用于 HTTP 服务器"
-            )));
+            return Err(Error::Tool(crate::trf!("storage.mcp_local")));
         }
         Ok(server.config.value.url.clone().unwrap_or_default())
     }
@@ -405,22 +403,35 @@ impl Mcp {
         Err(Error::Tool("MCP pagination exceeds 16 pages".into()))
     }
 
-    fn checked(&self, id: &str) -> Result<&Server> {
-        let server = self
-            .servers
-            .get(id)
-            .ok_or_else(|| Error::Tool("unknown MCP server".into()))?;
+    fn checked(&self, id: &str, for_model: bool) -> Result<&Server> {
+        let server = self.servers.get(id).ok_or_else(|| {
+            let message = if for_model {
+                "unknown MCP server"
+            } else {
+                crate::tr!("storage.server_unknown")
+            };
+            Error::Tool(message.into())
+        })?;
         if !self
             .registry
             .active("mcp", id, server.config.plugin.as_deref())?
         {
-            return Err(Error::Tool("MCP server is disabled".into()));
+            let message = if for_model {
+                "MCP server is disabled"
+            } else {
+                crate::tr!("storage.server_disabled")
+            };
+            return Err(Error::Tool(message.into()));
         }
         // Not something the user can approve on the spot, so a plain tool failure: the
         // model reads it and tells the user, and the turn finishes.
         if !self.trusted && !server.config.value.trusted_client {
             return Err(Error::Tool(
-                "项目未信任，MCP 服务器不会启动：先执行 /config trust，再 /restart（或启动时加 --trust-extensions）".into(),
+                if for_model {
+                    "This project is not trusted. MCP servers will not start. Run /config trust, then /restart (or start with --trust-extensions)."
+                } else {
+                    crate::tr!("storage.mcp_trust")
+                }.into(),
             ));
         }
         Ok(server)
@@ -428,7 +439,7 @@ impl Mcp {
 
     /// `/config mcp connect`: (re)connects and lists tools; resets the reconnect allowance.
     pub async fn connect_now(&self, id: &str, cancel: CancellationToken) -> Result<Vec<String>> {
-        let server = self.checked(id)?;
+        let server = self.checked(id, false)?;
         let mut guard = server.connection.lock().await;
         if let Some(mut old) = guard.take() {
             old.close().await?;
@@ -444,14 +455,14 @@ impl Mcp {
             ) => connection,
         } {
             Ok(connection) => connection?,
-            Err(_) => return Err(Error::Tool("MCP connect timed out".into())),
+            Err(_) => return Err(Error::Tool(crate::tr!("storage.mcp_timeout").into())),
         };
         let tools = tokio::time::timeout(
             Duration::from_secs(server.config.value.timeout_seconds),
             self.list_tools(server, &connection.client),
         )
         .await
-        .map_err(|_| Error::Tool("MCP tools/list timed out".into()))??;
+        .map_err(|_| Error::Tool(crate::tr!("storage.mcp_tools_timeout").into()))??;
         *guard = Some(connection);
         Ok(tools.into_iter().map(|t| t.name.to_string()).collect())
     }
@@ -489,14 +500,14 @@ impl Mcp {
             | McpArgs::Read { server, .. } => server.clone(),
             McpArgs::Servers => unreachable!(),
         };
-        let server = self.checked(&id)?;
+        let server = self.checked(&id, true)?;
         if let McpArgs::Call {
             tool, arguments, ..
         } = &args
         {
             if !Self::allowed(&server.config.value, tool) {
                 return Err(Error::Tool(format!(
-                    "MCP 工具 {tool} 不在允许列表中（只开放服务器声明的工具），这次调用没有执行"
+                    "MCP tool {tool} is not allowed (only tools declared by the server are available). The call did not run."
                 )));
             }
             if serde_json::to_vec(arguments)?.len() > 64 * 1024 {
@@ -525,6 +536,7 @@ impl Mcp {
             _ = cancel.cancelled() => return Err(Error::Cancelled),
             guard = server.connection.lock() => guard,
         };
+        let mut refused = false;
         let operation = async {
             if guard.as_ref().is_some_and(|c| c.client.is_closed())
                 && let Some(mut old) = guard.take()
@@ -555,10 +567,10 @@ impl Mcp {
                             CallToolRequestParams::new(tool.clone()).with_arguments(arguments),
                         )
                         .await
-                        .map_err(call_error)?;
+                        .map_err(|err| call_error(err, &mut refused))?;
                     let CallToolResponse::Complete(result) = result else {
                         return Err(Error::Uncertain(
-                            "MCP 返回了后台任务或需要输入的响应；暂不支持，也不会自动跟进".into(),
+                            "MCP returned a background task or requested input. This is not supported and will not be followed up automatically.".into(),
                         ));
                     };
                     let is_error = result.is_error.unwrap_or(false);
@@ -649,16 +661,17 @@ impl Mcp {
         // A call the server refused leaves the connection as healthy as it was; any
         // other failure may leave it mid-operation, so it is closed.
         if result.is_err()
-            && !refused(&result)
+            && !refused
             && let Some(mut connection) = guard.take()
         {
             connection.close().await.map_err(|cleanup| {
                 Error::Uncertain(format!(
-                    "MCP operation failed: {}; cleanup: {cleanup}",
+                    "MCP operation failed: {}; cleanup: {}",
                     result
                         .as_ref()
                         .err()
-                        .map_or(String::new(), ToString::to_string)
+                        .map_or(String::new(), crate::tools::model_error),
+                    crate::tools::model_error(&cleanup)
                 ))
             })?;
         }
@@ -668,29 +681,24 @@ impl Mcp {
 
 /// An MCP operation that did not answer in time. The model gets it as a failed call
 /// and checks for itself, rather than the task stopping for a person to look.
-const TIMED_OUT: &str =
-    "MCP 操作超时；远端可能已经执行。先用只读的方式确认它是否已生效，再决定是否重试";
-
-/// Starts the message of a call the server refused to route (see `call_error`).
-const REFUSED: &str = "MCP 服务拒绝了这次调用，没有执行";
-
-fn refused(result: &Result<ToolOutput>) -> bool {
-    matches!(result, Err(Error::Tool(message)) if message.starts_with(REFUSED))
-}
+const TIMED_OUT: &str = "MCP operation timed out. It may have run remotely. Use a read-only check to verify its effects before deciding whether to retry.";
 
 /// How a failed `tools/call` is reported. A JSON-RPC error with "method not found"
 /// or "invalid params" means the server could not route the call (an unknown tool,
 /// bad arguments), so nothing ran and the model can correct it. Anything else, a
 /// lost connection or an internal error, may have come after the tool started.
-fn call_error(err: rmcp::ServiceError) -> Error {
+fn call_error(err: rmcp::ServiceError, refused: &mut bool) -> Error {
     match &err {
         rmcp::ServiceError::McpError(data)
             if data.code == rmcp::model::ErrorCode::METHOD_NOT_FOUND
                 || data.code == rmcp::model::ErrorCode::INVALID_PARAMS =>
         {
-            Error::Tool(format!("{REFUSED}：{err}"))
+            *refused = true;
+            Error::Tool(format!(
+                "The MCP server refused this call; nothing ran: {err}"
+            ))
         }
-        _ => Error::Uncertain(format!("MCP 调用失败（不会自动重试）：{err}")),
+        _ => Error::Uncertain(format!("MCP call failed (no automatic retry): {err}")),
     }
 }
 
