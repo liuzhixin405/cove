@@ -8,7 +8,6 @@ pub mod jobs;
 pub mod line_endings;
 pub mod meta;
 pub mod repomap;
-pub mod text_encoding;
 pub mod view;
 pub mod web;
 pub mod workflow_tools;
@@ -32,7 +31,7 @@ use crate::{
         overlay::{EditSpec, Kind, OverlayStack},
         workspace::{Workspace, replace_file_bytes},
     },
-    tools::text_encoding::{self as text, TextKind},
+    text_encoding::{self as text, TextKind},
 };
 
 pub(crate) mod edit;

@@ -27,7 +27,8 @@ use tokio::sync::{Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    agents::lifecycle::{AgentRecord, Kind, Lifecycle, Transition, project_key},
+    agents::lifecycle::{AgentRecord, Kind, Lifecycle, Transition},
+    paths::project_key,
     agents::subagent::{AgentHub, AgentType, Exit},
     agents::worktree,
     domain::{AUTO_GRACE, AutoTakeover, Countdown, Error, Result, UserInput},

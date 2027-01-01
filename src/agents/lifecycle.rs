@@ -156,18 +156,11 @@ pub struct AgentStore {
     dir: PathBuf,
 }
 
-pub fn project_key(project: &Path) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(project.as_os_str().as_encoded_bytes());
-    digest[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 impl AgentStore {
     pub fn open(data_root: &Path, project: &Path) -> Result<Self> {
-        let dir = data_root.join("agents").join(project_key(project));
+        let dir = data_root
+            .join("agents")
+            .join(crate::paths::project_key(project));
         std::fs::create_dir_all(&dir)?;
         Ok(Self { dir })
     }

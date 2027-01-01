@@ -483,7 +483,7 @@ async fn run(
             let cwd = targets.cwd.clone().unwrap_or_default();
             let markers = crate::memory::preferences::workspace_markers(&cwd);
             let project = crate::paths::display(
-                &crate::engine::prompt::git_root(&cwd).unwrap_or_else(|| cwd.clone()),
+                &crate::process::git::git_root(&cwd).unwrap_or_else(|| cwd.clone()),
             );
             for text in &proposed {
                 if preferences.propose(text, rules, &markers, &session, &project)

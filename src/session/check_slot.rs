@@ -317,7 +317,7 @@ impl CheckSlot {
             root: root.to_path_buf(),
             dir: data_dir
                 .join("check-slots")
-                .join(crate::agents::lifecycle::project_key(root)),
+                .join(crate::paths::project_key(root)),
             command,
             queue: tokio::sync::Mutex::new(()),
             complete: std::sync::atomic::AtomicBool::new(true),

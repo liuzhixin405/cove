@@ -453,12 +453,12 @@ pub fn workspace_markers(cwd: &Path) -> Vec<String> {
     if let Some(name) = cwd.file_name().and_then(|name| name.to_str()) {
         add(name);
     }
-    if let Some(root) = crate::engine::prompt::git_root(cwd)
+    if let Some(root) = crate::process::git::git_root(cwd)
         && let Some(name) = root.file_name().and_then(|name| name.to_str())
     {
         add(name);
     }
-    if let Some(url) = crate::engine::prompt::git(cwd, &["remote", "get-url", "origin"]) {
+    if let Some(url) = crate::process::git::query(cwd, &["remote", "get-url", "origin"]) {
         let last = url
             .trim()
             .trim_end_matches('/')

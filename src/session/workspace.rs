@@ -57,7 +57,7 @@ impl Image {
 
     /// GBK content as text; `None` for bytes that are no text encoding we read.
     fn decoded(&self) -> Option<String> {
-        crate::tools::text_encoding::decode_gbk(&self.bytes()).map(|(text, _)| text)
+        crate::text_encoding::decode_gbk(&self.bytes()).map(|(text, _)| text)
     }
 
     /// Text for diffs: GBK content decoded, other bytes lossily.
@@ -66,7 +66,7 @@ impl Image {
             return Cow::Borrowed(&self.text);
         }
         let bytes = self.bytes();
-        Cow::Owned(match crate::tools::text_encoding::decode_gbk(&bytes) {
+        Cow::Owned(match crate::text_encoding::decode_gbk(&bytes) {
             Some((text, _)) => text,
             None => String::from_utf8_lossy(&bytes).into_owned(),
         })
@@ -1042,7 +1042,7 @@ impl Workspace {
         }
         let journal_path = self.store.root().join("checkpoints").join(format!(
             "swap-{}.json",
-            crate::agents::lifecycle::project_key(&self.root)
+            crate::paths::project_key(&self.root)
         ));
         if !journal_path.is_file() {
             return None;

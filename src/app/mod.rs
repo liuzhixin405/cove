@@ -664,7 +664,7 @@ impl Application {
 
     /// Who answers and where: model, provider, permission mode, directory and branch.
     fn banner(&self) -> String {
-        let branch = crate::engine::prompt::git(&self.settings.cwd, &["branch", "--show-current"])
+        let branch = crate::process::git::query(&self.settings.cwd, &["branch", "--show-current"])
             .map(|branch| branch.trim().to_owned())
             .filter(|branch| !branch.is_empty())
             .map_or(String::new(), |branch| format!(" ({branch})"));
@@ -1150,7 +1150,7 @@ impl Application {
         };
         let cwd = &self.settings.cwd;
         let here =
-            crate::paths::display(&crate::engine::prompt::git_root(cwd).unwrap_or(cwd.clone()));
+            crate::paths::display(&crate::process::git::git_root(cwd).unwrap_or(cwd.clone()));
         let reply = input
             .ask_prompt(
                 crate::domain::Prompt::line(question(candidate, &here)),
@@ -1236,7 +1236,7 @@ impl Application {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| crate::paths::display(cwd));
-        let place = match crate::engine::prompt::git_branch(cwd) {
+        let place = match crate::process::git::git_branch(cwd) {
             Some(branch) => format!("{name} ({branch})"),
             None => name,
         };
@@ -2032,8 +2032,8 @@ impl Application {
         let status = {
             let cwd = self.settings.cwd.clone();
             tokio::task::spawn_blocking(move || {
-                crate::engine::prompt::git_root(&cwd)?;
-                crate::engine::prompt::git(&cwd, &["status", "--short"])
+                crate::process::git::git_root(&cwd)?;
+                crate::process::git::query(&cwd, &["status", "--short"])
             })
             .await
             .unwrap_or(None)

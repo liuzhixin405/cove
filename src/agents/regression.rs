@@ -564,10 +564,10 @@ mod tests {
         std::fs::write(root.join("other.rs"), "edited later\n").unwrap();
         let workspace = Workspace::new(root.clone(), store).unwrap();
         assert_eq!(workspace.recover_legacy_swap(), None);
-        let journal = workspace.store_root().join("checkpoints").join(format!(
-            "swap-{}.json",
-            crate::agents::lifecycle::project_key(&root)
-        ));
+        let journal = workspace
+            .store_root()
+            .join("checkpoints")
+            .join(format!("swap-{}.json", crate::paths::project_key(&root)));
         std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
         let write_journal = |files: serde_json::Value| {
             std::fs::write(

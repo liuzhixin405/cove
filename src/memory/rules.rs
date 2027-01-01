@@ -143,7 +143,7 @@ impl RulesFile {
         if crate::safety::protected::too_wide(cwd).is_some() {
             return None;
         }
-        let root = crate::engine::prompt::git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
+        let root = crate::process::git::git_root(cwd).unwrap_or_else(|| cwd.to_path_buf());
         Some(Arc::new(Self::at(Kind::Project, root.join(FILE))))
     }
 

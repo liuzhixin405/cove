@@ -351,7 +351,7 @@ impl Live {
             return;
         }
         self.shown += line.len();
-        let (text, _) = crate::tools::text_encoding::decode_output_line(line);
+        let (text, _) = crate::text_encoding::decode_output_line(line);
         let text = text.trim_end_matches(['\n', '\r']);
         self.progress.line(text.to_owned(), self.stderr).await;
     }
@@ -677,8 +677,8 @@ impl Tap {
         let (out, out_cut) = streams.0.clone().finish();
         let (err, err_cut) = streams.1.clone().finish();
         (
-            crate::tools::text_encoding::decode_output(&out).0,
-            crate::tools::text_encoding::decode_output(&err).0,
+            crate::text_encoding::decode_output(&out).0,
+            crate::text_encoding::decode_output(&err).0,
             out_cut || err_cut,
         )
     }
@@ -695,7 +695,7 @@ impl Tap {
         {
             bytes.drain(..=start);
         }
-        let (text, _) = crate::tools::text_encoding::decode_output(&bytes);
+        let (text, _) = crate::text_encoding::decode_output(&bytes);
         let cut = tail_bytes(&text, limit);
         if cut.len() < text.len() {
             cut.find('\n')
@@ -724,7 +724,7 @@ impl LockWatch {
                 }
                 continue;
             }
-            let (text, _) = crate::tools::text_encoding::decode_output_line(&self.line);
+            let (text, _) = crate::text_encoding::decode_output_line(&self.line);
             let lower = text.to_lowercase();
             if self.patterns.iter().any(|pattern| lower.contains(pattern)) {
                 let _ = self.found.send(text.trim().to_owned());
@@ -1228,7 +1228,7 @@ async fn run(
                 joined.map_err(|err| Error::Tool(format!("output reader failed: {err}")))?;
             let (bytes, truncated) = result?;
             output.truncated |= truncated;
-            let (text, lossy) = crate::tools::text_encoding::decode_output(&bytes);
+            let (text, lossy) = crate::text_encoding::decode_output(&bytes);
             output.encoding_warning |= lossy;
             if stdout {
                 output.stdout = text;

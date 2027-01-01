@@ -8,6 +8,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+use crate::process::git::{git_branch, git_root, query as git};
+
 /// Instruction file names, read in this order from every directory between the git root and cwd.
 /// The rules file comes first so it is never skipped because the shared budget ran out.
 const INSTRUCTION_FILES: &[&str] = &[
@@ -26,31 +28,6 @@ const RULES_LIMIT: usize = 64 * 1024;
 const PREFERENCES_LIMIT: usize = 8 * 1024;
 const OUTLINE_LIMIT: usize = 4 * 1024;
 const SKILLS_LIMIT: usize = 8 * 1024;
-
-/// Runs a read-only git query; `None` when git is missing, the directory is not a
-/// repository or git does not answer within 10 s (startup never hangs on it).
-pub fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    crate::process::git::Git::new(cwd)
-        .args(args.iter().copied())
-        .timeout(std::time::Duration::from_secs(10))
-        .query_blocking()
-}
-
-/// Current branch, also before the first commit; "HEAD (detached)" when not on a branch.
-pub fn git_branch(cwd: &Path) -> Option<String> {
-    let branch = git(cwd, &["branch", "--show-current"])?;
-    Some(if branch.is_empty() {
-        "HEAD (detached)".into()
-    } else {
-        branch
-    })
-}
-
-pub fn git_root(cwd: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .find(|dir| dir.join(".git").exists())
-        .map(Path::to_path_buf)
-}
 
 /// Instruction files from the git root down to `cwd` (outer first), deduplicated, capped at 32 KiB.
 pub fn instruction_files(cwd: &Path) -> (Vec<(PathBuf, String)>, bool) {

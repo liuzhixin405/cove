@@ -18,10 +18,8 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     domain::{Error, Result},
     process::{Argv, git::Git, run_argv},
-    tools::{
-        edit, line_endings,
-        text_encoding::{self, TextKind},
-    },
+    text_encoding::{self, TextKind},
+    tools::{edit, line_endings},
 };
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);

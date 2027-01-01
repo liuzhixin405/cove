@@ -453,7 +453,7 @@ pub struct Files {
 }
 
 fn read_text(path: &Path) -> Option<String> {
-    use crate::tools::text_encoding as encoding;
+    use crate::text_encoding as encoding;
     if std::fs::metadata(path).ok()?.len() > MAX_FILE_BYTES {
         return None;
     }

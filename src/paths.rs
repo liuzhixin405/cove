@@ -39,6 +39,15 @@ pub fn key(path: &Path) -> String {
     }
 }
 
+pub fn project_key(project: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(project.as_os_str().as_encoded_bytes());
+    digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

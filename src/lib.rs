@@ -14,5 +14,6 @@ pub mod process;
 pub mod safety;
 pub mod session;
 pub mod text;
+pub mod text_encoding;
 pub mod tools;
 pub mod workflows;

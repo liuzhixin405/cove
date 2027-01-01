@@ -735,12 +735,10 @@ impl Collector {
         if bytes[..bytes.len().min(8192)].contains(&0) {
             return;
         }
-        let text = match crate::tools::text_encoding::sniff(bytes) {
-            crate::tools::text_encoding::TextKind::Utf8 => {
-                String::from_utf8_lossy(bytes).into_owned()
-            }
-            crate::tools::text_encoding::TextKind::Legacy => {
-                match crate::tools::text_encoding::decode_gbk(bytes) {
+        let text = match crate::text_encoding::sniff(bytes) {
+            crate::text_encoding::TextKind::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+            crate::text_encoding::TextKind::Legacy => {
+                match crate::text_encoding::decode_gbk(bytes) {
                     Some((text, _)) => text,
                     None => String::from_utf8_lossy(bytes).into_owned(),
                 }

@@ -19,6 +19,31 @@ use tokio_util::sync::CancellationToken;
 use super::{Argv, RawOutput, run_argv};
 use crate::domain::{Error, Result};
 
+/// Runs a read-only git query; `None` when git is missing, the directory is not a
+/// repository or git does not answer within 10 s (startup never hangs on it).
+pub fn query(cwd: &Path, args: &[&str]) -> Option<String> {
+    Git::new(cwd)
+        .args(args.iter().copied())
+        .timeout(std::time::Duration::from_secs(10))
+        .query_blocking()
+}
+
+/// Current branch, also before the first commit; "HEAD (detached)" when not on a branch.
+pub fn git_branch(cwd: &Path) -> Option<String> {
+    let branch = query(cwd, &["branch", "--show-current"])?;
+    Some(if branch.is_empty() {
+        "HEAD (detached)".into()
+    } else {
+        branch
+    })
+}
+
+pub fn git_root(cwd: &Path) -> Option<PathBuf> {
+    cwd.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Output kept per stream by default; more is an error, never a silent cut.
 pub const DEFAULT_LIMIT: usize = 4 * 1024 * 1024;
