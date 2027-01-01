@@ -280,7 +280,7 @@ Remove-Item Env:COVE_API_KEY -ErrorAction SilentlyContinue
 | `/model fast <名\|off>` | 设置或关闭快速模型；不带参数只显示当前快速模型和用法，不改设置 |
 | `/model next <main\|fast\|auto\|名>` | 指定下一个任务用的模型（仅一次，之后恢复自动路由） |
 | `/model provider <名> [模型]` | 切换供应商；原来的 key 和地址不会带给新供应商。原模型是旧供应商的默认模型时跟着换成新供应商的默认模型；缺 key 时在终端里提示输入（不回显） |
-| `/model profile list\|switch\|save\|delete\|show <名>` | 管理 profile；`show` 中的 key 已打码 |
+| `/model profile list\|switch\|save\|delete\|show <名>` | 管理 profile；`show` 中的 key 已打码。切换后，下一任务和新建子代理使用新限额与探索模型设置，命令行限额仍优先；不覆盖当前权限，不重配已启动的后台任务。收尾检查、内置审查等启动时组装的服务需重启更新 |
 | `/config model\|provider\|base_url\|system\|max_output_tokens [值]` | 不带值显示当前值，带值修改 |
 | `/config api_key [key]` | 不带值时在终端里不回显地输入；显示时只显示打码的 key |
 | `/config effort [low\|medium\|high\|xhigh\|max\|default]` | 立即生效并写入当前配置档；越低响应越快、输出越少，复杂任务效果可能下降；`default` 删除设置交给服务端。适用于 Anthropic（含 Bedrock）和 Responses 推理模型，`max` 仅限 Anthropic |
@@ -739,7 +739,7 @@ cove 统计并显示费用，但不设花费上限，也不会因费用停止任
 用后台 Agent 分别在独立 worktree 里做这三个修复，做完告诉我
 ```
 
-子 Agent 的费用计入主会话；审批规则与主任务相同（并行时审批排队，一次只问一个）；子 Agent 看不到主对话，不能再委派，也不能向你提问。
+子 Agent 的费用计入主会话；后台代理按上次上报后的增量合并用量、各模型明细和 API 耗时，不重复累计恢复前的调用。审批规则与主任务相同（并行时审批排队，一次只问一个）；子 Agent 看不到主对话，不能再委派，也不能向你提问。
 
 ### 子 Agent 类型
 

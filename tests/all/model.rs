@@ -126,6 +126,14 @@ fn text(content: &str) -> Reply {
     ok(openai(json!({"content":content}), "stop"))
 }
 
+fn call(name: &str, arguments: Value) -> Reply {
+    ok(openai(
+        json!({"tool_calls":[{"index":0,"id":name,"type":"function",
+            "function":{"name":name,"arguments":arguments.to_string()}}]}),
+        "tool_calls",
+    ))
+}
+
 /// A cove command with an isolated data directory and no inherited settings.
 fn cove(root: &Path, data: &Path) -> Command {
     let mut command = Command::new(common::exe());
@@ -659,6 +667,114 @@ async fn saved_profile_keeps_profile_specific_global_settings() {
         serde_json::from_slice(&std::fs::read(data.path().join("config.json")).unwrap()).unwrap();
     assert_eq!(saved["profiles"]["copy"], saved["profiles"]["a"]);
     assert!(saved.get("mcp_servers").is_none());
+}
+
+#[tokio::test]
+async fn profile_turn_limit_controls_the_second_request_cold_and_live() {
+    for (cold, switch, override_turns, has_tools) in [
+        (false, false, None, true),
+        (true, false, None, false),
+        (false, true, None, false),
+        (false, true, Some("0"), true),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let (url, server) =
+            mock_server(vec![call("glob", json!({"pattern":"*.rs"})), text("done")]).await;
+        write_config(
+            data.path(),
+            json!({
+                "provider":{"name":"openai","api_key":"test","base_url":url},
+                "model":"base-model","max_iterations":5,
+                "profiles":{"short":{"model":"short-model","max_iterations":1,
+                    "max_background_agents":2}}
+            }),
+        );
+        let mut command = cove(root.path(), data.path());
+        if cold {
+            command.args(["--profile", "short"]);
+        }
+        if let Some(turns) = override_turns {
+            command.args(["--max-turns", turns]);
+        }
+        let input = if switch {
+            "/model profile switch short\nlist files\n/exit\n"
+        } else {
+            "list files\n/exit\n"
+        };
+        let output = run(command, Some(input)).await;
+        assert_success(&output);
+        if switch {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("重启") && stdout.contains("max_background_agents"),
+                "{stdout}"
+            );
+        }
+        let seen = server.await.unwrap();
+        assert_eq!(
+            seen[0].body["model"],
+            if cold || switch {
+                "short-model"
+            } else {
+                "base-model"
+            }
+        );
+        let tools = |request: &Seen| {
+            request.body["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        };
+        assert!(tools(&seen[0]));
+        assert_eq!(
+            tools(&seen[1]),
+            has_tools,
+            "cold={cold} switch={switch} override={override_turns:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn profile_switch_updates_new_explore_agents_model_and_limit() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let (url, server) = mock_server(vec![
+        call(
+            "agent",
+            json!({"description":"find files","prompt":"find Rust files","type":"explore"}),
+        ),
+        call("glob", json!({"pattern":"*.rs"})),
+        text("no files"),
+        text("done"),
+    ])
+    .await;
+    write_config(
+        data.path(),
+        json!({
+            "provider":{"name":"openai","api_key":"test","base_url":url},
+            "model":"base-model","model_fast":"cheap-model","subagent_max_iterations":5,
+            "profiles":{"short":{"model":"main-model","subagent_max_iterations":1,"explore_model":"main"}}
+        }),
+    );
+    let output = run(
+        cove(root.path(), data.path()),
+        Some("/model profile switch short\n/model next main\nfind Rust files\n/exit\n"),
+    )
+    .await;
+    assert_success(&output);
+    let seen = server.await.unwrap();
+    assert_eq!(seen[1].body["model"], "main-model");
+    assert!(
+        seen[1].body["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
+    assert!(seen[2].body["tools"].as_array().is_none_or(Vec::is_empty));
+    assert!(
+        seen[3].body["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+    );
 }
 
 #[tokio::test]

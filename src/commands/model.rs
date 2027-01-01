@@ -13,6 +13,8 @@ use crate::{
     app::ui::print_text,
     config::{Settings, default_model, provider_defaults, read_json_file, write_json_file},
     domain::{Block, Error, Result},
+    engine::agent::{Agent, Limits},
+    engine::tool_output::OutputPolicy,
     model::provider::{HttpProvider, ProviderOptions},
     model::routing::ModelRouter,
 };
@@ -27,6 +29,44 @@ pub(crate) struct ModelState {
     pub(crate) router: Arc<ModelRouter>,
     /// Files staged with /attach for the next message.
     pub(crate) attachments: Vec<PathBuf>,
+}
+
+pub(crate) fn main_limits(settings: &Settings) -> Limits {
+    Limits {
+        max_turns: settings.max_turns,
+        max_output_tokens: settings.max_output_tokens,
+        prices: settings.prices,
+    }
+}
+
+pub(crate) fn configure_task(
+    agent: &mut Agent,
+    settings: &Settings,
+    data_dir: &Path,
+) -> Result<Arc<OutputPolicy>> {
+    let output = Arc::new(OutputPolicy::new(
+        settings.context_window,
+        Some(data_dir.join("tool-outputs")),
+    ));
+    agent.configure_task(
+        settings.context_tokens,
+        settings.instructions.clone(),
+        settings.stall_rounds,
+        settings.compact_ahead(),
+        output.clone(),
+    )?;
+    Ok(output)
+}
+
+pub(crate) fn configure_process(
+    diagnostics: &crate::app::diagnostics::Diagnostics,
+    settings: &Settings,
+) {
+    diagnostics.trace.set_echo(settings.debug);
+    crate::app::blocks::VERBOSE.store(settings.verbose, std::sync::atomic::Ordering::Relaxed);
+    crate::process::secrets::protect_key_source(&settings.key_source);
+    crate::app::ui::set_show_reasoning(settings.show_reasoning);
+    crate::app::ui::set_live_output(settings.live_output);
 }
 
 /// The HTTP provider `settings` describe.
@@ -321,53 +361,29 @@ impl Application {
     /// Takes over the model-related parts of `next`; the session keeps running.
     fn apply(&mut self, next: Settings) -> Result<()> {
         let provider = build_provider(&next)?;
+        configure_task(&mut self.agent, &next, self.store.root())?;
+        configure_process(&self.diagnostics, &next);
+        *self.agent.limits_mut() = main_limits(&next);
         self.models
             .router
             .replace(provider, next.model_fast.clone(), next.prices);
         self.models.router.set_served_window(next.served_window);
         set_window_sink(&self.models.router, &next);
+        self.agents
+            .settings
+            .update(crate::commands::agents::run_settings(
+                &next,
+                crate::commands::agents::catalog(&next, self.model_router()),
+            ));
         let current = &mut self.settings;
         let mut notes = Vec::new();
         if next.prices.is_none() && !crate::model::provider::supports_reported_cost(&next.base_url)
         {
             notes.push("新模型价格未知；费用统计可能不完整".to_owned());
         }
-        {
-            let limits = self.agent.limits_mut();
-            limits.max_output_tokens = next.max_output_tokens;
-            limits.prices = next.prices;
-        }
-        self.agent.set_context_tokens(next.context_tokens)?;
-        self.agent.set_instructions(next.instructions.clone());
-        crate::app::ui::set_show_reasoning(next.show_reasoning);
-        crate::app::ui::set_live_output(next.live_output);
-        current.file = next.file;
-        current.config_path = next.config_path;
-        current.profile = next.profile;
-        current.provider = next.provider;
-        current.protocol = next.protocol;
-        current.model = next.model;
-        current.base_url = next.base_url;
-        current.api_key = next.api_key;
-        current.api_keys = next.api_keys;
-        current.model_fast = next.model_fast;
-        current.thinking = next.thinking;
-        current.effort = next.effort;
-        current.show_reasoning = next.show_reasoning;
-        current.live_output = next.live_output;
-        current.instructions = next.instructions;
-        current.context_window = next.context_window;
-        current.context_tokens = next.context_tokens;
-        current.probe_local_window = next.probe_local_window;
-        current.served_window = next.served_window;
-        current.max_output_tokens = next.max_output_tokens;
-        current.prices = next.prices;
-        current.cli = next.cli;
+        notes.extend(current.apply_runtime(next));
         self.session.model = current.model.clone();
         self.session.protocol = format!("{:?}", current.protocol);
-        for warning in next.warnings {
-            notes.push(warning);
-        }
         print_text(
             &format!(
                 "provider={} model={}{}（已保存）\n{}",

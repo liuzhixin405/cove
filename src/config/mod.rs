@@ -18,7 +18,7 @@ use sha2::{Digest, Sha256};
 use crate::safety::permission::Mode;
 
 /// Wire protocol; each named provider maps onto one of these.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Protocol {
     Openai,
     Responses,
@@ -741,20 +741,59 @@ fn effective_json(raw: &Value, profile: Option<&str>) -> Value {
 }
 
 pub struct Settings {
-    /// Effective config JSON (root + selected profile) for modules that read their own keys.
-    /// Keys read this way must also be listed in `ROOT_KEYS`/`PROFILE_KEYS` (or
-    /// `gates::CONFIG_KEYS`).
-    pub file: Value,
+    pub runtime: RuntimeSettings,
     pub extensions: crate::extensions::ExtensionConfig,
     pub extension_base: PathBuf,
     /// `--trust-extensions`, or the project was trusted with `/config trust`.
     pub trust_extensions: bool,
     /// The cwd's `.cove.json` as loaded (path, hash, applied/ignored keys).
     pub project_config: Option<crate::config::trust::ProjectConfig>,
+    pub warnings: Vec<String>,
+    pub cwd: PathBuf,
+    pub prompt: Option<String>,
+    pub resume: Option<String>,
+    pub continue_task: bool,
+    pub one_shot: bool,
+    pub data_dir: PathBuf,
+    pub permission: Mode,
+    pub interactive: bool,
+    /// Commands run when a task that changed files ends; empty disables the gate.
+    pub verify_commands: Vec<String>,
+    /// Total limit of a check; `None` is an hour (`process::WATCHED_TOTAL`).
+    pub verify_timeout: Option<Duration>,
+    /// A check without any sign of work for this long is stopped; `None` is 180 s.
+    pub verify_idle: Option<Duration>,
+    pub web_search: WebSearchConfig,
+    /// `--dump-system-prompt`: print the assembled system prompt and exit.
+    pub dump_system_prompt: bool,
+    /// `--no-auto`: no background memory extraction or automatic dreams.
+    pub no_auto: bool,
+}
+
+impl std::ops::Deref for Settings {
+    type Target = RuntimeSettings;
+
+    fn deref(&self) -> &Self::Target {
+        &self.runtime
+    }
+}
+
+impl std::ops::DerefMut for Settings {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.runtime
+    }
+}
+
+/// Replaced as a unit between tasks. Workspace, permissions and startup services
+/// belong to `Settings`, not to the active model profile.
+pub struct RuntimeSettings {
+    /// Effective config JSON (root + selected profile) for modules that read their own keys.
+    /// Keys read this way must also be listed in `ROOT_KEYS`/`PROFILE_KEYS` (or
+    /// `gates::CONFIG_KEYS`).
+    pub file: Value,
     /// Config file actually loaded and selected profile, for diagnostics.
     pub config_path: Option<PathBuf>,
     pub profile: Option<String>,
-    pub warnings: Vec<String>,
     pub provider: String,
     pub protocol: Protocol,
     pub model: String,
@@ -778,12 +817,6 @@ pub struct Settings {
     /// The command line this run started with, for reloading after live changes.
     pub cli: Cli,
     pub instructions: Option<String>,
-    pub cwd: PathBuf,
-    pub prompt: Option<String>,
-    pub resume: Option<String>,
-    pub continue_task: bool,
-    pub one_shot: bool,
-    pub data_dir: PathBuf,
     /// Model window and the compaction budget derived from it, in estimated tokens.
     pub context_window: usize,
     pub context_tokens: usize,
@@ -794,8 +827,6 @@ pub struct Settings {
     /// The window the loopback server reported (`adopt_local_window`), for every
     /// model served there, sub-agents' included. `None` when not probed.
     pub served_window: Option<usize>,
-    pub permission: Mode,
-    pub interactive: bool,
     /// Model calls a task may make; `u32::MAX` (the default) is no limit.
     pub max_turns: u32,
     /// Rounds without new changes or information that stop a task (0 = off).
@@ -804,18 +835,7 @@ pub struct Settings {
     pub timeout: Option<Duration>,
     pub max_output_tokens: u32,
     pub prices: Option<(f64, f64)>,
-    /// Commands run when a task that changed files ends; empty disables the gate.
-    pub verify_commands: Vec<String>,
-    /// Total limit of a check; `None` is an hour (`process::WATCHED_TOTAL`).
-    pub verify_timeout: Option<Duration>,
-    /// A check without any sign of work for this long is stopped; `None` is 180 s.
-    pub verify_idle: Option<Duration>,
-    pub web_search: WebSearchConfig,
     pub subagent_max_turns: u32,
-    /// `--dump-system-prompt`: print the assembled system prompt and exit.
-    pub dump_system_prompt: bool,
-    /// `--no-auto`: no background memory extraction or automatic dreams.
-    pub no_auto: bool,
     /// `debug` / `-d`: trace events echoed to stderr.
     pub debug: bool,
     /// `verbose`: complete tool results in the terminal.
@@ -823,6 +843,40 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub(crate) fn apply_runtime(&mut self, mut next: Settings) -> Vec<String> {
+        let mut changed: Vec<_> = ROOT_KEYS
+            .iter()
+            .chain(crate::safety::gates::CONFIG_KEYS)
+            .copied()
+            .filter(|key| {
+                !matches!(
+                    *key,
+                    "profiles" | "active_profile" | "proxy" | "model_context_windows"
+                )
+            })
+            .filter(|key| self.file.get(*key) != next.file.get(*key))
+            .collect();
+        if self.permission != next.permission {
+            changed.push("permission_mode（当前权限不变，可用 /mode 修改）");
+        }
+        if !changed.is_empty() {
+            next.warnings
+                .push(format!("以下配置需重启后生效：{}", changed.join("、")));
+        }
+        if self.max_turns != next.max_turns
+            || self.subagent_max_turns != next.subagent_max_turns
+            || self.context_tokens != next.context_tokens
+            || self.max_output_tokens != next.max_output_tokens
+            || self.prices != next.prices
+            || self.protocol != next.protocol
+            || self.compact_ahead() != next.compact_ahead()
+        {
+            next.warnings.push("新限额从下一任务及新建子代理生效；收尾检查和内置审查仍使用启动时的配置，重启后更新".into());
+        }
+        self.runtime = next.runtime;
+        next.warnings
+    }
+
     pub fn load(cli: Cli) -> anyhow::Result<Self> {
         let raw = match Self::config_file(&cli)? {
             Some(path) => Some(read_json_file(&path)?),
@@ -1261,58 +1315,60 @@ impl Settings {
             None => cwd.clone(),
         };
         Ok(Self {
-            file: file_json,
             extensions: file.extensions,
             extension_base,
             trust_extensions: cli.trust_extensions
                 || crate::config::trust::is_trusted_in(&data_dir, &cwd),
             project_config,
-            config_path,
-            profile,
             warnings,
-            provider: info.map_or(provider_name, |info| info.name.to_owned()),
-            protocol,
-            model,
-            base_url,
-            api_key,
-            api_keys,
-            key_source,
-            model_fast,
-            explore_fast,
-            thinking,
-            effort,
-            show_reasoning: config.show_reasoning.unwrap_or(false),
-            live_output: config.live_output.unwrap_or(true),
-            cli: original,
-            instructions,
             cwd,
             prompt,
             resume: cli.resume,
             continue_task: cli.continue_task,
             one_shot,
             data_dir,
-            context_window,
-            context_tokens,
-            probe_local_window: false,
-            served_window: None,
             permission,
             interactive,
-            max_turns,
-            stall_rounds: config
-                .stall_rounds
-                .unwrap_or(crate::engine::progress::STALL_ROUNDS),
-            timeout: timeout.map(Duration::from_secs),
-            max_output_tokens,
-            prices,
+            runtime: RuntimeSettings {
+                file: file_json,
+                config_path,
+                profile,
+                provider: info.map_or(provider_name, |info| info.name.to_owned()),
+                protocol,
+                model,
+                base_url,
+                api_key,
+                api_keys,
+                key_source,
+                model_fast,
+                explore_fast,
+                thinking,
+                effort,
+                show_reasoning: config.show_reasoning.unwrap_or(false),
+                live_output: config.live_output.unwrap_or(true),
+                cli: original,
+                instructions,
+                context_window,
+                context_tokens,
+                probe_local_window: false,
+                served_window: None,
+                max_turns,
+                stall_rounds: config
+                    .stall_rounds
+                    .unwrap_or(crate::engine::progress::STALL_ROUNDS),
+                timeout: timeout.map(Duration::from_secs),
+                max_output_tokens,
+                prices,
+                subagent_max_turns,
+                debug,
+                verbose,
+            },
             verify_commands,
             verify_timeout,
             verify_idle,
             web_search: file.web_search.take().unwrap_or_default(),
-            subagent_max_turns,
             dump_system_prompt: cli.dump_system_prompt,
             no_auto: cli.no_auto,
-            debug,
-            verbose,
         })
     }
 }
@@ -1433,6 +1489,40 @@ mod tests {
         assert_eq!(profile.model.as_deref(), Some("m"));
         let provider: ProviderConfig = profile.provider.unwrap().into();
         assert_eq!(provider.name, "deepseek");
+    }
+
+    #[test]
+    fn profile_runtime_changes_deadline_and_stall_without_replacing_startup_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut cli = Cli::parse_from(["cove"]);
+        cli.cwd = directory.path().to_owned();
+        cli.data_dir = Some(directory.path().to_owned());
+        cli.config = None;
+        cli.profile = None;
+        cli.permission = None;
+        cli.timeout = None;
+        let raw = serde_json::json!({
+            "model":"base", "provider":{"name":"openai","api_key":"test-key"},
+            "permission_mode":"ask", "stall_rounds":7, "done_verify_commands":[],
+            "profiles":{"short":{"permission_mode":"bypass","max_turn_minutes":2,
+                "stall_rounds":0, "done_verify_commands":["cargo test"]}}
+        });
+        let mut settings = Settings::load_with(cli.clone(), Some(raw.clone())).unwrap();
+        let permission = settings.permission;
+        settings.prompt = Some("pending".into());
+        cli.profile = Some("short".into());
+        let next = Settings::load_with(cli, Some(raw)).unwrap();
+        let warnings = settings.apply_runtime(next);
+        assert_eq!(settings.stall_rounds, 0);
+        assert_eq!(settings.timeout, Some(Duration::from_secs(120)));
+        assert_eq!(settings.permission, permission);
+        assert_eq!(settings.prompt.as_deref(), Some("pending"));
+        assert!(settings.verify_commands.is_empty());
+        assert!(
+            warnings
+                .iter()
+                .any(|s| s.contains("permission_mode") && s.contains("done_verify_commands"))
+        );
     }
 
     #[test]

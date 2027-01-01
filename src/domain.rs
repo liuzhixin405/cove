@@ -304,6 +304,26 @@ pub struct Usage {
     pub cache_write_1h: u64,
 }
 
+impl Usage {
+    pub fn saturating_add(self, other: Self) -> Self {
+        self.combine(other, u64::saturating_add)
+    }
+
+    pub fn saturating_sub(self, other: Self) -> Self {
+        self.combine(other, u64::saturating_sub)
+    }
+
+    fn combine(self, other: Self, op: fn(u64, u64) -> u64) -> Self {
+        Self {
+            input: op(self.input, other.input),
+            output: op(self.output, other.output),
+            cache_read: op(self.cache_read, other.cache_read),
+            cache_write: op(self.cache_write, other.cache_write),
+            cache_write_1h: op(self.cache_write_1h, other.cache_write_1h),
+        }
+    }
+}
+
 fn is_zero(value: &u64) -> bool {
     *value == 0
 }

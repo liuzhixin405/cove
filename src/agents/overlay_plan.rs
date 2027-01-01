@@ -323,7 +323,7 @@ pub async fn decide(
                 prepared,
                 concurrency,
                 crate::engine::estimate::factor(hub.store.root()),
-                hub.settings.prices,
+                hub.settings.snapshot().prices,
             );
             let answer = input
                 .ask_or_fallback(

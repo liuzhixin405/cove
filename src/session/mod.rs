@@ -102,17 +102,7 @@ pub struct ModelSpend {
 impl ModelSpend {
     pub fn add(&mut self, other: &ModelSpend) {
         self.calls = self.calls.saturating_add(other.calls);
-        self.usage.input = self.usage.input.saturating_add(other.usage.input);
-        self.usage.output = self.usage.output.saturating_add(other.usage.output);
-        self.usage.cache_read = self.usage.cache_read.saturating_add(other.usage.cache_read);
-        self.usage.cache_write = self
-            .usage
-            .cache_write
-            .saturating_add(other.usage.cache_write);
-        self.usage.cache_write_1h = self
-            .usage
-            .cache_write_1h
-            .saturating_add(other.usage.cache_write_1h);
+        self.usage = self.usage.saturating_add(other.usage);
         self.cost = self.cost.zip(other.cost).map(|(a, b)| a + b);
     }
 }
@@ -121,14 +111,7 @@ impl Accounting {
     /// Adds one model response: its usage, its cost (`None` makes the total unknown) and
     /// the per-model spend of the model that answered.
     pub fn add_response(&mut self, response: &crate::domain::ModelResponse, cost: Option<f64>) {
-        let usage = &mut self.usage;
-        usage.input = usage.input.saturating_add(response.usage.input);
-        usage.output = usage.output.saturating_add(response.usage.output);
-        usage.cache_read = usage.cache_read.saturating_add(response.usage.cache_read);
-        usage.cache_write = usage.cache_write.saturating_add(response.usage.cache_write);
-        usage.cache_write_1h = usage
-            .cache_write_1h
-            .saturating_add(response.usage.cache_write_1h);
+        self.usage = self.usage.saturating_add(response.usage);
         self.cost = self.cost.zip(cost).map(|(a, b)| a + b);
         if let Some(model) = response.model.as_ref().filter(|model| !model.is_empty()) {
             self.by_model
@@ -145,8 +128,12 @@ impl Accounting {
         }
     }
 
-    /// Adds the per-model records of `other` (a sub-agent's spend).
-    pub fn merge_models(&mut self, other: &Accounting) {
+    /// Child workspace edits do not count as parent file edits.
+    pub fn add_spend(&mut self, other: &Accounting) {
+        self.model_calls = self.model_calls.saturating_add(other.model_calls);
+        self.usage = self.usage.saturating_add(other.usage);
+        self.cost = self.cost.map(|cost| cost + other.cost.unwrap_or(0.0));
+        self.api_ms = self.api_ms.saturating_add(other.api_ms);
         for (model, spend) in &other.by_model {
             self.by_model
                 .entry(model.clone())
@@ -156,6 +143,31 @@ impl Accounting {
                 })
                 .add(spend);
         }
+    }
+
+    pub(crate) fn spend_since(&self, before: &Self) -> Self {
+        let difference =
+            |now: Option<f64>, old: Option<f64>| now.zip(old).map(|(a, b)| (a - b).max(0.0));
+        let mut delta = Self {
+            usage: self.usage.saturating_sub(before.usage),
+            model_calls: self.model_calls.saturating_sub(before.model_calls),
+            api_ms: self.api_ms.saturating_sub(before.api_ms),
+            cost: difference(self.cost, before.cost),
+            ..Self::default()
+        };
+        for (name, now) in &self.by_model {
+            let change = match before.by_model.get(name) {
+                Some(old) if old == now => continue,
+                Some(old) => ModelSpend {
+                    calls: now.calls.saturating_sub(old.calls),
+                    usage: now.usage.saturating_sub(old.usage),
+                    cost: difference(now.cost, old.cost),
+                },
+                None => now.clone(),
+            };
+            delta.by_model.insert(name.clone(), change);
+        }
+        delta
     }
 }
 

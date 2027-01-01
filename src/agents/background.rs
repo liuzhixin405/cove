@@ -35,7 +35,7 @@ use crate::{
     engine::turn::TurnHook,
     safety::permission::{Authorizer, Decision, Effect, Mode},
     session::workspace::Workspace,
-    session::{Accounting, CallState, Session, SessionPersistence, State, new_id, now},
+    session::{CallState, Session, SessionPersistence, State, new_id, now},
     tools::ToolOutput,
 };
 
@@ -669,31 +669,6 @@ impl TurnHook for NoticeHook {
     }
 }
 
-/// Spend in `now` that `before` did not include.
-fn delta(now: &Accounting, before: &Accounting) -> Accounting {
-    Accounting {
-        usage: crate::domain::Usage {
-            input: now.usage.input.saturating_sub(before.usage.input),
-            output: now.usage.output.saturating_sub(before.usage.output),
-            cache_read: now.usage.cache_read.saturating_sub(before.usage.cache_read),
-            cache_write: now
-                .usage
-                .cache_write
-                .saturating_sub(before.usage.cache_write),
-            cache_write_1h: now
-                .usage
-                .cache_write_1h
-                .saturating_sub(before.usage.cache_write_1h),
-        },
-        model_calls: now.model_calls.saturating_sub(before.model_calls),
-        cost: now
-            .cost
-            .zip(before.cost)
-            .map(|(now, before)| (now - before).max(0.0)),
-        ..Default::default()
-    }
-}
-
 const BACKGROUND_NOTE: &str = "You run in the background: nobody watches you live and you cannot ask the user. \
     Work autonomously within the assigned scope and finish with a self-contained report (what changed, checks and their results, what remains).";
 
@@ -781,11 +756,12 @@ impl AgentHub {
         } else {
             (None, None, None)
         };
+        let run = self.settings.snapshot();
         let mut session = Session::new(
             worktree.clone().unwrap_or_else(|| self.root.clone()),
-            self.settings.protocol.clone(),
-            self.settings.model.clone(),
-            self.settings.prices,
+            run.protocol.clone(),
+            run.model.clone(),
+            run.prices,
         );
         session.id = id.clone();
         if let Some(path) = &worktree {
@@ -1015,7 +991,7 @@ impl AgentHub {
             &kind.name,
             &model
                 .clone()
-                .unwrap_or_else(|| self.settings.catalog.task_model()),
+                .unwrap_or_else(|| self.settings.snapshot().catalog.task_model()),
             &record.description,
         );
         let authorizer = Arc::new(BackgroundAuthorizer {
@@ -1064,7 +1040,7 @@ impl AgentHub {
         };
         progress.attach(None);
         let _ = forward.await;
-        let spent = delta(&session.accounting, &record.reported);
+        let spent = session.accounting.spend_since(&record.reported);
         self.ledger.record_background(&spent);
         record.reported = session.accounting.clone();
         record.report = crate::text::clip(
@@ -1652,7 +1628,7 @@ impl AgentHub {
                 },
                 record.state.label(),
                 crate::text::short(&record.reason, 40),
-                self.settings.model,
+                self.settings.snapshot().model,
                 record
                     .reported
                     .cost
@@ -2182,19 +2158,50 @@ mod tests {
 
     #[test]
     fn spend_delta_is_what_was_not_reported() {
+        use crate::session::{Accounting, ModelSpend};
+        let model = |calls, cost| ModelSpend {
+            calls,
+            cost,
+            usage: crate::domain::Usage {
+                input: calls * 10,
+                cache_write: calls * 3,
+                cache_write_1h: calls * 2,
+                ..Default::default()
+            },
+        };
         let before = Accounting {
             model_calls: 2,
             cost: Some(0.5),
+            api_ms: 60,
+            by_model: [("a".into(), model(2, Some(0.5)))].into(),
+            usage: model(2, None).usage,
             ..Accounting::default()
         };
         let now = Accounting {
             model_calls: 5,
             cost: Some(0.75),
+            api_ms: 90,
+            by_model: [
+                ("a".into(), model(3, Some(0.75))),
+                ("b".into(), model(2, None)),
+            ]
+            .into(),
+            usage: model(5, None).usage,
+            lines_added: 3,
             ..Accounting::default()
         };
-        let spent = delta(&now, &before);
+        let spent = now.spend_since(&before);
         assert_eq!(spent.model_calls, 3);
         assert_eq!(spent.cost, Some(0.25));
-        assert_eq!(delta(&Accounting::default(), &before).cost, None);
+        assert_eq!(spent.api_ms, 30);
+        assert_eq!(spent.by_model["a"], model(1, Some(0.25)));
+        assert_eq!(Accounting::default().spend_since(&before).cost, None);
+        let mut parent = before;
+        parent.add_spend(&spent);
+        parent.add_spend(&now.spend_since(&now));
+        assert_eq!(parent.usage, now.usage);
+        assert_eq!(parent.api_ms, now.api_ms);
+        assert_eq!(parent.by_model, now.by_model);
+        assert_eq!(parent.lines_added, 0);
     }
 }

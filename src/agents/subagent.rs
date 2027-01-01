@@ -1053,7 +1053,7 @@ fn parallel_kind(kind: &AgentType) -> bool {
 /// Read-only foreground agents of one batch running at once (as `execute_plan`).
 pub const PARALLEL_READONLY: usize = 4;
 
-pub struct SubAgentSettings {
+pub struct SubAgentRun {
     pub max_turns: u32,
     /// Rounds without progress that stop a sub-agent (`stall_rounds`; 0 = off).
     pub stall_rounds: u32,
@@ -1063,20 +1063,34 @@ pub struct SubAgentSettings {
     pub max_output_tokens: u32,
     pub prices: Option<(f64, f64)>,
     pub context_tokens: usize,
-    pub project_context: Option<String>,
     pub model: String,
     pub protocol: String,
-    pub max_background: usize,
-    pub experimental: bool,
-    pub regression_command: Option<String>,
     pub catalog: Arc<dyn ModelCatalog>,
     /// `explore_model`: explore on the fast model (default) or the main one.
     pub explore_fast: bool,
+}
+
+pub struct SubAgentSettings {
+    pub(crate) run: Mutex<Arc<SubAgentRun>>,
+    pub project_context: Option<String>,
+    pub max_background: usize,
+    pub experimental: bool,
+    pub regression_command: Option<String>,
     /// `overlay_check`: the compile check of overlay items' shared check slot.
     pub overlay_check: Option<String>,
     /// `mergiraf_path` (trusted config only), else `mergiraf` on PATH; `None`: no
     /// structural merge.
     pub mergiraf: Option<PathBuf>,
+}
+
+impl SubAgentSettings {
+    pub(crate) fn snapshot(&self) -> Arc<SubAgentRun> {
+        self.run.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) fn update(&self, next: SubAgentRun) {
+        *self.run.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(next);
+    }
 }
 
 pub struct HubParts {
@@ -1208,7 +1222,7 @@ impl AgentHub {
 
     /// Whether explore runs on a fast model different from the main one.
     pub fn explore_on_fast(&self) -> bool {
-        let fast = self.settings.catalog.fast_model();
+        let fast = self.settings.snapshot().catalog.fast_model();
         self.types
             .get("explore")
             .ok()
@@ -1218,7 +1232,8 @@ impl AgentHub {
 
     /// The model a run of `kind` requests; `None` keeps the current task's model.
     pub fn model_for(&self, kind: &AgentType) -> Option<String> {
-        tier_for(kind, self.settings.explore_fast).resolve(&*self.settings.catalog)
+        let run = self.settings.snapshot();
+        tier_for(kind, run.explore_fast).resolve(&*run.catalog)
     }
 
     pub fn next_id(&self, prefix: &str) -> String {
@@ -1323,35 +1338,33 @@ impl AgentHub {
             instructions.push_str("\n\n");
             instructions.push_str(&extra);
         }
-        let catalog = &self.settings.catalog;
+        let run = self.settings.snapshot();
+        let catalog = &run.catalog;
         let serving = model.clone().unwrap_or_else(|| catalog.task_model());
         let (context_tokens, max_output) = if serving == catalog.main_model() {
-            (
-                self.settings.context_tokens,
-                self.settings.max_output_tokens,
-            )
+            (run.context_tokens, run.max_output_tokens)
         } else {
             let (tokens, output) = catalog.budget(&serving);
-            (tokens, output.min(self.settings.max_output_tokens))
+            (tokens, output.min(run.max_output_tokens))
         };
-        let max_turns = kind.max_turns.map_or(self.settings.max_turns, |cap| {
-            cap.min(self.settings.max_turns)
-        });
+        let max_turns = kind
+            .max_turns
+            .map_or(run.max_turns, |cap| cap.min(run.max_turns));
         Ok(Agent::new(
             self.provider.clone(),
             tools,
             Limits {
                 max_turns,
                 max_output_tokens: max_output.max(1),
-                prices: self.settings.prices,
+                prices: run.prices,
             },
         )?
         .with_bookkeeping_provider(self.bookkeeping_provider.clone())
         .with_retry_mode(self.permission.clone())
         .with_model(model)
         .with_pricing(pricing(catalog))
-        .with_stall_rounds(self.settings.stall_rounds)
-        .with_compact_ahead(self.settings.compact_ahead)
+        .with_stall_rounds(run.stall_rounds)
+        .with_compact_ahead(run.compact_ahead)
         .with_context_tokens(context_tokens)?
         .with_project_context(self.settings.project_context.clone())
         .with_instructions(Some(instructions))
@@ -1449,7 +1462,7 @@ impl AgentHub {
         };
         let requested = model
             .clone()
-            .unwrap_or_else(|| self.settings.catalog.task_model());
+            .unwrap_or_else(|| self.settings.snapshot().catalog.task_model());
         self.activity.start(
             &request.id,
             request.kind,
@@ -1809,6 +1822,7 @@ impl WithSubAgent {
 impl ToolExecutor for WithSubAgent {
     fn definitions(&self) -> Vec<ToolDefinition> {
         let mut definitions = self.inner.definitions();
+        let max_turns = self.hub.settings.snapshot().max_turns;
         definitions.push(ToolDefinition {
             name: "agent".into(),
             description: format!(
@@ -1822,15 +1836,15 @@ impl ToolExecutor for WithSubAgent {
                  Its prompt: the question (not your guess to confirm), facts you have, directions ruled out, and thoroughness (quick, normal or thorough). \
                  It answers with Conclusion, Evidence (path:line) and Not determined: cite the evidence without re-reading it; read only the key lines \
                  before changing code on it or when it contradicts what you know. [未核实] or citations: none means a lead, not a fact.",
-                if self.hub.settings.max_turns == u32::MAX {
+                if max_turns == u32::MAX {
                     // No call limit (0092): it stops when it makes no progress.
                     String::new()
                 } else {
-                    format!(" (at most {} model calls)", self.hub.settings.max_turns)
+                    format!(" (at most {max_turns} model calls)")
                 },
                 self.hub.types.summary(),
                 if self.hub.explore_on_fast() { "fast" } else { "main" },
-                explore::EXPLORE_MAX_TURNS.min(self.hub.settings.max_turns)
+                explore::EXPLORE_MAX_TURNS.min(max_turns)
             ),
             schema: json!({"type":"object","properties":{
                 "description":{"type":"string","description":"3-8 word label"},

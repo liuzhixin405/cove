@@ -25,7 +25,7 @@ use crate::{
     app::ui::{ConsoleInput, ReplInput, consume_events, print_error, print_report, print_text},
     config::Settings,
     domain::{Block, Error, Message, Progress, Provider, Result, UserInput},
-    engine::agent::{Agent, Ledger, Limits},
+    engine::agent::{Agent, Ledger},
     extensions::hooks::{HookState, Hooks, Lifecycle},
     extensions::mcp::{Mcp, McpArgs},
     extensions::{Catalog, HookEvent, Registry},
@@ -150,13 +150,8 @@ pub(crate) async fn assemble(
     let diagnostics = Arc::new(
         crate::app::diagnostics::Diagnostics::new(store.root()).with_secret(&settings.api_key),
     );
-    diagnostics.trace.set_echo(settings.debug);
-    crate::app::blocks::VERBOSE.store(settings.verbose, std::sync::atomic::Ordering::Relaxed);
-    // The key cove uses must not reach the commands the model runs.
-    crate::process::secrets::protect_key_source(&settings.key_source);
+    crate::commands::model::configure_process(&diagnostics, &settings);
     let router = crate::commands::model::new_router(&settings)?;
-    crate::app::ui::set_show_reasoning(settings.show_reasoning);
-    crate::app::ui::set_live_output(settings.live_output);
     // `purpose` is what the router assumes for a request that names no model.
     let traced = |inner: Arc<dyn Provider>, purpose: Purpose| -> Arc<dyn Provider> {
         let router = router.clone();
@@ -281,18 +276,6 @@ pub(crate) async fn assemble(
         .map_err(|err| Error::Tool(format!("project context failed: {err}")))?
     };
     let ledger = Arc::new(Ledger::default());
-    let output_policy = Arc::new(crate::engine::tool_output::OutputPolicy::new(
-        settings.context_window,
-        Some(store.root().join("tool-outputs")),
-    ));
-    {
-        let policy = output_policy.clone();
-        let data_dir = store.root().to_path_buf();
-        tokio::task::spawn_blocking(move || {
-            policy.prune();
-            crate::agents::overlay_plan::prune_kept(&data_dir);
-        });
-    }
     let readonly: Arc<dyn ToolExecutor> = Arc::new(AllowedTools {
         inner: Arc::new(LocalTools::new(
             settings.cwd.clone(),
@@ -393,11 +376,7 @@ pub(crate) async fn assemble(
     let mut agent = Agent::new(
         provider.clone(),
         agent_tools,
-        Limits {
-            max_turns: settings.max_turns,
-            max_output_tokens: settings.max_output_tokens,
-            prices: settings.prices,
-        },
+        crate::commands::model::main_limits(&settings),
     )?
     .mark_foreground()
     // Compaction and diagnostic analysis are bookkeeping: an overloaded request
@@ -406,15 +385,11 @@ pub(crate) async fn assemble(
         traced(router.background(), Purpose::Background),
         "session",
     ))
-    .with_stall_rounds(settings.stall_rounds)
-    .with_compact_ahead(settings.compact_ahead())
     .with_work_tree(sessions.snapshots.clone().map(
         |snapshots| -> Arc<dyn crate::engine::progress::WorkTree> {
             Arc::new(crate::session::snapshot::SnapshotTree(snapshots))
         },
     ))
-    .with_context_tokens(settings.context_tokens)?
-    .with_instructions(settings.instructions.clone())
     .with_verifier(
         gates
             .verifier
@@ -430,7 +405,6 @@ pub(crate) async fn assemble(
     ))))
     .with_user_input(input.clone())
     .with_model_policy(router.clone())
-    .with_output_policy(output_policy)
     .with_turn_hook(Arc::new(crate::engine::subdir_hints::SubdirHints::new(
         settings.cwd.clone(),
     )))
@@ -467,6 +441,12 @@ pub(crate) async fn assemble(
                 u32::try_from(minutes).unwrap_or(u32::MAX)
             }),
     )));
+    let policy = crate::commands::model::configure_task(&mut agent, &settings, store.root())?;
+    let data_dir = store.root().to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        policy.prune();
+        crate::agents::overlay_plan::prune_kept(&data_dir);
+    });
     for hook in sessions.hooks() {
         agent = agent.with_turn_hook(hook);
     }

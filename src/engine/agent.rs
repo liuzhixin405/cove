@@ -772,37 +772,16 @@ fn steer_waiting(
     })
 }
 
-pub fn add_spend(total: &mut Accounting, spent: &Accounting) {
-    total.model_calls = total.model_calls.saturating_add(spent.model_calls);
-    total.usage.input = total.usage.input.saturating_add(spent.usage.input);
-    total.usage.output = total.usage.output.saturating_add(spent.usage.output);
-    total.usage.cache_read = total
-        .usage
-        .cache_read
-        .saturating_add(spent.usage.cache_read);
-    total.usage.cache_write = total
-        .usage
-        .cache_write
-        .saturating_add(spent.usage.cache_write);
-    total.usage.cache_write_1h = total
-        .usage
-        .cache_write_1h
-        .saturating_add(spent.usage.cache_write_1h);
-    total.cost = total.cost.map(|cost| cost + spent.cost.unwrap_or(0.0));
-    total.api_ms = total.api_ms.saturating_add(spent.api_ms);
-    total.merge_models(spent);
-}
-
 impl Ledger {
     pub fn record(&self, spent: &Accounting) {
         if let Ok(mut state) = self.state.lock() {
-            add_spend(
-                state.spent.get_or_insert_with(|| Accounting {
+            state
+                .spent
+                .get_or_insert_with(|| Accounting {
                     cost: Some(0.0),
                     ..Accounting::default()
-                }),
-                spent,
-            );
+                })
+                .add_spend(spent);
         }
     }
 
@@ -810,13 +789,13 @@ impl Ledger {
     /// into the parent session at its next tool round or between tasks.
     pub fn record_background(&self, spent: &Accounting) {
         if let Ok(mut state) = self.state.lock() {
-            add_spend(
-                state.background.get_or_insert_with(|| Accounting {
+            state
+                .background
+                .get_or_insert_with(|| Accounting {
                     cost: Some(0.0),
                     ..Accounting::default()
-                }),
-                spent,
-            );
+                })
+                .add_spend(spent);
         }
     }
 
@@ -1033,7 +1012,7 @@ impl Agent {
         self
     }
 
-    /// Live changes of prices and output cap; callers validate the values.
+    /// Live changes of call limits, prices and output cap; callers validate the values.
     pub fn limits_mut(&mut self) -> &mut Limits {
         &mut self.limits
     }
@@ -1042,8 +1021,20 @@ impl Agent {
         &self.limits
     }
 
-    pub fn set_instructions(&mut self, instructions: Option<String>) {
+    pub(crate) fn configure_task(
+        &mut self,
+        context_tokens: usize,
+        instructions: Option<String>,
+        stall_rounds: u32,
+        compact_ahead: bool,
+        output: Arc<OutputPolicy>,
+    ) -> Result<()> {
+        self.set_context_tokens(context_tokens)?;
         self.instructions = instructions;
+        self.stall_rounds = stall_rounds;
+        self.compact_ahead = compact_ahead;
+        self.output = output;
+        Ok(())
     }
 
     /// Current context budget in estimated tokens.
@@ -1084,12 +1075,6 @@ impl Agent {
         }
         self.context_limit.store(tokens, Ordering::Relaxed);
         Ok(())
-    }
-
-    /// Per-tool result caps and masking of old tool outputs (default: 128K window, no masking).
-    pub fn with_output_policy(mut self, policy: Arc<OutputPolicy>) -> Self {
-        self.output = policy;
-        self
     }
 
     /// Legacy byte limit, converted at three bytes per token.
@@ -2317,33 +2302,7 @@ impl Agent {
             .map_err(|_| Error::Limit("模型调用计数溢出".into()))?;
         {
             report.round.clear();
-            report.usage = Usage {
-                input: session
-                    .accounting
-                    .usage
-                    .input
-                    .saturating_sub(before_usage.input),
-                output: session
-                    .accounting
-                    .usage
-                    .output
-                    .saturating_sub(before_usage.output),
-                cache_read: session
-                    .accounting
-                    .usage
-                    .cache_read
-                    .saturating_sub(before_usage.cache_read),
-                cache_write: session
-                    .accounting
-                    .usage
-                    .cache_write
-                    .saturating_sub(before_usage.cache_write),
-                cache_write_1h: session
-                    .accounting
-                    .usage
-                    .cache_write_1h
-                    .saturating_sub(before_usage.cache_write_1h),
-            };
+            report.usage = session.accounting.usage.saturating_sub(before_usage);
             report.tools_failed = session.task_failures;
             report.estimated_cost = turn_cost(session.accounting.cost, before_cost);
         }
@@ -2541,7 +2500,7 @@ impl Agent {
         if let Some(ledger) = ledger {
             session.accounting.cost = previous_cost;
             if let Some(spent) = ledger.take() {
-                add_spend(&mut session.accounting, &spent);
+                session.accounting.add_spend(&spent);
             }
             persistence.save(session)?;
         }
@@ -2551,7 +2510,7 @@ impl Agent {
             .as_ref()
             .and_then(|ledger| ledger.take_background())
         {
-            add_spend(&mut session.accounting, &spent);
+            session.accounting.add_spend(&spent);
             persistence.save(session)?;
         }
         let output = match executed {
@@ -2642,7 +2601,7 @@ impl Agent {
         if let Some(ledger) = ledger {
             session.accounting.cost = previous_cost;
             if let Some(spent) = ledger.take() {
-                add_spend(&mut session.accounting, &spent);
+                session.accounting.add_spend(&spent);
             }
             persistence.save(session)?;
         }
@@ -3069,8 +3028,7 @@ impl Agent {
                 }
             };
             report.model_calls += 1;
-            report.usage.input = report.usage.input.saturating_add(response.usage.input);
-            report.usage.output = report.usage.output.saturating_add(response.usage.output);
+            report.usage = report.usage.saturating_add(response.usage);
             if response.model.is_some() {
                 session.task_model.clone_from(&response.model);
             }
@@ -3171,7 +3129,7 @@ impl Agent {
                 }
                 if let Some(spent) = self.ledger.as_ref().and_then(|ledger| ledger.take()) {
                     // All of it, cache tokens and per-model records included.
-                    add_spend(&mut session.accounting, &spent);
+                    session.accounting.add_spend(&spent);
                     persistence.save(session)?;
                 }
                 if machine.on_idle_reply(false, nudge.is_some())
@@ -3383,7 +3341,7 @@ impl Agent {
                         None => review.review(session, near_limit, review_cancel).await,
                     };
                     if let Some(spent) = self.ledger.as_ref().and_then(|ledger| ledger.take()) {
-                        add_spend(&mut session.accounting, &spent);
+                        session.accounting.add_spend(&spent);
                         persistence.save(session)?;
                     }
                     match step? {

@@ -10,14 +10,14 @@ use crate::{
     agents::background::MAIN,
     agents::lifecycle::Kind,
     agents::subagent::{
-        AgentHub, HubParts, ModelCatalog, SerialAuthorizer, SubAgentSettings, ToolScope,
-        TypeRegistry,
+        AgentHub, HubParts, ModelCatalog, SerialAuthorizer, SubAgentRun, SubAgentSettings,
+        ToolScope, TypeRegistry,
     },
     app::ui::print_text,
     app::{Application, fresh, validate_identity},
     config::Settings,
     domain::{Error, Progress, Provider, Result, UserInput},
-    engine::agent::{Ledger, add_spend},
+    engine::agent::Ledger,
     model::routing::{ModelPolicy, ModelRouter},
     safety::permission::Authorizer,
     session::workspace::Workspace,
@@ -123,6 +123,21 @@ pub(crate) fn catalog(settings: &Settings, router: Arc<ModelRouter>) -> Arc<dyn 
             .cloned()
             .unwrap_or_default(),
     })
+}
+
+pub(crate) fn run_settings(settings: &Settings, catalog: Arc<dyn ModelCatalog>) -> SubAgentRun {
+    SubAgentRun {
+        max_turns: settings.subagent_max_turns,
+        stall_rounds: settings.stall_rounds,
+        compact_ahead: settings.compact_ahead(),
+        max_output_tokens: settings.max_output_tokens,
+        prices: settings.prices,
+        context_tokens: settings.context_tokens,
+        model: settings.model.clone(),
+        protocol: format!("{:?}", settings.protocol),
+        catalog,
+        explore_fast: settings.explore_fast,
+    }
 }
 
 /// Builds the sub-agent hub; tool factories re-root the file and shell tools per scope.
@@ -236,20 +251,11 @@ pub(crate) fn hub(
         factory,
         types,
         settings: SubAgentSettings {
-            max_turns: settings.subagent_max_turns,
-            stall_rounds: settings.stall_rounds,
-            compact_ahead: settings.compact_ahead(),
-            max_output_tokens: settings.max_output_tokens,
-            prices: settings.prices,
-            context_tokens: settings.context_tokens,
+            run: std::sync::Mutex::new(Arc::new(run_settings(settings, catalog))),
             project_context: Some(project_context),
-            model: settings.model.clone(),
-            protocol: format!("{:?}", settings.protocol),
             max_background,
             experimental,
             regression_command,
-            catalog,
-            explore_fast: settings.explore_fast,
             overlay_check,
             mergiraf,
         },
@@ -271,7 +277,7 @@ pub(crate) fn hub(
 /// Background spend recorded since the last tool round goes into the session.
 pub(crate) fn absorb(app: &mut Application) -> Result<()> {
     if let Some(spent) = app.agents.ledger.take_background() {
-        add_spend(&mut app.session.accounting, &spent);
+        app.session.accounting.add_spend(&spent);
         app.store.save(&app.session)?;
     }
     Ok(())
