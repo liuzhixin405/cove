@@ -45,16 +45,22 @@ pub fn tool_title(name: &str, input: &Value) -> String {
             if let Some(offset) = offset.and_then(Value::as_u64) {
                 detail.push_str(&format!(":{offset}"));
             }
-            ("读取", detail)
+            (crate::tr!("app.read"), detail)
         }
-        "write" => ("写入", path().unwrap_or_default().to_owned()),
-        "edit" => ("编辑", path().unwrap_or_default().to_owned()),
+        "write" => (
+            crate::tr!("app.write"),
+            path().unwrap_or_default().to_owned(),
+        ),
+        "edit" => (
+            crate::tr!("app.edit"),
+            path().unwrap_or_default().to_owned(),
+        ),
         "glob" => {
             let mut detail = field(input, &["pattern"]).unwrap_or_default().to_owned();
             if input["include_ignored"] == true {
-                detail.push_str(" · 含被忽略的文件");
+                detail.push_str(crate::tr!("app.ignored"));
             }
-            ("查找文件", detail)
+            (crate::tr!("app.glob"), detail)
         }
         "grep" => {
             let mut detail = format!("\"{}\"", field(input, &["pattern"]).unwrap_or_default());
@@ -62,22 +68,22 @@ pub fn tool_title(name: &str, input: &Value) -> String {
                 detail.push_str(&format!(" · {scope}"));
             }
             if input["include_ignored"] == true {
-                detail.push_str(" · 含被忽略的文件");
+                detail.push_str(crate::tr!("app.ignored"));
             }
-            ("搜索", detail)
+            (crate::tr!("app.search"), detail)
         }
         "repo_map" => (
-            "代码结构",
+            crate::tr!("app.structure"),
             field(input, &["query", "path"])
                 .unwrap_or_default()
                 .to_owned(),
         ),
         "shell" => (
-            "运行",
+            crate::tr!("app.run"),
             field(input, &["command"]).unwrap_or_default().to_owned(),
         ),
         "shell_task" => (
-            "后台命令",
+            crate::tr!("app.background"),
             format!(
                 "{} {}",
                 field(input, &["action"]).unwrap_or_default(),
@@ -89,14 +95,14 @@ pub fn tool_title(name: &str, input: &Value) -> String {
             .trim()
             .to_owned(),
         ),
-        "question" | "ask_user" => ("提问", String::new()),
-        "todo" => ("更新待办", String::new()),
+        "question" | "ask_user" => (crate::tr!("app.question"), String::new()),
+        "todo" => (crate::tr!("app.todo"), String::new()),
         "web_fetch" | "fetch" => (
-            "获取网页",
+            crate::tr!("app.fetch"),
             field(input, &["url"]).unwrap_or_default().to_owned(),
         ),
         "web_search" => (
-            "搜索网页",
+            crate::tr!("app.web_search"),
             field(input, &["query"]).unwrap_or_default().to_owned(),
         ),
         "browser" => {
@@ -105,9 +111,9 @@ pub fn tool_title(name: &str, input: &Value) -> String {
                 .unwrap_or_default()
                 .to_owned();
             match action {
-                "open" | "navigate" => ("打开网页", target),
-                "snapshot" => ("读取页面", target),
-                "click" => ("点击页面", target),
+                "open" | "navigate" => (crate::tr!("app.browser_open"), target),
+                "snapshot" => (crate::tr!("app.browser_read"), target),
+                "click" => (crate::tr!("app.browser_click"), target),
                 "type" => {
                     let text = field(input, &["text", "value"]).unwrap_or_default();
                     let detail = if text.is_empty() {
@@ -117,16 +123,19 @@ pub fn tool_title(name: &str, input: &Value) -> String {
                             .trim_start_matches(" · ")
                             .to_owned()
                     };
-                    ("输入页面", detail)
+                    (crate::tr!("app.browser_type"), detail)
                 }
-                "press" => ("按键页面", target),
+                "press" => (crate::tr!("app.browser_press"), target),
                 "select" => {
                     let choice = field(input, &["value", "text"]).unwrap_or_default();
-                    ("选择页面项", format!("{target} {choice}").trim().to_owned())
+                    (
+                        crate::tr!("app.browser_select"),
+                        format!("{target} {choice}").trim().to_owned(),
+                    )
                 }
-                "hover" => ("悬停页面", target),
+                "hover" => (crate::tr!("app.browser_hover"), target),
                 "scroll" => (
-                    "滚动页面",
+                    crate::tr!("app.browser_scroll"),
                     if target.is_empty() {
                         field(input, &["direction"]).unwrap_or("down").to_owned()
                     } else {
@@ -144,23 +153,26 @@ pub fn tool_title(name: &str, input: &Value) -> String {
                                 .join(", ")
                         })
                         .unwrap_or_default();
-                    ("上传文件", files)
+                    (crate::tr!("app.upload"), files)
                 }
                 "screenshot" => (
-                    "网页截图",
+                    crate::tr!("app.screenshot"),
                     field(input, &["output", "url", "page"])
                         .unwrap_or("browser-screenshot.png")
                         .to_owned(),
                 ),
-                "tabs" => ("浏览器标签页", target),
-                "back" => ("网页后退", target),
-                "reload" => ("刷新网页", target),
-                "close" => ("关闭浏览器", target),
-                _ => ("浏览器", format!("{action} {target}").trim().to_owned()),
+                "tabs" => (crate::tr!("app.tabs"), target),
+                "back" => (crate::tr!("app.browser_back"), target),
+                "reload" => (crate::tr!("app.browser_reload"), target),
+                "close" => (crate::tr!("app.browser_close"), target),
+                _ => (
+                    crate::tr!("app.browser"),
+                    format!("{action} {target}").trim().to_owned(),
+                ),
             }
         }
         "task" | "agent" | "subagent" => (
-            "子代理",
+            crate::tr!("app.agent"),
             field(input, &["description", "prompt", "task"])
                 .unwrap_or_default()
                 .to_owned(),
@@ -169,9 +181,9 @@ pub fn tool_title(name: &str, input: &Value) -> String {
             let action = field(input, &["action"]).unwrap_or("call");
             let server = field(input, &["server"]).unwrap_or_default();
             let detail = match action {
-                "servers" => "服务器列表".to_owned(),
-                "tools" => format!("{server} 工具列表").trim().to_owned(),
-                "resources" => format!("{server} 资源列表").trim().to_owned(),
+                "servers" => crate::tr!("app.servers").to_owned(),
+                "tools" => crate::trf!("app.tools").trim().to_owned(),
+                "resources" => crate::trf!("app.resources").trim().to_owned(),
                 "read" => {
                     let uri = field(input, &["uri"]).unwrap_or_default();
                     format!("{server} {uri}").trim().to_owned()
@@ -262,11 +274,7 @@ pub fn edit_preview(input: &Value) -> Vec<String> {
         .collect();
     if rows.len() > SHOWN {
         rows.truncate(SHOWN - 2);
-        rows.push(format!(
-            "  {DIM}│ …… 共 +{} −{} 行{RESET}",
-            added.len(),
-            removed.len()
-        ));
+        rows.push(crate::trf!("app.diff_total", added.len(), removed.len()));
     }
     rows
 }
@@ -449,9 +457,9 @@ pub fn tool_finished(name: &str, failed: bool, output: &str, id: u64, streamed: 
     let mut rows = summary(name, failed, output, streamed);
     if rows.is_empty() {
         rows.push(if failed {
-            "失败".into()
+            crate::tr!("app.tool_failed").into()
         } else {
-            "完成".into()
+            crate::tr!("app.tool_done").into()
         });
     }
     let last = rows.len() - 1;
@@ -480,7 +488,7 @@ fn tail(text: &str, count: usize) -> Vec<String> {
     let skip = lines.len().saturating_sub(count);
     let mut out = Vec::new();
     if skip > 0 {
-        out.push(format!("… 前面还有 {skip} 行"));
+        out.push(crate::trf!("app.lines_skipped"));
     }
     out.extend(lines[skip..].iter().map(|line| clip(line, 160)));
     out
@@ -497,17 +505,17 @@ fn summary(name: &str, failed: bool, output: &str, streamed: bool) -> Vec<String
     // The refusal the model is told about (engine::agent::denied), in the user's words.
     if let Some(rest) = output.strip_prefix("The user denied this call (") {
         let reason = rest
-            .split_once("用户回复：")
-            .and_then(|(_, reason)| reason.split_once("). Do not retry"))
+            .split_once("; user reply: ")
+            .and_then(|(_, reason)| reason.rsplit_once("). Do not retry"))
             .map(|(reason, _)| reason.trim());
         return vec![match reason {
-            Some(reason) if !reason.is_empty() => format!("已拒绝：{reason}（已告诉模型）"),
-            _ => "已拒绝（已告诉模型）".into(),
+            Some(reason) if !reason.is_empty() => crate::trf!("app.denied_reason"),
+            _ => crate::tr!("app.denied").into(),
         }];
     }
     // engine::agent::unattended: approval was needed and nobody could be asked.
     if output.starts_with("This call needs approval, but nobody can be asked") {
-        return vec!["未执行：需要批准，但没有终端可以询问（已告诉模型）".into()];
+        return vec![crate::tr!("app.unattended").into()];
     }
     let display_output = crate::tools::external::unwrap_display(output);
     if failed && name != "shell" {
@@ -520,14 +528,16 @@ fn summary(name: &str, failed: bool, output: &str, streamed: bool) -> Vec<String
                 .rev()
                 .find_map(|line| line.split_once("[showing lines ").map(|(_, rest)| rest))
             {
-                let range = range.trim_end_matches(']').replace(" of ", "，共 ");
-                return vec![format!("第 {range} 行")];
+                let range = range
+                    .trim_end_matches(']')
+                    .replace(" of ", crate::tr!("app.of"));
+                return vec![crate::trf!("app.range")];
             }
-            vec![format!("{} 行", output.lines().count())]
+            vec![crate::trf!("app.lines", output.lines().count())]
         }
         "grep" => {
             if output.starts_with("No matches found") {
-                return vec!["没有匹配".into()];
+                return vec![crate::tr!("app.no_matches").into()];
             }
             let rows: Vec<&str> = output
                 .lines()
@@ -540,39 +550,46 @@ fn summary(name: &str, failed: bool, output: &str, streamed: bool) -> Vec<String
             files.sort_unstable();
             files.dedup();
             let more = if output.contains("\n... ") { "+" } else { "" };
-            vec![format!(
-                "{}{more} 处匹配，{} 个文件",
-                rows.len(),
-                files.len()
-            )]
+            vec![crate::trf!("app.matches", rows.len(), files.len())]
         }
         "glob" => {
             let rows = lines_of(output);
             if rows.is_empty() || output.starts_with("No files found") {
-                return vec!["没有文件".into()];
+                return vec![crate::tr!("app.no_files").into()];
             }
             // `... and N more` and `... search stopped` are notes, not files.
             let files = rows.iter().filter(|row| !row.starts_with("... ")).count();
             let more = if files < rows.len() { "+" } else { "" };
-            vec![format!("{files}{more} 个文件")]
+            vec![crate::trf!("app.files")]
         }
         "shell" => shell_summary(failed, output, streamed),
         "edit" => match edit_count(output) {
-            Some(count) => vec![format!("改了 {count} 处")],
+            Some(count) => vec![crate::trf!("app.replacements")],
             None => vec![clip(output, 160)],
         },
         "write" | "todo" => vec![clip(output, 160)],
-        // `[Qn] question\nAnswer: choice` per question: the answers are what the user
+        // `[Qn] question\nUser reply: choice` per question: the answers are what the user
         // wants to see confirmed, not the question again.
-        "question" | "ask_user" if output.contains("\nAnswer: ") => {
+        "question" | "ask_user"
+            if output
+                .lines()
+                .any(|line| line.starts_with("User reply: ") || line.starts_with("Answer: ")) =>
+        {
             let answers: Vec<&str> = output
                 .lines()
-                .filter_map(|line| line.strip_prefix("Answer: "))
+                .filter_map(|line| {
+                    line.strip_prefix("User reply: ")
+                        .or_else(|| line.strip_prefix("Answer: "))
+                })
                 .collect();
             vec![match answers.as_slice() {
-                [one] => clip(&format!("答：{one}"), 160),
+                [one] => clip(&crate::trf!("app.answer"), 160),
                 many => clip(
-                    &format!("{} 个问题，答：{}", many.len(), many.join("；")),
+                    &crate::trf!(
+                        "app.answers",
+                        many.len(),
+                        many.join(crate::tr!("app.answers_separator"))
+                    ),
                     160,
                 ),
             }]
@@ -593,14 +610,14 @@ fn summary(name: &str, failed: bool, output: &str, streamed: bool) -> Vec<String
                 .filter(|t| !t.trim().is_empty())
                 .or_else(|| display_output.lines().find_map(|l| l.strip_prefix("url: ")))
                 .unwrap_or_default();
-            vec![clip(&format!("{page} · {title} · {refs} 个元素"), 160)]
+            vec![clip(&crate::trf!("app.elements"), 160)]
         }
         _ => {
             let rows = lines_of(display_output);
             match rows.len() {
                 0 => Vec::new(),
                 1 => vec![clip(rows[0], 160)],
-                count => vec![format!("{} … 共 {count} 行", clip(rows[0], 120))],
+                count => vec![crate::trf!("app.lines_total", clip(rows[0], 120))],
             }
         }
     }
@@ -622,7 +639,7 @@ fn shell_summary(failed: bool, output: &str, streamed: bool) -> Vec<String> {
         } else {
             tail(stdout, 3)
         };
-        rows.push(format!("↻ 后台运行中（#{id}），结束后自动交给模型"));
+        rows.push(crate::trf!("app.background_run"));
         return rows;
     }
     let Some(code) = header.strip_prefix("exit_code=") else {
@@ -632,7 +649,7 @@ fn shell_summary(failed: bool, output: &str, streamed: bool) -> Vec<String> {
     let code = code
         .strip_prefix("Some(")
         .and_then(|code| code.strip_suffix(')'))
-        .unwrap_or("无");
+        .unwrap_or(crate::tr!("app.none"));
     let body = output
         .split_once('\n')
         .map(|(_, body)| body)
@@ -652,11 +669,11 @@ fn shell_summary(failed: bool, output: &str, streamed: bool) -> Vec<String> {
         rows.extend(tail(shown, if failed { 6 } else { 3 }));
     }
     rows.push(if header.contains("timed_out=true") {
-        "✗ 超时".into()
+        crate::tr!("app.timed_out").into()
     } else if failed {
-        format!("✗ 退出码 {code}")
+        crate::trf!("app.exit_failure")
     } else {
-        format!("{GREEN}✓{RESET} 退出码 {code}")
+        crate::trf!("app.exit_success")
     });
     rows
 }
@@ -673,12 +690,12 @@ pub fn report(
     verification: &str,
     stop: Option<&str>,
 ) -> String {
-    let mut parts = vec![format!("{model_calls} 次模型调用")];
+    let mut parts = vec![crate::trf!("app.calls")];
     if tools > 0 {
         parts.push(if failed_tools > 0 {
-            format!("{tools} 个工具（{failed_tools} 个失败）")
+            crate::trf!("app.tools_failed")
         } else {
-            format!("{tools} 个工具")
+            crate::trf!("app.tool_count")
         });
     }
     parts.push(format!("{} tokens", short_count(tokens)));
@@ -690,14 +707,8 @@ pub fn report(
         parts.push(verification.to_owned());
     }
     match stop {
-        Some(stop) => format!(
-            "\n{YELLOW}■{RESET} {DIM}已停下 · {stop} · {}{RESET}\n",
-            parts.join(" · ")
-        ),
-        None => format!(
-            "\n{GREEN}✓{RESET} {DIM}完成 · {}{RESET}\n",
-            parts.join(" · ")
-        ),
+        Some(stop) => crate::trf!("app.report_stopped", parts.join(" · ")),
+        None => crate::trf!("app.report_done", parts.join(" · ")),
     }
 }
 
@@ -1018,7 +1029,7 @@ fn table_with_width(rows: &[String], terminal_width: usize) -> String {
                         .map_or("", |(text, _)| text.as_str())
                         .to_owned()
                 } else {
-                    format!("列 {}", column + 1)
+                    crate::trf!("app.column", column + 1)
                 };
                 for (line, _) in wrap_cell(&format!("{label}:"), width) {
                     out.push_str(&format!("{indent}{BOLD}{line}{RESET}\n"));
@@ -1474,7 +1485,7 @@ mod tests {
 
     #[test]
     fn question_receipts_show_the_answers() {
-        let one = "[Q1] 接下来怎么走？\nAnswer: 3. 先修测试";
+        let one = "[Q1] 接下来怎么走？\nUser reply: 3. 先修测试";
         assert_eq!(summary("question", false, one, false), ["答：3. 先修测试"]);
         let two = "[Q1] 先做哪个？\nAnswer: 先修测试\n\n[Q2] 要提交吗？\nAnswer: (no answer)\n\nThe user answered Q1 in their own words; read the later answers in its light, and treat (no answer) as skipped.";
         assert_eq!(
@@ -1500,7 +1511,7 @@ mod tests {
         assert_eq!(plain(&rows.join("|")), "✓ 退出码 0");
         let read = "1\tuse a;\n2\tuse b;\n... [showing lines 1-2 of 90]\n[next: offset=3]";
         assert_eq!(summary("read", false, read, false), ["第 1-2，共 90 行"]);
-        let refused = "The user denied this call (运行 shell 命令（无沙箱）：curl x；用户回复：不要上传). Do not retry it.";
+        let refused = "The user denied this call (Run shell command (unsandboxed): curl x; user reply: 不要上传). Do not retry it.";
         assert_eq!(
             summary("shell", true, refused, false),
             ["已拒绝：不要上传（已告诉模型）"]

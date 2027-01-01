@@ -64,13 +64,13 @@ impl Controller {
         let cwd_text = params
             .get("cwd")
             .and_then(Value::as_str)
-            .ok_or_else(|| anyhow::anyhow!("cwd must be an absolute path"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::tr!("app.acp_absolute")))?;
         let cwd = PathBuf::from(cwd_text);
-        anyhow::ensure!(cwd.is_absolute(), "cwd must be an absolute path");
+        anyhow::ensure!(cwd.is_absolute(), crate::tr!("app.acp_absolute"));
         let cwd = cwd
             .canonicalize()
-            .map_err(|error| anyhow::anyhow!("invalid cwd: {error}"))?;
-        anyhow::ensure!(cwd.is_dir(), "cwd must be a directory");
+            .map_err(|error| anyhow::anyhow!(crate::trf!("app.acp_bad_cwd")))?;
+        anyhow::ensure!(cwd.is_dir(), crate::tr!("app.acp_directory"));
 
         let mut cli = self.cli.clone();
         cli.cwd = cwd.clone();
@@ -108,7 +108,7 @@ impl Controller {
             },
         )
         .await?
-        .ok_or_else(|| anyhow::anyhow!("ACP cannot use --dump-system-prompt"))?;
+        .ok_or_else(|| anyhow::anyhow!(crate::tr!("app.acp_dump")))?;
         let session_id = app.session.id.clone();
         input.set_session_id(session_id.clone());
         let app = Arc::new(Mutex::new(app));
@@ -128,12 +128,17 @@ impl Controller {
         initialized: &mut bool,
     ) -> anyhow::Result<()> {
         let Some(object) = message.as_object_mut() else {
-            return rpc::error(&outgoing, Value::Null, -32600, "Invalid Request");
+            return rpc::error(
+                &outgoing,
+                Value::Null,
+                -32600,
+                crate::tr!("app.acp_request"),
+            );
         };
         let params = object.remove("params").unwrap_or_else(|| json!({}));
         let Some(method) = object.get("method").and_then(Value::as_str) else {
             if let Some(id) = object.get("id").cloned() {
-                return rpc::error(&outgoing, id, -32600, "Invalid Request");
+                return rpc::error(&outgoing, id, -32600, crate::tr!("app.acp_request"));
             }
             return Ok(());
         };
@@ -143,14 +148,14 @@ impl Controller {
                 return Ok(());
             };
             if *initialized {
-                return rpc::error(&outgoing, id, -32600, "initialize already received");
+                return rpc::error(&outgoing, id, -32600, crate::tr!("app.acp_initialized"));
             }
             if !params
                 .get("protocolVersion")
                 .and_then(Value::as_u64)
                 .is_some_and(|v| u16::try_from(v).is_ok())
             {
-                return rpc::error(&outgoing, id, -32602, "unsupported protocolVersion");
+                return rpc::error(&outgoing, id, -32602, crate::tr!("app.acp_protocol"));
             }
             *initialized = true;
             return rpc::reply(
@@ -172,12 +177,7 @@ impl Controller {
         }
         if !*initialized {
             return if let Some(id) = id {
-                rpc::error(
-                    &outgoing,
-                    id,
-                    -32600,
-                    "initialize must be the first request",
-                )
+                rpc::error(&outgoing, id, -32600, crate::tr!("app.acp_initialize"))
             } else {
                 Ok(())
             };
@@ -193,7 +193,7 @@ impl Controller {
                         params
                             .get("sessionId")
                             .and_then(Value::as_str)
-                            .ok_or_else(|| anyhow::anyhow!("sessionId is required"))?,
+                            .ok_or_else(|| anyhow::anyhow!(crate::tr!("app.acp_session_id")))?,
                     )
                 } else {
                     None
@@ -242,10 +242,15 @@ impl Controller {
                 };
                 let session_id = required_string(&params, "sessionId")?.to_owned();
                 let Some(app) = self.sessions.lock().await.get(&session_id).cloned() else {
-                    return rpc::error(&outgoing, id, -32002, "unknown session");
+                    return rpc::error(
+                        &outgoing,
+                        id,
+                        -32002,
+                        crate::tr!("app.acp_unknown_session"),
+                    );
                 };
                 let Some(input) = self.inputs.lock().await.get(&session_id).cloned() else {
-                    return rpc::error(&outgoing, id, -32603, "session input is unavailable");
+                    return rpc::error(&outgoing, id, -32603, crate::tr!("app.acp_input"));
                 };
                 prompt::validate(&params)?;
                 let cancel = CancellationToken::new();
@@ -300,7 +305,7 @@ impl Controller {
             }
             _ => {
                 if let Some(id) = id {
-                    rpc::error(&outgoing, id, -32601, format!("Method not found: {method}"))
+                    rpc::error(&outgoing, id, -32601, crate::trf!("app.acp_method"))
                 } else {
                     Ok(())
                 }
@@ -330,7 +335,7 @@ impl Controller {
                     "session/update",
                     json!({"sessionId":session_id,"update":{
                         "sessionUpdate":"agent_message_chunk",
-                        "content":{"type":"text","text":"另一个会话的任务正在执行，本任务排队等待…\n"}
+                        "content":{"type":"text","text":crate::tr!("app.acp_queued")}
                     }}),
                 );
                 tokio::select! {
@@ -349,7 +354,7 @@ impl Controller {
         let result = match content {
             _ if cancel.is_cancelled() => Err(Error::Cancelled),
             None => Err(Error::Cancelled),
-            Some(Err(err)) => Err(Error::Session(format!("解析 ACP 提示失败：{err}"))),
+            Some(Err(err)) => Err(Error::Session(crate::trf!("app.acp_parse"))),
             Some(Ok(Err(err))) => {
                 error_code = -32602;
                 Err(Error::Session(err.to_string()))
@@ -457,7 +462,7 @@ impl Controller {
 pub async fn run(settings: Settings) -> anyhow::Result<()> {
     anyhow::ensure!(
         !settings.dump_system_prompt,
-        "--acp cannot be combined with --dump-system-prompt"
+        crate::tr!("app.acp_incompatible")
     );
     let controller = Arc::new(Controller::new(settings.cli.clone()));
     let mut initialized = false;
@@ -484,7 +489,7 @@ fn required_string<'a>(params: &'a Value, key: &str) -> anyhow::Result<&'a str> 
     params
         .get(key)
         .and_then(Value::as_str)
-        .ok_or_else(|| anyhow::anyhow!("{key} must be a string"))
+        .ok_or_else(|| anyhow::anyhow!(crate::trf!("app.acp_string")))
 }
 
 async fn replay(
@@ -508,7 +513,7 @@ async fn replay(
                     })),
                     Block::Image { media_type, .. } if is_input => Some(json!({
                         "sessionUpdate":"user_message_chunk",
-                        "content":{"type":"text","text":format!("[图片 {}]", crate::text::visible_row(media_type))}
+                        "content":{"type":"text","text":crate::trf!("app.acp_image", crate::text::visible_row(media_type))}
                     })),
                     Block::ToolResult {
                         id,

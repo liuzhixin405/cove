@@ -39,7 +39,7 @@ impl Running {
         needs_shell: bool,
         model: &str,
     ) -> Self {
-        let mut command = Command::new(common::exe());
+        let mut command = common::command();
         command
             .args([
                 "--acp",

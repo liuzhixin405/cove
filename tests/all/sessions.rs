@@ -80,7 +80,7 @@ fn tool(id: &str, name: &str, arguments: Value) -> String {
 }
 
 fn cli(root: &std::path::Path, data: &std::path::Path, url: &str) -> Command {
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -199,7 +199,7 @@ async fn suggestions_commands_persist_explicit_decisions_without_model_calls() {
 async fn suggestions_analyze_respects_readonly_permissions() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -371,7 +371,7 @@ async fn history_lists_titles_resumes_by_number_and_exports_markdown() {
     let markdown = std::fs::read_to_string(exported).unwrap();
     assert!(markdown.starts_with("# Fix the login bug"), "{markdown}");
     assert!(markdown.contains("## 助手\n\nlogin fixed"));
-    let output = Command::new(common::exe())
+    let output = common::command()
         .arg("--list-sessions")
         .arg("--cwd")
         .arg(root.path())
@@ -385,7 +385,7 @@ async fn history_lists_titles_resumes_by_number_and_exports_markdown() {
     assert!(output.status.success());
     assert!(listed.contains("Add retry logic") && listed.contains("Fix the login bug"));
     let other = tempfile::tempdir().unwrap();
-    let output = Command::new(common::exe())
+    let output = common::command()
         .args(["--list-sessions", "all"])
         .arg("--cwd")
         .arg(other.path())

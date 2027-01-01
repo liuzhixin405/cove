@@ -23,6 +23,7 @@ pub struct Block {
     pub name: String,
     pub failed: bool,
     pub output: String,
+    truncated: bool,
 }
 
 #[derive(Default)]
@@ -42,15 +43,16 @@ impl Blocks {
         let (next, blocks) = &mut *guard;
         *next += 1;
         let mut output = output.to_owned();
-        if output.len() > BLOCK_LIMIT {
+        let truncated = output.len() > BLOCK_LIMIT;
+        if truncated {
             output.truncate(output.floor_char_boundary(BLOCK_LIMIT));
-            output.push_str("\n[保存的输出超过 512 KiB，后面部分已截掉]");
         }
         blocks.push_back(Block {
             id: *next,
             name: name.to_owned(),
             failed,
             output,
+            truncated,
         });
         while blocks.len() > KEEP {
             blocks.pop_front();
@@ -61,7 +63,7 @@ impl Blocks {
     /// `/expand [n] [all]` text.
     pub fn expand(&self, id: Option<u64>, all: bool) -> String {
         let Ok(guard) = self.inner.lock() else {
-            return "工具输出暂时无法读取，请稍后再试 /expand\n".into();
+            return crate::tr!("app.expand_unavailable").into();
         };
         let block = match id {
             None => guard.1.back(),
@@ -69,22 +71,21 @@ impl Blocks {
         };
         let Some(block) = block else {
             return match id {
-                None => {
-                    "还没有可展开的工具输出；工具运行后，/expand 显示最近一次的完整输出。\n".into()
-                }
-                Some(id) => format!(
-                    "没有 #{id}（只保留最近 {KEEP} 个工具输出）；/expand 不带编号显示最近一个。\n"
-                ),
+                None => crate::tr!("app.expand_empty").into(),
+                Some(id) => crate::trf!("app.expand_missing"),
             };
         };
-        let lines: Vec<&str> = block.output.lines().collect();
+        let mut lines: Vec<&str> = block.output.lines().collect();
+        if block.truncated {
+            lines.push(crate::tr!("app.saved_truncated"));
+        }
         let shown = if all {
             lines.len()
         } else {
             lines.len().min(EXPAND_LINES)
         };
-        let mut out = format!(
-            "#{} {} [{}] 共 {} 行\n",
+        let mut out = crate::trf!(
+            "app.expand_header",
             block.id,
             block.name,
             if block.failed { "failed" } else { "ok" },
@@ -95,8 +96,8 @@ impl Blocks {
             out.push('\n');
         }
         if shown < lines.len() {
-            out.push_str(&format!(
-                "[还有 {} 行；/expand {} all 显示全部]\n",
+            out.push_str(&crate::trf!(
+                "app.expand_more",
                 lines.len() - shown,
                 block.id
             ));
@@ -129,10 +130,7 @@ pub fn inline(output: &str, id: u64) -> String {
         out.push_str(&format!("#{id}"));
     }
     if lines.len() > shown {
-        out.push_str(&format!(
-            "\n  ... 还有 {} 行（/expand {id}）",
-            lines.len() - shown
-        ));
+        out.push_str(&crate::trf!("app.inline_more", lines.len() - shown));
     }
     out
 }
@@ -169,6 +167,19 @@ mod tests {
         assert!(shown.contains("line 199\n") && !shown.contains("line 200\n"));
         assert!(shown.contains("还有 100 行"));
         assert!(blocks.expand(Some(id), true).contains("line 299\n"));
+    }
+
+    #[test]
+    fn expand_adds_a_localized_truncation_notice_without_changing_the_saved_output() {
+        let blocks = Blocks::default();
+        let raw = format!("{}界", "x".repeat(BLOCK_LIMIT - 1));
+        let id = blocks.add("read", false, &raw);
+        let output = blocks.expand(Some(id), true);
+        assert!(output.ends_with(&format!("\n{}\n", crate::tr!("app.saved_truncated"))));
+        assert_eq!(
+            blocks.inner.lock().unwrap().1[0].output.len(),
+            BLOCK_LIMIT - 1
+        );
     }
 
     #[test]

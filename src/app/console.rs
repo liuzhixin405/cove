@@ -102,8 +102,8 @@ impl Meter {
             return None;
         }
         let percent = self.context * 100 / self.window;
-        let mut row = format!(
-            "  上下文 {}/{}（{percent}%）· 本会话 {} tokens",
+        let mut row = crate::trf!(
+            "app.meter",
             short_count(self.context),
             short_count(self.window),
             short_count(self.session)
@@ -112,11 +112,11 @@ impl Meter {
             row.push_str(&format!(" · {}", crate::app::render::usd(cost)));
         }
         if !self.thinking.is_empty() {
-            row.push_str(&format!(" · 思考 {}", self.thinking));
+            row.push_str(&crate::trf!("app.meter_thinking", self.thinking));
         }
         if let Some(seconds) = running.or(self.turn) {
-            row.push_str(&format!(
-                " · 本轮 {}",
+            row.push_str(&crate::trf!(
+                "app.meter_turn",
                 crate::app::render::duration(seconds)
             ));
         }
@@ -124,13 +124,9 @@ impl Meter {
         if near {
             let tenths =
                 (self.compact_at as u128 * 1000 + self.window as u128 / 2) / self.window as u128;
-            row.push_str(&format!(
-                " · 自动压缩阈值约 {}.{}%（按对话估算），可输入 /compact",
-                tenths / 10,
-                tenths % 10
-            ));
+            row.push_str(&crate::trf!("app.meter_compact", tenths / 10, tenths % 10));
         } else if self.handoff_at > 0 && self.context >= self.handoff_at {
-            row.push_str(" · 换话题可 /handoff");
+            row.push_str(crate::tr!("app.meter_handoff"));
         }
         Some((row, near))
     }
@@ -197,9 +193,7 @@ pub fn start(
     scratch: PathBuf,
 ) -> Result<&'static Arc<Console>> {
     if CONSOLE.get().is_some() {
-        return Err(Error::Session(
-            "交互终端已在运行；请关闭多余的 cove 实例后重试".into(),
-        ));
+        return Err(Error::Session(crate::tr!("app.console_busy").into()));
     }
     let (sender, receiver) = mpsc::unbounded_channel();
     let mut state = State::new(sender, History::load(history));
@@ -637,10 +631,7 @@ impl PendingSteer {
             match crate::model::images::attachment(&path) {
                 Ok(block) => loaded.push((path, block)),
                 Err(err) => {
-                    let failure = format!(
-                        "附件 {} 读取失败，没有附上：{err}",
-                        crate::paths::display(&path)
-                    );
+                    let failure = crate::trf!("app.attach_failed", crate::paths::display(&path));
                     text.push_str(&format!("\n[{failure}]"));
                     failures.push(failure);
                 }
@@ -1202,12 +1193,12 @@ impl State {
     #[cfg(windows)]
     fn paste_clipboard(&mut self) {
         if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
-            self.hint = Some("远程会话无法读取本机剪贴板，请使用终端的粘贴命令".into());
+            self.hint = Some(crate::tr!("app.paste_remote").into());
             return;
         }
         match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
             Ok(text) => self.paste_text(&text),
-            Err(_) => self.hint = Some("无法读取剪贴板文本，请重试粘贴".into()),
+            Err(_) => self.hint = Some(crate::tr!("app.paste_failed").into()),
         }
     }
 
@@ -1257,7 +1248,7 @@ impl State {
             return;
         }
         if self.attachments.len() >= 20 {
-            self.hint = Some("每条消息最多 20 个附件；先发送这条，其余的放到下一条".into());
+            self.hint = Some(crate::tr!("app.attach_limit").into());
             return;
         }
         let description = crate::app::paste::describe(&path);
@@ -1421,11 +1412,7 @@ impl State {
     /// unattended modes.
     fn countdown_text(&self) -> Option<String> {
         let (seconds, fallback) = self.countdown()?;
-        Some(format!(
-            "· {}:{:02} 后{fallback}",
-            seconds / 60,
-            seconds % 60
-        ))
+        Some(crate::trf!("app.countdown", seconds / 60, seconds % 60))
     }
 
     /// The status row fitted to `columns`, dim, with the countdown in yellow when
@@ -1739,7 +1726,7 @@ impl State {
             KeyCode::Char('v' | 'V') if alt => self.clipboard_image(),
             KeyCode::Char('m' | 'M') if alt => {
                 if self.panel.take().is_none() {
-                    self.panel = Some(vec!["加载中...".into()]);
+                    self.panel = Some(vec![crate::tr!("app.loading").into()]);
                     self.panel_jobs.clear();
                     return Action::Panel;
                 }
@@ -1755,7 +1742,7 @@ impl State {
             KeyCode::Char('s' | 'S')
                 if control && self.busy && self.ask.is_none() && SKIP_CHECKS.is_active() =>
             {
-                self.hint = Some("已请求跳过本轮收尾自动检查".into());
+                self.hint = Some(crate::tr!("app.skip_requested").into());
                 return Action::SkipChecks;
             }
             KeyCode::Char('z') if control => {
@@ -1846,10 +1833,10 @@ impl State {
         } else if self.ask.is_some() {
             self.end_ask(Err(Error::Cancelled));
         } else if self.busy {
-            self.notice("[interrupted] 正在停止任务；之后输入 /continue\n");
+            self.notice(crate::tr!("app.stopping"));
             return Action::Interrupt;
         } else {
-            self.hint = Some("输入 /exit 或按 Ctrl+D 退出".into());
+            self.hint = Some(crate::tr!("app.exit_hint").into());
         }
         Action::None
     }
@@ -1861,7 +1848,7 @@ impl State {
             self.panel = None;
         } else if !self.editor.is_empty() {
             self.cleared = Some(self.editor.take());
-            self.hint = Some("已清空；按 Ctrl+Z 恢复".into());
+            self.hint = Some(crate::tr!("app.cleared").into());
             self.edited();
         } else if self.ask.is_some() {
             self.end_ask(Err(Error::Cancelled));
@@ -1871,7 +1858,7 @@ impl State {
                 .take()
                 .is_some_and(|at| at.elapsed() <= ESC_WINDOW)
             {
-                self.notice("[interrupted] 正在停止任务；之后输入 /continue\n");
+                self.notice(crate::tr!("app.stopping"));
                 return Action::Interrupt;
             }
             self.esc_armed = Some(Instant::now());
@@ -1936,9 +1923,7 @@ impl State {
         }
         if self.busy && !line.trim_start().starts_with('/') {
             if self.steer.len() >= STEER_LIMIT {
-                self.notice(&format!(
-                    "[steer] 已有 {STEER_LIMIT} 条消息在等待，这条没有送达；等任务结束后再发送\n"
-                ));
+                self.notice(&crate::trf!("app.steer_full"));
             } else {
                 let trimmed = line.trim();
                 let immediate = trimmed.starts_with('!') && trimmed.len() > 1;
@@ -1953,15 +1938,15 @@ impl State {
                     STEER_WAKE.notify_one();
                 }
                 let tag = if files > 0 {
-                    format!("  [带 {files} 个附件]")
+                    crate::trf!("app.attached")
                 } else {
                     String::new()
                 };
                 let echo = self.user_echo(&line, "33", &tag);
                 let how = if immediate {
-                    "  ↳ 插话已提交"
+                    crate::tr!("app.steer_sent")
                 } else {
-                    "  ↳ 将在工具结束或本轮回复完成时自动送入（! 开头可优先插话）"
+                    crate::tr!("app.steer_pending")
                 };
                 self.notice(&format!("{echo}{}\n", self.style("2", how)));
             }
@@ -1978,14 +1963,14 @@ impl State {
                 // Only the saving waits: replaying the line after the task would
                 // switch back to this mode over any later switch.
                 self.mode_to_save = Some(mode);
-                let echo = self.user_echo(&line, "33", "  [任务结束后写入配置]");
+                let echo = self.user_echo(&line, "33", crate::tr!("app.save_pending"));
                 self.notice(&echo);
             }
             return Action::None;
         }
         let echo = if self.busy {
             self.queued += 1;
-            self.user_echo(&line, "33", "  [排队中]")
+            self.user_echo(&line, "33", crate::tr!("app.queued"))
         } else {
             self.user_echo(&line, "36", "")
         };
@@ -2322,9 +2307,9 @@ impl State {
         let cursor = if let Some(search) = &self.search {
             let found = search.found.and_then(|at| self.history.lines.get(at));
             let label = if found.is_some() || search.query.is_empty() {
-                "(搜索历史)"
+                crate::tr!("app.history_search")
             } else {
-                "(搜索历史：无匹配)"
+                crate::tr!("app.history_empty")
             };
             screen.text(&self.style(
                 "36",
@@ -2384,17 +2369,17 @@ impl State {
             } else if self.busy {
                 // Steering goes first: a narrow terminal cuts the end off.
                 if cfg!(windows) {
-                    "(! 插话；文字引导任务；/命令排队；@路径 或 Alt+V 添加附件)"
+                    crate::tr!("app.busy_windows")
                 } else {
-                    "(! 插话；文字引导任务；/命令排队；@路径 添加附件)"
+                    crate::tr!("app.busy_hint")
                 }
             } else {
                 // Without the keyboard enhancement protocol most Unix terminals send the
                 // same byte for Ctrl+Enter and Enter; Ctrl+J is what works there.
                 if cfg!(windows) {
-                    "(/ 查看命令，@路径 或 Alt+V 添加附件，Ctrl+Enter 换行)"
+                    crate::tr!("app.idle_windows")
                 } else {
-                    "(/ 查看命令，@路径 添加附件，Ctrl+J 换行)"
+                    crate::tr!("app.idle_hint")
                 }
             };
             screen.text(&self.style(
@@ -2498,16 +2483,16 @@ impl State {
         permissions.set_chosen_mode(mode);
         // A plan the model or a workflow entered goes on; the mode applies after it.
         let when = if permissions.mode() == mode {
-            "立即生效"
+            crate::tr!("app.mode_now")
         } else {
-            "计划结束后生效"
+            crate::tr!("app.mode_later")
         };
         let warning = if mode == crate::safety::permission::Mode::Bypass {
-            "；bypass 会放行所有写入、Shell 命令和网络请求，只拦截 deny 规则和灾难性命令"
+            crate::tr!("app.bypass_warning")
         } else {
             ""
         };
-        let line = format!("权限模式：{}（{when}{warning}）", mode.name());
+        let line = crate::trf!("app.mode_switched", mode.name());
         let line = self.style("2", &line);
         self.notice(&format!("{line}\n"));
     }
@@ -2528,9 +2513,9 @@ impl State {
     fn status(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.esc_armed.is_some() {
-            parts.push("再按一次 Esc 中断任务（或按 Ctrl+C）".to_owned());
+            parts.push(crate::tr!("app.interrupt_hint").to_owned());
         } else if self.ask.is_some() {
-            let mut waiting = "等待你的回答".to_owned();
+            let mut waiting = crate::tr!("app.waiting").to_owned();
             if let Some(countdown) = self.countdown_text() {
                 waiting.push(' ');
                 waiting.push_str(&countdown);
@@ -2538,11 +2523,11 @@ impl State {
             parts.push(waiting);
         } else if self.busy {
             if let Some(goal) = &self.goal {
-                parts.push(format!("目标 {goal}"));
+                parts.push(crate::trf!("app.goal"));
             }
             let elapsed = self.started.elapsed().as_secs_f64();
             let activity = if self.activity.is_empty() {
-                "运行中"
+                crate::tr!("app.running")
             } else {
                 &self.activity
             };
@@ -2558,25 +2543,25 @@ impl State {
                     crate::app::render::short_count(self.tokens.1)
                 ));
             }
-            text.push_str(" · 按两次 Esc 中断");
+            text.push_str(crate::tr!("app.interrupt_keys"));
             if self.panel.is_none() {
-                text.push_str(" · Alt+M 查看任务");
+                text.push_str(crate::tr!("app.tasks_key"));
             }
             if self.steered > 0 {
-                text.push_str(&format!("；{} 条引导待送达", self.steered));
+                text.push_str(&crate::trf!("app.steer_count", self.steered));
             }
             if self.queued > 0 {
-                text.push_str(&format!("；{} 条排队", self.queued));
+                text.push_str(&crate::trf!("app.queued_count", self.queued));
             }
             parts.push(text);
         }
         if self.background > 0 && self.esc_armed.is_none() && self.ask.is_none() {
-            parts.push(format!("后台命令 {} 个", self.background));
+            parts.push(crate::trf!("app.jobs_count", self.background));
         }
         if self.search.is_some() {
-            parts.push("Ctrl+R 更早的匹配，Enter 选用，Esc 取消".to_owned());
+            parts.push(crate::tr!("app.history_keys").to_owned());
         } else if !self.candidates.is_empty() {
-            parts.push("上/下 选择，Tab 补全".to_owned());
+            parts.push(crate::tr!("app.completion_keys").to_owned());
         }
         if !self.attachments.is_empty() {
             let mut shown: Vec<String> = self
@@ -2589,14 +2574,14 @@ impl State {
             if self.attachments.len() > 4 {
                 shown.push("...".into());
             }
-            parts.push(format!(
-                "附件（{}）：{}（Alt+Backspace 移除）",
+            parts.push(crate::trf!(
+                "app.attachments",
                 self.attachments.len(),
                 shown.join(" | ")
             ));
         }
         if self.choices.is_some() {
-            parts.push("输入可筛选，上/下 选择，Enter 打开，Esc 关闭".to_owned());
+            parts.push(crate::tr!("app.selection_keys").to_owned());
         }
         if let Some(hint) = &self.hint {
             parts.push(hint.clone());
@@ -2619,13 +2604,7 @@ impl State {
         if visible.is_empty() {
             return vec![self.style(
                 "2",
-                crate::text::fit_width(
-                    &format!(
-                        "{} | 无匹配，按 Backspace 修改筛选或 Esc 关闭",
-                        choices.title
-                    ),
-                    columns - 1,
-                ),
+                crate::text::fit_width(&crate::trf!("app.no_match", choices.title), columns - 1),
             )];
         }
         let selected = choices.selected.min(visible.len() - 1);
@@ -2673,27 +2652,27 @@ impl State {
         };
         let mut rows = vec![self.style(
             "2",
-            crate::text::fit_width("任务 | Alt+M 或 Esc 关闭", columns - 1),
+            crate::text::fit_width(crate::tr!("app.panel_title"), columns - 1),
         )];
         if self.busy {
             let activity = if self.activity.is_empty() {
-                "运行中"
+                crate::tr!("app.running")
             } else {
                 &self.activity
             };
-            rows.push(fit(&format!(
-                "主任务：运行中 {} · {activity}",
+            rows.push(fit(&crate::trf!(
+                "app.main_running",
                 crate::app::render::duration(self.started.elapsed().as_secs_f64())
             )));
             let task = self.task.trim();
             if !task.is_empty() {
-                rows.push(fit(&format!("  请求：{}", task.replace('\n', " "))));
+                rows.push(fit(&crate::trf!("app.request", task.replace('\n', " "))));
             }
         } else {
-            rows.push("主任务：空闲".into());
+            rows.push(fit(crate::tr!("app.main_idle")));
         }
         if let Some(plan) = plan_summary(&self.plan) {
-            rows.push(fit(&format!("  计划：{plan}")));
+            rows.push(fit(&crate::trf!("app.plan")));
         }
         let lines: Vec<&String> = lines
             .iter()
@@ -2708,27 +2687,27 @@ impl State {
             let total = self.panel_jobs.len();
             // The header and every command fit: `1 + total <= room`.
             if total < room {
-                rows.push("后台命令：".into());
+                rows.push(fit(crate::tr!("app.jobs")));
                 rows.extend(self.panel_jobs.iter().map(|job| fit(job)));
             } else if room >= 2 {
                 // Header, as many commands as fit, then one row counting the rest.
                 let shown = room - 2;
-                rows.push("后台命令：".into());
+                rows.push(fit(crate::tr!("app.jobs")));
                 rows.extend(self.panel_jobs.iter().take(shown).map(|job| fit(job)));
                 if shown == 0 {
-                    rows.push(format!("{total} 个后台命令在运行"));
+                    rows.push(fit(&crate::trf!("app.jobs_running")));
                 } else {
-                    rows.push(format!("另有 {} 个后台命令", total - shown));
+                    rows.push(fit(&crate::trf!("app.jobs_more", total - shown)));
                 }
             } else {
                 // One row at most: no header, only the count.
-                rows.push(format!("{total} 个后台命令在运行"));
+                rows.push(fit(&crate::trf!("app.jobs_running")));
             }
         }
         if lines.is_empty() {
-            rows.push("子代理：无".into());
+            rows.push(fit(crate::tr!("app.agents_none")));
         } else {
-            rows.push("子代理：".into());
+            rows.push(fit(crate::tr!("app.agents")));
             let room = ROWS.saturating_sub(rows.len()).max(1);
             for line in lines.into_iter().take(room) {
                 rows.push(fit(line));
@@ -2770,7 +2749,10 @@ impl State {
         }
         let more = self.candidates.len() - shown.len();
         if more > 0 {
-            rows.push(format!("  {}", self.style("2", &format!("还有 {more} 项"))));
+            rows.push(format!(
+                "  {}",
+                self.style("2", &crate::trf!("app.candidates_more"))
+            ));
         }
         rows
     }
@@ -2851,13 +2833,13 @@ fn plan_summary(plan: &[String]) -> Option<String> {
         return None;
     }
     let done = items.iter().filter(|(mark, _)| *mark == "[✓]").count();
-    let mut text = format!("完成 {done}/{}", items.len());
+    let mut text = crate::trf!("app.done", items.len());
     if let Some((_, current)) = items.iter().find(|(mark, _)| *mark == "[>]") {
-        text.push_str(&format!(" · 当前：{current}"));
+        text.push_str(&crate::trf!("app.plan_current"));
     } else if let Some((_, next)) = items.iter().find(|(mark, _)| *mark == "[ ]") {
-        text.push_str(&format!(" · 下一项：{next}"));
+        text.push_str(&crate::trf!("app.plan_next"));
     } else {
-        text.push_str(" · 全部完成");
+        text.push_str(crate::tr!("app.plan_done"));
     }
     Some(text)
 }
@@ -3314,14 +3296,14 @@ fn mode_label(
     use crate::safety::permission::Mode;
     let meaning = match mode {
         Mode::Plan if chosen != Mode::Plan => {
-            format!("只读，计划批准后回到 {}", chosen.name())
+            crate::trf!("app.plan_return", chosen.name())
         }
-        Mode::Default => "需批准时会停下等你".to_owned(),
-        Mode::Auto => "无人值守，全部放行".to_owned(),
-        Mode::Bypass => "提问等待10分钟".to_owned(),
-        Mode::Plan => "只读".to_owned(),
+        Mode::Default => crate::tr!("app.mode_default").to_owned(),
+        Mode::Auto => crate::tr!("app.mode_auto").to_owned(),
+        Mode::Bypass => crate::tr!("app.mode_bypass").to_owned(),
+        Mode::Plan => crate::tr!("app.mode_plan").to_owned(),
     };
-    format!("{} 模式：{meaning}（Shift+Tab 切换）", mode.name())
+    crate::trf!("app.mode_label", mode.name())
 }
 
 /// The mode Shift+Tab switches to: default → auto → bypass → default. Plan mode is
@@ -4343,6 +4325,12 @@ mod tests {
         let rows = state.agent_rows(80);
         assert_eq!(rows.len(), 8, "{rows:?}");
         assert_eq!(rows[3], "3 个后台命令在运行", "{rows:?}");
+        assert!(
+            state
+                .agent_rows(12)
+                .iter()
+                .all(|row| display_width(row) < 12)
+        );
         assert_eq!(
             rows[6..],
             ["待确认：写 a.txt", "已结束 1 个（/status agents 查看）"]

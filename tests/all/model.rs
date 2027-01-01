@@ -136,7 +136,7 @@ fn call(name: &str, arguments: Value) -> Reply {
 
 /// A cove command with an isolated data directory and no inherited settings.
 fn cove(root: &Path, data: &Path) -> Command {
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command
         .args(["--permission", "auto", "--timeout", "30"])
         .arg("--cwd")

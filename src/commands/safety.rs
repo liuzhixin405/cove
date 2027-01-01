@@ -11,7 +11,9 @@ use crate::{
     safety::permission::{Effect, Mode},
 };
 
-pub(crate) const HELP: &str = "/mode [default|plan|auto|bypass|review|once|direct] [save]  权限模式或工作流，立即生效（权限模式在任务运行中也立即生效；Shift+Tab 在 default、auto、bypass 之间切换）；加 save 写入配置\n/status acceptance  上一个任务的检查、验证和 git 状态";
+pub(crate) fn help_text() -> &'static str {
+    crate::tr!("commands.safety_help")
+}
 
 pub(crate) async fn handle(
     app: &mut Application,
@@ -25,35 +27,35 @@ pub(crate) async fn handle(
                 [] => false,
                 ["save"] => true,
                 _ => {
-                    return Err(Error::Session(
-                        "用法：/mode <模式> [save]，例如 /mode auto save".into(),
-                    ));
+                    return Err(Error::Session(crate::tr!("commands.safety_usage").into()));
                 }
             };
             let (key, stored) = if let Some(mode) = Mode::parse(value) {
                 app.permissions.set_mode(mode);
                 let warning = if mode == Mode::Bypass {
-                    "\n警告：bypass 会放行所有写入、Shell 命令和网络请求，只拦截 deny 规则和灾难性命令。改回请用 /mode default。"
+                    crate::tr!("commands.safety_bypass_warning")
                 } else {
                     ""
                 };
-                print_text(&format!("权限模式：{}{warning}\n", mode.name()), false)?;
+                print_text(
+                    &crate::trf!("commands.safety_permission", mode.name()),
+                    false,
+                )?;
                 ("permission_mode", mode.name())
             } else if let Some(workflow) = WorkflowMode::parse(value) {
                 if workflow != WorkflowMode::Direct && !app.permissions.interactive() {
                     return Err(Error::Session(
-                        "review/once 工作流需要交互式终端来批准计划；请在交互式终端中运行，或改用 /mode direct"
-                            .into(),
+                        crate::tr!("commands.safety_interactive").into(),
                     ));
                 }
                 app.workflow.set_mode(workflow);
                 print_text(
-                    &format!(
-                        "工作流：{}{}\n",
+                    &crate::trf!(
+                        "commands.safety_workflow",
                         workflow.name(),
                         match workflow {
-                            WorkflowMode::Review => "（每个任务先进入 plan 模式，计划需要你批准）",
-                            WorkflowMode::Once => "（下一个任务先进入 plan 模式）",
+                            WorkflowMode::Review => crate::tr!("commands.safety_review"),
+                            WorkflowMode::Once => crate::tr!("commands.safety_once"),
                             WorkflowMode::Direct => "",
                         }
                     ),
@@ -61,17 +63,12 @@ pub(crate) async fn handle(
                 )?;
                 ("workflow", workflow.name())
             } else {
-                return Err(Error::Session(
-                    "未知模式；可用 default、plan、auto、bypass、review、once 或 direct，例如 /mode auto".into(),
-                ));
+                return Err(Error::Session(crate::tr!("commands.safety_invalid").into()));
             };
             if save {
                 let path = save_config(app, key, stored).await?;
                 print_text(
-                    &format!(
-                        "已将 {key}={stored} 保存到 {}\n",
-                        crate::paths::display(&path)
-                    ),
+                    &crate::trf!("commands.safety_saved", crate::paths::display(&path)),
                     false,
                 )?;
             }
@@ -79,7 +76,7 @@ pub(crate) async fn handle(
         ["/status", "acceptance"] => {
             let text = match acceptance::load(&app.settings.data_dir, &app.session.id) {
                 Some(report) => acceptance::summary(&report),
-                None => "本会话还没有验收报告；每个任务结束后会自动保存一份。\n".into(),
+                None => crate::tr!("commands.safety_no_report").into(),
             };
             print_text(&text, false)?;
         }
@@ -92,13 +89,16 @@ fn status(app: &Application) -> String {
     let permissions = &app.permissions;
     let origin = match permissions.plan_origin() {
         Some(origin) if permissions.mode() == Mode::Plan => {
-            format!("（由 {} 进入）", format!("{origin:?}").to_lowercase())
+            crate::trf!(
+                "commands.safety_origin",
+                format!("{origin:?}").to_lowercase()
+            )
         }
         _ => String::new(),
     };
     let rules = permissions.rules();
-    let mut text = format!(
-        "权限模式：{}{origin}\n工作流：{}\n策略：{} 条规则，位于 {}\n",
+    let mut text = crate::trf!(
+        "commands.safety_status",
         permissions.mode().name(),
         app.workflow.mode().name(),
         rules.len(),
@@ -124,18 +124,18 @@ fn status(app: &Application) -> String {
             if rule.scope.is_empty() {
                 String::new()
             } else {
-                format!(" [范围 {}]", rule.scope)
+                crate::trf!("commands.safety_scope", rule.scope)
             }
         ));
     }
     if let Some(plan) = app.workflow.last_plan() {
-        text.push_str(&format!(
-            "上一个计划：{}（{}）\n",
+        text.push_str(&crate::trf!(
+            "commands.safety_last_plan",
             plan.summary.lines().next().unwrap_or_default(),
             plan.decision
         ));
     }
-    text.push_str("模式：bypass（默认，除 deny 规则和灾难命令外全部放行）、default（读文件、只读命令、构建测试、项目内编辑、网页读取直接做；会改文件或删除的 Shell 命令、写项目外的文件、扩展进程、写操作的联网、推远端、装软件、改系统设置、结束进程、执行读不到内容的代码才问你）、auto（和 bypass 一样全部放行，并且从不提问，适合无人值守）、plan（只读）\n工作流：direct、review（每个任务先做计划）、once（下一个任务先做计划）\n切换：/mode <模式> [save]\n");
+    text.push_str(crate::tr!("commands.safety_details"));
     text
 }
 
@@ -146,8 +146,8 @@ fn status(app: &Application) -> String {
 pub(crate) async fn save_permission_mode(app: &Application, mode: Mode) -> Result<()> {
     let path = save_config(app, "permission_mode", mode.name()).await?;
     print_text(
-        &format!(
-            "已将 permission_mode={} 保存到 {}\n",
+        &crate::trf!(
+            "commands.safety_saved_permission",
             mode.name(),
             crate::paths::display(&path)
         ),
@@ -174,7 +174,7 @@ async fn save_config(app: &Application, key: &str, value: &str) -> Result<std::p
     };
     let object = config
         .as_object_mut()
-        .ok_or_else(|| Error::Session("配置文件不是 JSON 对象；请修正后重试".into()))?;
+        .ok_or_else(|| Error::Session(crate::tr!("commands.safety_invalid_config").into()))?;
     // A profile that sets the key would override the root value.
     let target = match &app.settings.profile {
         Some(profile)

@@ -91,7 +91,7 @@ fn done(text: &str) -> String {
 
 /// A CLI with private data and home directories, so the user's own skills never leak in.
 fn cli(root: &Path, data: &Path, home: &Path, url: &str) -> Command {
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -640,7 +640,7 @@ async fn command_output(
     home: &Path,
     line: &str,
 ) -> (bool, String, String) {
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command
         .args(["--provider", "openai", "--model", "mock-model"])
         .args([
@@ -694,7 +694,7 @@ async fn the_built_in_marketplace_lists_and_installs_offline() {
     .await;
     assert!(ok, "{stderr}");
     assert!(
-        stdout.contains("built-in marketplace: skills/dockerize/SKILL.md"),
+        stdout.contains("内置技能市场：skills/dockerize/SKILL.md"),
         "{stdout}"
     );
     let installed = std::fs::read_to_string(data.path().join("skills/dockerize/SKILL.md")).unwrap();

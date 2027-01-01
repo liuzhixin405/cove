@@ -20,7 +20,9 @@ use crate::{
     safety::permission::Effect,
 };
 
-pub(crate) const HELP: &str = "/skills  列出技能（名称、来源、说明）   /skill <name>  查看某个技能的指令\n/<skill> [args]  /<plugin-command> [args]  以任务方式运行技能或插件命令\n/config trust  信任此项目（目录及已加载的 .cove.json；重启后生效）\n/config skills [list|show <name>|install <name|url>|create <name>|marketplace [query]]  管理技能：查看、安装、创建、浏览市场\n/config plugins [list|install <name|git-url|manifest-path>|search [query]|update [name]|enable|disable|uninstall <name>]  管理插件\n/config mcp [list|connect <name>|disconnect <name|all>|login <name>|logout <name>|read <server> <uri>]  管理 MCP 服务器   /config hooks [resolve <run-id>]  查看钩子\n/mcp [list|connect <name>|disconnect <name|all>|login <name>|logout <name>|read <server> <uri>]  同 /config mcp\n/plugins [list|install <name|git-url|manifest-path>|search [query]|update [name]|enable|disable|uninstall <name>]  同 /config plugins\n/hooks [resolve <run-id>]  同 /config hooks\n/memory [list|add [global] <text>|remove <id>|search <query>|stats|review [project|global]|source <id>|dream [status|run]]  同 /config memory";
+pub(crate) fn help_text() -> &'static str {
+    crate::tr!("commands.extensions_help")
+}
 
 /// Top-level commands that no `/help` line names (see [`is_builtin`]); they win over
 /// skills of the same name too.
@@ -80,8 +82,8 @@ pub(crate) fn assemble(settings: &Settings, data_dir: &Path) -> Result<Assembled
     let mut config = settings.extensions.clone();
     for (name, server) in top_level_servers(&settings.file)? {
         if config.mcp.insert(name.clone(), server).is_some() {
-            return Err(Error::Tool(format!(
-                "MCP 服务器 {name} 同时配置在 extensions.mcp 和 mcp_servers 中；请删除其中一处"
+            return Err(Error::Tool(crate::trf!(
+                "commands.extensions_duplicate_mcp"
             )));
         }
     }
@@ -90,8 +92,8 @@ pub(crate) fn assemble(settings: &Settings, data_dir: &Path) -> Result<Assembled
         warn(&warning);
     }
     if !hooks.is_empty() && !settings.trust_extensions {
-        warn(&format!(
-            "{} 个 hooks.json 钩子未加载：钩子需要 --trust-extensions 或 /config trust",
+        warn(&crate::trf!(
+            "commands.extensions_skipped_hooks",
             hooks.len()
         ));
         hooks.clear();
@@ -190,7 +192,9 @@ pub(crate) fn did_you_mean(app: &Application, line: &str) -> String {
         .map(|c| (distance(typed, c), c))
         .filter(|(d, c)| *d <= 2.max(typed.len() / 4) || (typed.len() >= 3 && c.starts_with(typed)))
         .min_by_key(|(d, _)| *d);
-    best.map_or(String::new(), |(_, c)| format!("。你是不是想输入 /{c}？"))
+    best.map_or(String::new(), |(_, c)| {
+        crate::trf!("commands.extensions_suggestion")
+    })
 }
 
 /// The `mcp_servers` listing (the tool's JSON) as lines for people, with the next
@@ -198,42 +202,39 @@ pub(crate) fn did_you_mean(app: &Application, line: &str) -> String {
 fn mcp_servers(listing: &str) -> String {
     let servers: Vec<Value> = serde_json::from_str(listing).unwrap_or_default();
     if servers.is_empty() {
-        return "还没有配置 MCP 服务器。在 ~/.cove/config.json（或项目的 .cove.json）的 \"mcp_servers\" 里添加，例如：\n  \"mcp_servers\": { \"atlassian\": { \"type\": \"http\", \"url\": \"https://mcp.atlassian.com/v2/mcp\" } }\n保存后重启 cove；需要登录的服务器再运行 /mcp login <名称>。\n".into();
+        return crate::tr!("commands.extensions_empty_mcp").into();
     }
-    let mut out = format!("MCP 服务器（{} 个）：\n", servers.len());
+    let mut out = crate::trf!("commands.extensions_servers", servers.len());
     let mut login = Vec::new();
     for server in &servers {
         let name = server["server"].as_str().unwrap_or("?");
         let transport = server["transport"].as_str().unwrap_or("stdio");
         let mut state = vec![if server["enabled"] == Value::Bool(false) {
-            "已停用"
+            crate::tr!("commands.extensions_disabled")
         } else if server["connected"] == Value::Bool(true) {
-            "已连接"
+            crate::tr!("commands.extensions_connected")
         } else {
-            "未连接（首次使用时自动连接）"
+            crate::tr!("commands.extensions_disconnected")
         }];
         if server["signed_in"] == Value::Bool(true) {
-            state.push("已登录");
+            state.push(crate::tr!("commands.extensions_signed_in"));
         } else if server["signed_in"] == Value::Bool(false) {
-            state.push("未登录");
+            state.push(crate::tr!("commands.extensions_signed_out"));
             login.push(name);
         }
         let place = server["url"].as_str().unwrap_or_default();
-        let plugin = server["plugin"]
-            .as_str()
-            .map_or(String::new(), |plugin| format!("，来自插件 {plugin}"));
+        let plugin = server["plugin"].as_str().map_or(String::new(), |plugin| {
+            crate::trf!("commands.extensions_plugin")
+        });
         out.push_str(&format!(
             "  {name}  {transport} {place}  {}{plugin}\n",
-            state.join("，")
+            state.join(crate::tr!("commands.extensions_separator"))
         ));
     }
     if !login.is_empty() {
-        out.push_str(&format!(
-            "需要登录的服务器（如 Jira/Confluence）先运行 /mcp login {}，浏览器里授权后即可使用。\n",
-            login[0]
-        ));
+        out.push_str(&crate::trf!("commands.extensions_login", login[0]));
     }
-    out.push_str("/mcp connect <名称> 立即连接并列出工具 · /mcp logout <名称> 退出登录\n");
+    out.push_str(crate::tr!("commands.extensions_actions"));
     out
 }
 
@@ -263,7 +264,7 @@ pub(crate) async fn handle(
     if command == "skills" || command == "skill" {
         return match &args[1..] {
             [] | ["list"] => {
-                print_skill_list(&app.tools.skills.listing()?)?;
+                print_skill_list(&app.tools.skills.ui_listing()?)?;
                 Ok(Some(false))
             }
             [sub, ..] if ["show", "create", "install", "marketplace"].contains(sub) => {
@@ -273,8 +274,7 @@ pub(crate) async fn handle(
             }
             [name] => configure(app, &["skills", "show", name]).await,
             _ => Err(Error::Session(
-                "用法：/skills [list] | /skill <name> | /skill show|create|install|marketplace ..."
-                    .into(),
+                crate::tr!("commands.extensions_skills_usage").into(),
             )),
         };
     }
@@ -306,7 +306,8 @@ pub(crate) async fn handle(
 fn print_skill_list(listing: &serde_json::Value) -> Result<()> {
     let skills = listing.as_array().cloned().unwrap_or_default();
     if skills.is_empty() {
-        return print_text("没有找到技能；/config skills marketplace 可浏览可安装的技能，/config skills create <name> 可新建。\n", false).map_err(Into::into);
+        return print_text(crate::tr!("commands.extensions_empty_skills"), false)
+            .map_err(Into::into);
     }
     let width = skills
         .iter()
@@ -314,15 +315,12 @@ fn print_skill_list(listing: &serde_json::Value) -> Result<()> {
         .map(crate::text::width)
         .max()
         .unwrap_or(0);
-    let mut out = format!(
-        "{} 个技能（运行用 /<name> [args]；详情用 /skill <name>）：\n",
-        skills.len()
-    );
+    let mut out = crate::trf!("commands.extensions_skills", skills.len());
     for skill in &skills {
         let name = skill["name"].as_str().unwrap_or_default();
         let origin = skill["origin"].as_str().unwrap_or_default();
         let disabled = if skill["enabled"].as_bool() == Some(false) {
-            "（已禁用）"
+            crate::tr!("commands.extensions_skill_disabled")
         } else {
             ""
         };
@@ -341,8 +339,8 @@ fn print_skill_list(listing: &serde_json::Value) -> Result<()> {
 async fn configure(app: &mut Application, args: &[&str]) -> Result<Option<bool>> {
     match args {
         ["trust"] => trust(app).await?,
-        ["skills"] | ["skills", "list"] => show(app.tools.skills.listing()?)?,
-        ["skills", "show", name] => show(app.tools.skills.show(name)?)?,
+        ["skills"] | ["skills", "list"] => show(app.tools.skills.ui_listing()?)?,
+        ["skills", "show", name] => show(app.tools.skills.ui_show(name)?)?,
         ["skills", "create", name] => create_skill(app, name).await?,
         ["skills", "install", source] => install_skill(app, source).await?,
         ["skills", "marketplace", query @ ..] => skill_marketplace(app, &query.join(" ")).await?,
@@ -367,7 +365,9 @@ async fn configure(app: &mut Application, args: &[&str]) -> Result<Option<bool>>
                 }
                 Ok(())
             })?;
-            show(json!({"id":name,"action":action,"note":"命令和技能立即生效。"}))?;
+            show(
+                json!({"id":name,"action":action,"note":crate::tr!("commands.extensions_plugin_changed")}),
+            )?;
         }
         ["plugins", "uninstall", name] if app.plugins.get(name).is_some() => {
             let dir = app
@@ -401,7 +401,7 @@ async fn configure(app: &mut Application, args: &[&str]) -> Result<Option<bool>>
                 let _ = print_text(text, true);
             };
             app.tools.mcp.login(name, &say).await?;
-            show(json!({"signed_in":name,"note":"令牌保存在数据目录中，并会自动刷新"}))?;
+            show(json!({"signed_in":name,"note":crate::tr!("commands.extensions_token")}))?;
         }
         ["mcp", "logout", name] => {
             let removed = app.tools.mcp.logout(name).await?;
@@ -414,7 +414,7 @@ async fn configure(app: &mut Application, args: &[&str]) -> Result<Option<bool>>
         ["mcp", "disconnect", name] => {
             if !app.tools.mcp.ids().iter().any(|id| id == name) {
                 return Err(Error::Tool(
-                    "未知的 MCP 服务器；/config mcp list 查看已配置的服务器".into(),
+                    crate::tr!("commands.extensions_unknown_mcp").into(),
                 ));
             }
             app.tools.mcp.close(None, Some(name)).await?;
@@ -444,21 +444,21 @@ async fn trust(app: &mut Application) -> Result<()> {
     authorize(app, Effect::Write(crate::config::trust::store_path(&data))).await?;
     let config = app.settings.project_config.clone();
     let root = crate::config::trust::trust(&data, &app.settings.cwd, config.as_ref())?;
-    let mut text = format!(
-        "已信任项目 {}：验证命令和项目扩展可以运行（每个操作仍需授权）。",
-        crate::paths::display(&root)
-    );
+    let mut text = crate::trf!("commands.extensions_trusted", crate::paths::display(&root));
     if let Some(config) = config {
-        text.push_str(&format!(
-            " 已按当前内容信任 {}（sha256 {}）；以后修改它需要再次 /config trust。",
+        text.push_str(&crate::trf!(
+            "commands.extensions_trusted_config",
             crate::paths::display(&config.path),
             &config.hash[..12]
         ));
         if !config.ignored.is_empty() {
-            text.push_str(&format!(" 重启后生效：{}。", config.ignored.join(", ")));
+            text.push_str(&crate::trf!(
+                "commands.extensions_ignored",
+                config.ignored.join(", ")
+            ));
         }
     }
-    text.push_str(" 用 /restart 重启 cove 后，MCP 服务器和钩子会以信任状态加载。\n");
+    text.push_str(crate::tr!("commands.extensions_restart"));
     print_text(&text, false)?;
     Ok(())
 }
@@ -466,7 +466,7 @@ async fn trust(app: &mut Application) -> Result<()> {
 fn skill_dir(app: &Application, name: &str) -> Result<std::path::PathBuf> {
     if !identifier(name) {
         return Err(Error::Tool(
-            "技能名只能使用字母、数字、- 和 _（最多 64 个字符）".into(),
+            crate::tr!("commands.extensions_invalid_name").into(),
         ));
     }
     Ok(app.store.root().join("skills").join(name))
@@ -476,9 +476,7 @@ async fn write_skill(app: &Application, name: &str, text: &str) -> Result<String
     let dir = skill_dir(app, name)?;
     let path = dir.join("SKILL.md");
     if path.exists() || app.tools.skills.is_curated(name) {
-        return Err(Error::Tool(format!(
-            "技能 {name} 已存在；请直接编辑或删除它，或换个名称"
-        )));
+        return Err(Error::Tool(crate::trf!("commands.extensions_skill_exists")));
     }
     authorize(app, Effect::Write(path.clone())).await?;
     std::fs::create_dir_all(&dir)?;
@@ -500,6 +498,8 @@ struct RegistryEntry {
     name: String,
     #[serde(default)]
     description: String,
+    #[serde(default)]
+    description_zh: String,
     #[serde(default)]
     url: String,
 }
@@ -534,7 +534,7 @@ fn market(app: &Application) -> Result<Market> {
             .map_err(|err| Error::Tool(format!("skills_registry {raw:?}: {err}")))?;
         if url.scheme() != "https" {
             return Err(Error::Tool(
-                "skills_registry must be an https URL or a local path".into(),
+                crate::tr!("commands.extensions_registry_url").into(),
             ));
         }
         return Ok(Market::Remote(url));
@@ -564,7 +564,7 @@ async fn skill_registry(app: &Application) -> (Market, Vec<RegistryEntry>) {
     let market = match market(app) {
         Ok(market) => market,
         Err(err) => {
-            warn(&format!("{err}；改用内置技能市场"));
+            warn(&crate::trf!("commands.extensions_fallback"));
             Market::Builtin
         }
     };
@@ -586,12 +586,12 @@ async fn skill_registry(app: &Application) -> (Market, Vec<RegistryEntry>) {
     };
     let entries = text.and_then(|text| {
         serde_json::from_str::<Vec<RegistryEntry>>(&text)
-            .map_err(|err| Error::Tool(format!("技能注册表不是条目列表：{err}")))
+            .map_err(|err| Error::Tool(crate::trf!("commands.extensions_invalid_registry")))
     });
     let (market, entries) = match entries {
         Ok(entries) => (market, entries),
         Err(err) => {
-            warn(&format!("技能市场不可用（{err}）；改用内置市场"));
+            warn(&crate::trf!("commands.extensions_market_error"));
             let builtin = serde_json::from_str(skills::MARKETPLACE_REGISTRY).unwrap_or_default();
             (Market::Builtin, builtin)
         }
@@ -617,20 +617,23 @@ async fn marketplace_skill(
         .components()
         .any(|part| !matches!(part, std::path::Component::Normal(_)));
     if relative.is_empty() || escapes {
-        return Err(Error::Tool(format!(
-            "市场条目 url {url:?} 必须是 https 或市场内的路径"
-        )));
+        return Err(Error::Tool(crate::trf!("commands.extensions_entry_scheme")));
     }
     match market {
         Market::Builtin => skills::MARKETPLACE_SKILLS
             .iter()
             .find(|(path, _)| *path == relative)
-            .map(|(path, text)| ((*text).to_owned(), format!("built-in marketplace: {path}")))
-            .ok_or_else(|| Error::Tool(format!("{relative} 不在内置市场中"))),
+            .map(|(path, text)| {
+                (
+                    (*text).to_owned(),
+                    crate::trf!("commands.extensions_builtin"),
+                )
+            })
+            .ok_or_else(|| Error::Tool(crate::trf!("commands.extensions_missing_entry"))),
         Market::Remote(base) => {
             let url = base
                 .join(relative)
-                .map_err(|err| Error::Tool(format!("市场条目 url {url:?} 无效：{err}")))?;
+                .map_err(|err| Error::Tool(crate::trf!("commands.extensions_invalid_url")))?;
             download_skill(app, url.as_str()).await
         }
         Market::Local(registry) => {
@@ -646,9 +649,7 @@ async fn marketplace_skill(
 
 async fn download_skill(app: &Application, url: &str) -> Result<(String, String)> {
     if !url.starts_with("https://") {
-        return Err(Error::Tool(
-            "技能只能通过 https 下载；请改用 https:// 地址".into(),
-        ));
+        return Err(Error::Tool(crate::tr!("commands.extensions_https").into()));
     }
     authorize(app, Effect::Network(format!("download skill {url}"))).await?;
     let text =
@@ -665,9 +666,15 @@ async fn skill_marketplace(app: &Application, query: &str) -> Result<()> {
             query.is_empty()
                 || e.name.to_lowercase().contains(&query)
                 || e.description.to_lowercase().contains(&query)
+                || e.description_zh.to_lowercase().contains(&query)
         })
         .map(|e| {
-            json!({"name":e.name,"description":crate::text::clip_chars(&e.description, 80),
+            let description = if crate::i18n::is_zh() && !e.description_zh.is_empty() {
+                &e.description_zh
+            } else {
+                &e.description
+            };
+            json!({"name":e.name,"description":crate::text::clip_chars(description, 80),
             "installed":app.tools.skills.contains(&e.name)})
         })
         .collect();
@@ -683,17 +690,15 @@ async fn install_skill(app: &Application, source: &str) -> Result<()> {
         let entry = entries
             .into_iter()
             .find(|e| e.name.eq_ignore_ascii_case(source))
-            .ok_or_else(|| {
-                Error::Tool(format!(
-                    "市场中没有技能 {source:?}；/config skills marketplace 查看可用技能"
-                ))
-            })?;
+            .ok_or_else(|| Error::Tool(crate::trf!("commands.extensions_missing_skill")))?;
         let (text, origin) = marketplace_skill(app, &market, &entry.url).await?;
         (Some(entry.name), entry.url, text, origin)
     };
     let parsed = skills::parse(&text)?;
     if crate::tools::external::suspicious(&text) {
-        return Err(Error::Tool("下载的技能包含覆盖指令的文本，未安装".into()));
+        return Err(Error::Tool(
+            crate::tr!("commands.extensions_suspicious").into(),
+        ));
     }
     let fallback = url
         .trim_end_matches('/')
@@ -705,7 +710,7 @@ async fn install_skill(app: &Application, source: &str) -> Result<()> {
     let name = name.or(parsed.name).unwrap_or(fallback);
     let path = write_skill(app, &name, &text).await?;
     show(
-        json!({"installed":name,"path":path,"source":origin,"note":"技能文本是不受信任的指令数据；请用 /config skills show 审查。"}),
+        json!({"installed":name,"path":path,"source":origin,"note":crate::tr!("commands.extensions_installed_skill")}),
     )
 }
 
@@ -774,11 +779,7 @@ async fn install_plugin(app: &mut Application, source: &str) -> Result<()> {
             .await?
             .into_iter()
             .find(|e| e.name.eq_ignore_ascii_case(source))
-            .ok_or_else(|| {
-                Error::Tool(format!(
-                    "市场中没有插件 {source:?}；/config plugins search 查看可用插件"
-                ))
-            })?;
+            .ok_or_else(|| Error::Tool(crate::trf!("commands.extensions_missing_plugin")))?;
         match (entry.url, entry.path) {
             (Some(url), _) => (url, None, Some(entry.name)),
             (None, path) => (plugins::MARKETPLACE_REPO.to_owned(), path, Some(entry.name)),
@@ -804,7 +805,7 @@ async fn install_plugin(app: &mut Application, source: &str) -> Result<()> {
     let name = plugin.name.clone();
     app.plugins.list.push(plugin);
     show(json!({"installed":name,"source":url,
-        "note":"插件命令现在即可使用；其技能在 /restart 后加载。cove 不会执行插件中的任何内容。"}))
+        "note":crate::tr!("commands.extensions_installed_plugin")}))
 }
 
 async fn update_plugins(app: &Application, name: Option<&str>) -> Result<()> {
@@ -817,13 +818,13 @@ async fn update_plugins(app: &Application, name: Option<&str>) -> Result<()> {
         .collect();
     if targets.is_empty() {
         return Err(Error::Tool(
-            "没有这个插件；/config plugins list 查看已安装的插件".into(),
+            crate::tr!("commands.extensions_unknown_plugin").into(),
         ));
     }
     let mut report = Vec::new();
     for plugin in targets {
         if !plugin.git {
-            report.push(json!({"plugin":plugin.name,"result":"不是 git 检出，已跳过"}));
+            report.push(json!({"plugin":plugin.name,"result":crate::tr!("commands.extensions_skipped_plugin")}));
             continue;
         }
         authorize(
@@ -842,7 +843,7 @@ async fn update_plugins(app: &Application, name: Option<&str>) -> Result<()> {
         )
         .await;
         report.push(json!({"plugin":plugin.name,"result":match result {
-            Ok(_) => "已更新（/restart 后重新加载）".into(), Err(err) => err.to_string() }}));
+            Ok(_) => crate::tr!("commands.extensions_updated").into(), Err(err) => err.to_string() }}));
     }
     show(json!(report))
 }

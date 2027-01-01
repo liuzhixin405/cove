@@ -70,8 +70,8 @@ impl AcpInput {
         let (items, kinds) = if prompt.option_kinds.is_empty() {
             (
                 vec![
-                    ("1".to_owned(), "允许这一次".to_owned()),
-                    ("2".to_owned(), "拒绝".to_owned()),
+                    ("1".to_owned(), crate::tr!("app.allow_once").to_owned()),
+                    ("2".to_owned(), crate::tr!("app.reject").to_owned()),
                 ],
                 vec![ApprovalOptionKind::AllowOnce, ApprovalOptionKind::Reject],
             )
@@ -118,7 +118,7 @@ impl AcpInput {
             if cancel.is_cancelled() || self.client.is_closed() {
                 Error::Cancelled
             } else {
-                Error::Denied("编辑器未批准此操作".into())
+                Error::Denied("The editor did not approve this action".into())
             }
         })?;
         let selected = response
@@ -126,7 +126,9 @@ impl AcpInput {
             .and_then(Value::as_str);
         let outcome = response.pointer("/outcome/outcome").and_then(Value::as_str);
         if outcome != Some("selected") {
-            return Err(Error::Denied("编辑器未批准此操作".into()));
+            return Err(Error::Denied(
+                "The editor did not approve this action".into(),
+            ));
         }
         let index = selected
             .and_then(|id| id.parse::<usize>().ok())

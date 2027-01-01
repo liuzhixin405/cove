@@ -61,7 +61,7 @@ impl Client {
         // has already set the flag seen here.
         if self.is_closed() {
             self.pending.lock().await.remove(&key);
-            anyhow::bail!("ACP client closed stdin");
+            anyhow::bail!(crate::tr!("app.acp_closed"));
         }
         if self
             .outgoing
@@ -69,21 +69,21 @@ impl Client {
             .is_err()
         {
             self.pending.lock().await.remove(&key);
-            anyhow::bail!("ACP stdout writer closed");
+            anyhow::bail!(crate::tr!("app.acp_stdout"));
         }
         let response = if let Some(cancel) = cancel {
             tokio::select! {
                 response = receive => response?,
                 () = cancel.cancelled() => {
                     self.pending.lock().await.remove(&key);
-                    anyhow::bail!("ACP request cancelled");
+                    anyhow::bail!(crate::tr!("app.acp_cancelled"));
                 }
             }
         } else {
             receive.await?
         };
         if let Some(error) = response.get("error") {
-            anyhow::bail!("ACP request failed: {error}");
+            anyhow::bail!(crate::trf!("app.acp_error"));
         }
         Ok(response.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -97,14 +97,14 @@ impl Client {
     pub fn notify(&self, method: &str, params: Value) -> anyhow::Result<()> {
         self.outgoing
             .send(json!({"jsonrpc":"2.0","method":method,"params":params}))
-            .map_err(|_| anyhow::anyhow!("ACP stdout writer closed"))
+            .map_err(|_| anyhow::anyhow!(crate::tr!("app.acp_stdout")))
     }
 }
 
 pub(super) fn reply(outgoing: &Outgoing, id: RpcId, result: Value) -> anyhow::Result<()> {
     outgoing
         .send(json!({"jsonrpc":"2.0","id":id,"result":result}))
-        .map_err(|_| anyhow::anyhow!("ACP stdout writer closed"))
+        .map_err(|_| anyhow::anyhow!(crate::tr!("app.acp_stdout")))
 }
 
 pub(super) fn error(
@@ -115,7 +115,7 @@ pub(super) fn error(
 ) -> anyhow::Result<()> {
     outgoing
         .send(json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message.into()}}))
-        .map_err(|_| anyhow::anyhow!("ACP stdout writer closed"))
+        .map_err(|_| anyhow::anyhow!(crate::tr!("app.acp_stdout")))
 }
 
 /// Reads JSON-RPC messages from stdin until it closes, writing replies to stdout.
@@ -142,7 +142,7 @@ pub(super) async fn serve(
     drop(outgoing);
     let written = writer
         .await
-        .map_err(|error| anyhow::anyhow!("ACP stdout writer failed: {error}"))?;
+        .map_err(|error| anyhow::anyhow!(crate::trf!("app.acp_write")))?;
     read.and(written)
 }
 
@@ -170,7 +170,7 @@ async fn read_messages(
                     break;
                 }
             }
-            error(outgoing, Value::Null, -32600, "ACP 消息超过 48 MiB")?;
+            error(outgoing, Value::Null, -32600, crate::tr!("app.acp_large"))?;
             continue;
         }
         let message = match serde_json::from_slice::<Value>(&line) {

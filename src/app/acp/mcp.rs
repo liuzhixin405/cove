@@ -10,30 +10,30 @@ pub(super) fn servers(value: Option<&Value>) -> anyhow::Result<Vec<Sourced<Serve
     };
     let servers = value
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!("mcpServers must be an array"))?;
+        .ok_or_else(|| anyhow::anyhow!(crate::tr!("app.mcp_array")))?;
     let mut result = Vec::with_capacity(servers.len());
     for server in servers {
         let object = server
             .as_object()
-            .ok_or_else(|| anyhow::anyhow!("each mcpServers entry must be an object"))?;
+            .ok_or_else(|| anyhow::anyhow!(crate::tr!("app.mcp_object")))?;
         let name = object
             .get("name")
             .and_then(Value::as_str)
             .filter(|name| crate::extensions::identifier(name))
-            .ok_or_else(|| anyhow::anyhow!("MCP server name is missing or invalid"))?
+            .ok_or_else(|| anyhow::anyhow!(crate::tr!("app.mcp_name")))?
             .to_owned();
         if object
             .get("type")
             .and_then(Value::as_str)
             .is_some_and(|kind| kind != "stdio")
         {
-            anyhow::bail!("ACP session MCP servers must use stdio transport");
+            anyhow::bail!(crate::tr!("app.mcp_transport"));
         }
         let command = object
             .get("command")
             .and_then(Value::as_str)
             .filter(|command| !command.trim().is_empty())
-            .ok_or_else(|| anyhow::anyhow!("MCP server command is missing"))?
+            .ok_or_else(|| anyhow::anyhow!(crate::tr!("app.mcp_command")))?
             .to_owned();
         let args = strings(object.get("args"), "args")?;
         let env = env(object.get("env"))?;
@@ -64,7 +64,7 @@ fn env(value: Option<&Value>) -> anyhow::Result<BTreeMap<String, String>> {
         name: String,
         value: String,
     }
-    let invalid = || anyhow::anyhow!("MCP server env must be an array of {{name, value}}");
+    let invalid = || anyhow::anyhow!(crate::trf!("app.mcp_env"));
     match value {
         None | Some(Value::Null) => Ok(BTreeMap::new()),
         Some(Value::Array(_)) => {
@@ -84,7 +84,7 @@ fn strings(value: Option<&Value>, name: &str) -> anyhow::Result<Vec<String>> {
     match value {
         None => Ok(Vec::new()),
         Some(value) => serde_json::from_value(value.clone())
-            .map_err(|_| anyhow::anyhow!("MCP server {name} must be a string array")),
+            .map_err(|_| anyhow::anyhow!(crate::trf!("app.mcp_strings"))),
     }
 }
 

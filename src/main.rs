@@ -5,17 +5,22 @@ use cove::{
     app::launch::{self, EXIT_FAILURE, EXIT_INTERRUPTED, EXIT_USAGE, Piped},
     app::setup,
     config::{Cli, NeedsSetup, Settings, data_dir},
+    i18n, tr, trf,
 };
 
 /// Exit codes: 0 ok, 1 failure, 2 bad arguments, 130 interrupted by Ctrl+C.
 fn main() {
+    if let Err(error) = i18n::set("auto") {
+        eprintln!("COVE_LANG: {error}");
+        std::process::exit(i32::from(EXIT_USAGE));
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
     {
         Ok(runtime) => runtime,
         Err(err) => {
-            eprintln!("错误：无法启动异步运行时：{err}；请重试，或运行 cove --doctor 检查环境");
+            eprintln!("{}", trf!("core.runtime"));
             std::process::exit(1);
         }
     };
@@ -48,7 +53,10 @@ async fn run() -> u8 {
     match start(double_clicked).await {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("\n错误：{}", cove::text::visible(&format!("{error:#}")));
+            eprintln!(
+                "\n{}",
+                trf!("core.error", cove::text::visible(&format!("{error:#}")))
+            );
             if double_clicked {
                 setup::pause();
             }
@@ -65,12 +73,29 @@ async fn run() -> u8 {
 }
 
 fn usage_error(message: &str) -> anyhow::Result<u8> {
-    eprintln!("错误：{}", cove::text::visible(message));
+    eprintln!("{}", trf!("core.error", cove::text::visible(message)));
     Ok(EXIT_USAGE)
 }
 
 async fn start(double_clicked: bool) -> anyhow::Result<u8> {
-    let mut cli = Cli::parse();
+    let mut cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error)
+            if matches!(
+                error.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            ) =>
+        {
+            let options = std::env::args_os()
+                .filter(|arg| !matches!(arg.to_str(), Some("--help" | "-h" | "--version" | "-V")));
+            if let Ok(cli) = Cli::try_parse_from(options) {
+                i18n::configure(&cli)?;
+            }
+            Cli::parse()
+        }
+        Err(error) => error.exit(),
+    };
+    i18n::configure(&cli)?;
     if cli.doctor {
         return Ok(if cove::app::diagnostics::cli_doctor(cli).await? {
             0
@@ -81,7 +106,7 @@ async fn start(double_clicked: bool) -> anyhow::Result<u8> {
     if let Some(scope) = &cli.list_sessions {
         anyhow::ensure!(
             matches!(scope.as_str(), "project" | "all"),
-            "--list-sessions 只接受 all 或不带值：cove --list-sessions 列出本项目的会话，cove --list-sessions all 列出全部"
+            tr!("core.list_sessions")
         );
         let text = cove::session::list_sessions(&data_dir(&cli)?, &cli.cwd, scope == "all")?;
         print!("{}", cove::text::visible(&text));
@@ -98,20 +123,18 @@ async fn start(double_clicked: bool) -> anyhow::Result<u8> {
             match launch::read_piped(std::io::stdin(), wait, launch::STDIN_LIMIT)? {
                 Piped::Text { text, truncated } => {
                     if truncated {
-                        eprintln!("警告：标准输入超过 8 MiB，只发送前 8 MiB");
+                        eprintln!("{}", tr!("core.truncated"));
                     }
                     prompt = launch::combine(&prompt, &text);
                 }
                 Piped::NoData => eprintln!(
-                    "警告：{} 秒内标准输入没有数据，已忽略管道输入",
-                    launch::STDIN_FIRST_BYTE.as_secs()
+                    "{}",
+                    trf!("core.no_stdin", launch::STDIN_FIRST_BYTE.as_secs())
                 ),
             }
         }
         if prompt.trim().is_empty() {
-            return usage_error(
-                "-p 需要提示词：cove -p \"提示词\"，或通过管道传入：cat app.log | cove -p \"解释一下\"",
-            );
+            return usage_error(tr!("core.prompt"));
         }
         // Images travel as `@"path"` attachment tokens, checked and resized like `/attach`.
         for image in &cli.images {
@@ -175,7 +198,7 @@ async fn start(double_clicked: bool) -> anyhow::Result<u8> {
         eprintln!("{notice}");
     }
     for warning in &settings.warnings {
-        eprintln!("警告：{}", cove::text::visible(warning));
+        eprintln!("{}", trf!("core.warning", cove::text::visible(warning)));
     }
     if settings.cli.acp {
         cove::app::console::set_acp_mode(true);

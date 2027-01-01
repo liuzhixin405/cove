@@ -20,27 +20,15 @@ use crate::{
     session::snapshot::{SnapshotInfo, Snapshots, Snapshotting},
     session::usage::{UsageLedger, aggregate, csv, parse_period, render},
     session::{
-        MAX_SESSIONS, Session, SessionPersistence, SessionScope, State, Store, TitleSource,
-        history_lines,
+        CallState, MAX_SESSIONS, Session, SessionPersistence, SessionScope, State, Store,
+        TitleSource, history_lines,
     },
     tools::ToolExecutor,
 };
 
-pub(crate) const HELP: &str = "\
-/resume [list|all|search <words>|<n|id>|detail <n|id>|rename <n|id> <名字>|delete <n|id>|clear [all] [confirm]|clean|export [file]]  会话历史（列表后直接输入编号即可恢复；新会话中输入 继续 回到上一个任务）
-/continue [<n|id>]  列出当前工作区的会话供选择，或直接恢复指定会话；未完成任务会继续运行
-/rename <名字>  给当前会话改名（AI 生成的标题不会再覆盖它）
-/handoff [重点]  换话题时交接：模型在原上下文上写一份交接摘要（做了什么、定了什么、没做完什么），cove 附上改过的文件、提交和未提交的改动，在新会话里从这份摘要接着做；原会话原样保留
-/back  回到交接前的原会话（交接出来的会话里可用）
-/turns [<n>]  查看当前会话每一轮的提问和结论；交互终端打开阅读器
-/replay [<n|id>]  会话回放：把会话渲染成零依赖的单文件 HTML 时间线报告（缺省为当前会话），写入数据目录 replay/ 并打印路径
-/suggestions [list|analyze|accept <hash>|reject <hash>|revoke <hash> <reason>]  当前会话的人工审核建议
-/status usage  本会话：账户、花费、API 与实际耗时、代码改动、各模型 token
-/status cost [month|YYYY-MM|30d|24h|today|all] [export [file]]  按服务商/模型统计用量；export 导出 CSV
-/usage  同 /status usage
-/cost [month|YYYY-MM|30d|24h|today|all] [export [file]]  同 /status cost
-/undo [<#n|hash>|files <#n|hash> <file…>|confirm]  列出回滚点；/undo #n 预览恢复，/undo confirm 执行（含 Shell 的影响）
-/config memory [list|add [global] <text>|remove <id>|search <query>|stats|review [project|global]|source <id>|dream [status|run|backups|show <backup>|preview <backup> <id>|restore <token>]]  长期记忆：查看、添加、删除、搜索、清理建议、整理";
+pub(crate) fn help_text() -> &'static str {
+    crate::tr!("sessions.help")
+}
 
 /// A previewed snapshot restore waiting for `/undo confirm` (the token checks that the
 /// workspace did not change since the preview); kept on disk so a later one-shot
@@ -100,7 +88,7 @@ impl Services {
     ) -> Arc<Self> {
         // Snapshotting a home directory or a drive would stage everything on it.
         let (snapshots, snapshot_error) = match crate::safety::protected::too_wide(&settings.cwd) {
-            Some(what) => (None, Some(format!("自动快照已关闭：工作区是 {what}"))),
+            Some(what) => (None, Some(crate::trf!("sessions.snapshots_off"))),
             None => match Snapshots::open(store.root(), &settings.cwd).await {
                 Ok(snapshots) => (Some(snapshots), None),
                 Err(err) => (None, Some(err.to_string())),
@@ -218,10 +206,7 @@ impl Services {
             && report.sessions > 0
         {
             let _ = print_text(
-                &format!(
-                    "[history] 已清理 {} 个旧会话（max_sessions={}）\n",
-                    report.sessions, self.max_sessions
-                ),
+                &crate::trf!("sessions.pruned", report.sessions, self.max_sessions),
                 true,
             );
         }
@@ -276,51 +261,56 @@ impl Services {
 fn usage(app: &Application) -> String {
     let settings = &app.settings;
     let accounting = &app.session.accounting;
-    let mut out = String::from("账户\n");
+    let mut out = String::from(crate::tr!("sessions.account"));
     out.push_str(&row(
-        "认证方式",
+        crate::tr!("sessions.authentication"),
         &auth_method(&settings.provider, &settings.key_source),
     ));
     out.push_str(&row(
-        "模型",
+        crate::tr!("sessions.model"),
         &format!("{} ({})", settings.model, settings.base_url),
     ));
-    out.push_str(&format!("\n用量（会话 {}）\n", &app.session.id[..8]));
+    out.push_str(&crate::trf!("sessions.usage", &app.session.id[..8]));
     let cost = accounting.cost.map_or(
-        "未知（缺少用量、价格或请求结果）".to_owned(),
+        crate::tr!("sessions.cost_unavailable").to_owned(),
         crate::app::render::usd,
     );
-    out.push_str(&row("总花费", &cost));
+    out.push_str(&row(crate::tr!("sessions.total_cost"), &cost));
     out.push_str(&row(
-        "API 耗时",
+        crate::tr!("sessions.api_time"),
         &duration(std::time::Duration::from_millis(accounting.api_ms)),
     ));
     let wall = crate::session::now().saturating_sub(app.session.created);
     out.push_str(&row(
-        "实际耗时",
-        &format!(
-            "自会话开始 {}",
+        crate::tr!("sessions.wall_time"),
+        &crate::trf!(
+            "sessions.elapsed",
             duration(std::time::Duration::from_secs(wall))
         ),
     ));
     out.push_str(&row(
-        "代码改动",
-        &format!(
-            "新增 {} 行，删除 {} 行（文件工具）",
-            accounting.lines_added, accounting.lines_removed
+        crate::tr!("sessions.code_changes"),
+        &crate::trf!(
+            "sessions.file_changes",
+            accounting.lines_added,
+            accounting.lines_removed
         ),
     ));
-    out.push_str(&row("模型调用", &accounting.model_calls.to_string()));
-    out.push_str("\n各模型用量\n");
+    out.push_str(&row(
+        crate::tr!("sessions.model_calls"),
+        &accounting.model_calls.to_string(),
+    ));
+    out.push_str(crate::tr!("sessions.per_model"));
     if accounting.by_model.is_empty() {
-        out.push_str("  暂无\n");
+        out.push_str(crate::tr!("sessions.no_usage"));
     }
     for (model, spend) in &accounting.by_model {
-        let cost = spend
-            .cost
-            .map_or("花费未知".to_owned(), crate::app::render::usd);
-        out.push_str(&format!(
-            "  {model}\n    输入 {}，输出 {}，缓存读取 {}，缓存写入 {}，{} 次调用（{cost}）\n",
+        let cost = spend.cost.map_or(
+            crate::tr!("sessions.cost_unknown").to_owned(),
+            crate::app::render::usd,
+        );
+        out.push_str(&crate::trf!(
+            "sessions.spend",
             tokens(spend.usage.input),
             tokens(spend.usage.output),
             tokens(spend.usage.cache_read),
@@ -332,11 +322,7 @@ fn usage(app: &Application) -> String {
 }
 
 fn row(label: &str, value: &str) -> String {
-    // CJK characters take two columns.
-    let width: usize = label
-        .chars()
-        .map(|c| if c.is_ascii() { 1 } else { 2 })
-        .sum();
+    let width = crate::text::width(label);
     format!(
         "  {label}{}{value}\n",
         " ".repeat(16usize.saturating_sub(width))
@@ -347,9 +333,9 @@ fn row(label: &str, value: &str) -> String {
 fn auth_method(provider: &str, key_source: &str) -> String {
     let name = crate::config::provider_label(provider);
     match key_source {
-        "config" => format!("{name}（密钥来自配置文件）"),
+        "config" => crate::trf!("sessions.config_key"),
         "" => name.to_owned(),
-        variable => format!("{name}（密钥来自 {variable}）"),
+        variable => crate::trf!("sessions.env_key"),
     }
 }
 
@@ -389,9 +375,7 @@ pub(crate) async fn intercept(app: &mut Application, line: &str) -> Option<Resul
     let trimmed = line.trim();
     if let (Some(ids), Ok(number)) = (&listed, trimmed.parse::<usize>()) {
         let Some(id) = number.checked_sub(1).and_then(|index| ids.get(index)) else {
-            return Some(Err(Error::Session(format!(
-                "上次列表中没有第 {number} 项；输入 /resume 重新列出会话"
-            ))));
+            return Some(Err(Error::Session(crate::trf!("sessions.invalid_item"))));
         };
         let id = id.clone();
         return Some(resume(app, &id, true).await);
@@ -428,27 +412,17 @@ pub(crate) async fn intercept(app: &mut Application, line: &str) -> Option<Resul
     {
         let title = latest_task_title(&session);
         if continuing {
-            return Some(
-                say(&format!(
-                    "[resume] 任务 #{number}（{title}）因上下文无法压缩而中断，回到它会同样失败，所以没有回去；请直接描述接着要做的事，在这个新会话里从头开始（确实要回去，输入 /resume {number}）\n"
-                ))
-                .map(|()| false),
-            );
+            return Some(say(&crate::trf!("sessions.cannot_resume")).map(|()| false));
         }
-        return match say(&format!(
-            "[resume] 这个请求就是任务 #{number}，但它因上下文无法压缩而中断，回去会同样失败；在这个新会话里从头开始\n"
-        )) {
+        return match say(&crate::trf!("sessions.cannot_repeat")) {
             Ok(()) => None,
             Err(err) => Some(Err(err)),
         };
     }
     let note = if continuing {
-        format!(
-            "[resume] 回到任务 #{number}：{}\n",
-            latest_task_title(&session)
-        )
+        crate::trf!("sessions.returning", latest_task_title(&session))
     } else {
-        format!("[resume] 这个请求就是未完成的任务 #{number}；接着做，不从头开始\n")
+        crate::trf!("sessions.continuing")
     };
     Some(
         async {
@@ -533,14 +507,18 @@ pub(crate) async fn handle(
 /// One turn as plain text: the request and the conclusion.
 fn turn_text(index: usize, turn: &crate::session::TurnRecord) -> String {
     let reply = if turn.reply.is_empty() {
-        "（这一轮没有文字回复）"
+        crate::tr!("sessions.no_reply")
     } else {
         turn.reply.as_str()
     };
-    format!(
-        "第 {} 轮{}：\n用户：\n{}\n\n结论：\n{}\n",
+    crate::trf!(
+        "sessions.turn",
         index + 1,
-        if turn.archived { "（已压缩）" } else { "" },
+        if turn.archived {
+            crate::tr!("sessions.archived")
+        } else {
+            ""
+        },
         turn.input.trim(),
         reply.trim()
     )
@@ -548,14 +526,19 @@ fn turn_text(index: usize, turn: &crate::session::TurnRecord) -> String {
 
 /// The numbered requests of a session, for plain output.
 fn turn_list(turns: &[crate::session::TurnRecord]) -> String {
-    let mut text = String::from("当前对话（输入 /turns <编号> 查看这一轮的提问和结论）：\n");
+    let mut text = String::from(crate::tr!("sessions.turn_list"));
     for (index, turn) in turns.iter().enumerate() {
-        let title = crate::session::title_from(&turn.input)
-            .unwrap_or_else(|| crate::text::clip(&turn.input, 60, crate::text::TRUNCATED));
+        let title = crate::session::title_from(&turn.input).unwrap_or_else(|| {
+            crate::text::clip(&turn.input, 60, crate::tr!("sessions.truncated"))
+        });
         text.push_str(&format!(
             "{}. {title}{}\n",
             index + 1,
-            if turn.archived { "（已压缩）" } else { "" }
+            if turn.archived {
+                crate::tr!("sessions.archived")
+            } else {
+                ""
+            }
         ));
     }
     text
@@ -566,7 +549,7 @@ fn turn_list(turns: &[crate::session::TurnRecord]) -> String {
 fn browse_turns(app: &Application, number: Option<&str>) -> Result<()> {
     let summary = app.store.summary(&app.session);
     if summary.turns.is_empty() {
-        return say("当前会话没有可浏览的对话。\n");
+        return say(crate::tr!("sessions.no_turns"));
     }
     if let Some(number) = number {
         let index = number
@@ -575,7 +558,7 @@ fn browse_turns(app: &Application, number: Option<&str>) -> Result<()> {
             .and_then(|number| number.checked_sub(1))
             .filter(|index| *index < summary.turns.len())
             .ok_or_else(|| {
-                Error::Session(format!("对话编号须在 1..{} 之间", summary.turns.len()))
+                Error::Session(crate::trf!("sessions.invalid_turn", summary.turns.len()))
             })?;
         return say(&turn_text(index, &summary.turns[index]));
     }
@@ -586,9 +569,13 @@ fn browse_turns(app: &Application, number: Option<&str>) -> Result<()> {
             command: String::new(),
             current: true,
         };
-        let view =
-            crate::app::history::HistoryView::new("当前会话", vec![entry], false, console.color())
-                .reading_alone();
+        let view = crate::app::history::HistoryView::new(
+            crate::tr!("sessions.current_session"),
+            vec![entry],
+            false,
+            console.color(),
+        )
+        .reading_alone();
         if console.browse_history(view) {
             return Ok(());
         }
@@ -642,10 +629,11 @@ async fn suggestions(app: &Application, args: &[&str]) -> Result<()> {
                 &reason.join(" "),
             )?)?
         }
-        _ => return Err(Error::Session(
-            "用法：/suggestions [list|analyze|accept <hash>|reject <hash>|revoke <hash> <reason>]"
-                .into(),
-        )),
+        _ => {
+            return Err(Error::Session(
+                crate::tr!("sessions.suggestions_usage").into(),
+            ));
+        }
     };
     say(&format!("{}\n", crate::tools::json_output(value)?))
 }
@@ -662,8 +650,8 @@ fn rename(app: &mut Application, line: &str) -> Result<()> {
         .collect::<Vec<_>>()
         .join(" ");
     if name.is_empty() {
-        return Err(Error::Session(format!(
-            "用法：/rename <名字>（当前标题：{}）",
+        return Err(Error::Session(crate::trf!(
+            "sessions.rename_usage",
             app.session.display_title()
         )));
     }
@@ -674,7 +662,7 @@ fn rename(app: &mut Application, line: &str) -> Result<()> {
     if let Some(console) = crate::app::console::active() {
         console.set_window_title(&app.session.id, &name, true);
     }
-    say(&format!("会话已改名为：{name}\n"))
+    say(&crate::trf!("sessions.renamed"))
 }
 
 /// The sessions every history list shows, newest first: this workspace's (or all
@@ -770,14 +758,17 @@ fn latest_task_title(session: &Session) -> String {
 }
 
 fn turns(count: usize) -> String {
-    format!("{count} 轮")
+    crate::trf!("sessions.turns")
 }
 
 /// The line shown at startup when a memory scope of this workspace is near its limits.
 pub(crate) fn memory_notice(app: &Application) -> Option<String> {
     let entries = app.sessions.memory.all().ok()?;
     let mut text = String::new();
-    for (scope, name) in [(Scope::Project, "项目"), (Scope::Global, "全局")] {
+    for (scope, name) in [
+        (Scope::Project, crate::tr!("sessions.project")),
+        (Scope::Global, crate::tr!("sessions.global")),
+    ] {
         let usage = crate::memory::store::Usage::of(
             entries.iter().filter(|(s, _)| *s == scope).map(|(_, e)| e),
         );
@@ -787,10 +778,7 @@ pub(crate) fn memory_notice(app: &Application) -> Option<String> {
             } else {
                 "/config memory review"
             };
-            text.push_str(&format!(
-                "{name}记忆快满了：{}。满了以后自动提取和 dream 都写不进去；{command} 列出最久没用到的条目。\n",
-                usage.summary()
-            ));
+            text.push_str(&crate::trf!("sessions.near_full", usage.summary()));
         }
     }
     (!text.is_empty()).then_some(text)
@@ -803,12 +791,12 @@ pub(crate) fn startup_notice(app: &Application) -> Option<String> {
     }
     let (number, session) = most_relevant(app)?;
     let state = if session.unfinished() {
-        "未完成"
+        crate::tr!("sessions.unfinished")
     } else {
-        "已完成"
+        crate::tr!("sessions.completed")
     };
-    Some(format!(
-        "上次在这里的任务：#{number} {}（{}，{state}，{}）。输入 /continue 选择会话，/resume 查看全部。\n",
+    Some(crate::trf!(
+        "sessions.startup",
         latest_task_title(&session),
         turns(app.store.history(&session).len()),
         crate::session::time::ago(session.updated)
@@ -830,11 +818,7 @@ async fn continue_sessions(app: &mut Application, reference: Option<&str>) -> Re
             Ok(number) if unlisted && reference.len() < 6 => continue_candidates(app)
                 .get(number.wrapping_sub(1))
                 .map(|session| session.id.clone())
-                .ok_or_else(|| {
-                    Error::Session(format!(
-                        "没有第 {number} 个可继续的会话；输入 /continue 查看列表"
-                    ))
-                })?,
+                .ok_or_else(|| Error::Session(crate::trf!("sessions.invalid_candidate")))?,
             _ => pick(app, reference)?,
         };
         if id != app.session.id {
@@ -843,24 +827,31 @@ async fn continue_sessions(app: &mut Application, reference: Option<&str>) -> Re
         if app.session.unfinished() {
             app.execute(None).await?;
         } else {
-            say("已恢复会话上下文；可以直接继续对话。\n")?;
+            say(crate::tr!("sessions.restored_context"))?;
         }
         return Ok(());
     }
 
     let sessions = continue_candidates(app);
     if sessions.is_empty() {
-        say("没有可继续的历史会话。\n")?;
+        say(crate::tr!("sessions.no_candidates"))?;
         return Ok(());
     }
     app.sessions.remember_list(Some(
         sessions.iter().map(|session| session.id.clone()).collect(),
     ));
     // The console shows the panel; plain output prints the list (never both).
-    if !offer_history(app, "继续会话", &sessions, "/continue", false, None) {
+    if !offer_history(
+        app,
+        crate::tr!("sessions.continue_title"),
+        &sessions,
+        "/continue",
+        false,
+        None,
+    ) {
         let summaries: Vec<_> = sessions.iter().map(|s| app.store.summary(s)).collect();
-        say(&format!(
-            "最近会话（输入 /continue <编号> 选择）：\n{}\n",
+        say(&crate::trf!(
+            "sessions.continue_list",
             history_lines(&summaries, Some(&app.session.id), false)
         ))?;
     }
@@ -903,19 +894,15 @@ fn pick(app: &Application, reference: &str) -> Result<String> {
             .and_then(|index| ids.get(index).cloned())
             .ok_or_else(|| {
                 Error::Session(if ids.is_empty() {
-                    "这里还没有可恢复的会话；/resume all 查看其他工作区的会话".to_owned()
+                    crate::tr!("sessions.no_local").to_owned()
                 } else {
-                    format!(
-                        "没有编号为 {number} 的会话（列表共 {} 个，编号 1..{}）；输入 /resume 重新查看",
-                        ids.len(),
-                        ids.len()
-                    )
+                    crate::trf!("sessions.invalid_number", ids.len(), ids.len())
                 })
             });
     }
     if reference.len() < 4 || !reference.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(Error::Session(
-            "请使用 /resume 列表中的编号，或会话 ID（至少 4 位十六进制前缀）".into(),
+            crate::tr!("sessions.invalid_reference").into(),
         ));
     }
     let matches: Vec<String> = app
@@ -928,15 +915,13 @@ fn pick(app: &Application, reference: &str) -> Result<String> {
         .collect();
     match matches.as_slice() {
         [one] => Ok(one.clone()),
-        [] => Err(Error::Session(
-            "没有这个 ID 的会话；输入 /resume all 查看所有会话".into(),
-        )),
-        many => Err(Error::Session(format!(
-            "会话 ID 前缀 {reference} 匹配到多个会话（{}）；请多输入几位",
+        [] => Err(Error::Session(crate::tr!("sessions.missing_id").into())),
+        many => Err(Error::Session(crate::trf!(
+            "sessions.ambiguous_id",
             many.iter()
                 .map(|id| &id[..id.len().min(8)])
                 .collect::<Vec<_>>()
-                .join("、")
+                .join(crate::tr!("sessions.list_separator"))
         ))),
     }
 }
@@ -944,7 +929,7 @@ fn pick(app: &Application, reference: &str) -> Result<String> {
 /// Switches to session `id`; `Ok(true)` when the program restarts to do so.
 async fn resume(app: &mut Application, id: &str, show_continue_hint: bool) -> Result<bool> {
     if id == app.session.id {
-        say("已经在使用这个会话。\n")?;
+        say(crate::tr!("sessions.in_use"))?;
         return Ok(false);
     }
     let lease = app.store.acquire(id)?;
@@ -968,7 +953,7 @@ async fn resume(app: &mut Application, id: &str, show_continue_hint: bool) -> Re
     ))?;
     show_conversation(&app.store, &app.session)?;
     if show_continue_hint && matches!(app.session.state, State::Interrupted(_)) {
-        say("这个会话有被中断的任务：输入 /continue 恢复，或直接发送新消息。\n")?;
+        say(crate::tr!("sessions.interrupted_hint"))?;
     }
     Ok(false)
 }
@@ -976,10 +961,7 @@ async fn resume(app: &mut Application, id: &str, show_continue_hint: bool) -> Re
 /// `/back`: the session this one was handed over from (`/handoff`).
 async fn back(app: &mut Application) -> Result<bool> {
     let Some(origin) = app.session.handoff_from.clone() else {
-        return Err(Error::Session(
-            "当前会话不是用 /handoff 交接出来的，没有可回去的原会话；/resume 列出本目录的会话"
-                .into(),
-        ));
+        return Err(Error::Session(crate::tr!("sessions.no_origin").into()));
     };
     resume(app, &origin, true).await
 }
@@ -990,20 +972,16 @@ fn resume_elsewhere(app: &mut Application, session: &Session) -> Result<bool> {
     let cwd = crate::paths::display(&session.cwd);
     let command = format!("cove --cwd \"{cwd}\" --resume {}", session.id);
     if app.settings.one_shot {
-        return Err(Error::Session(format!(
-            "该会话属于另一个工作区 {cwd}；单次运行不能切换目录，请运行：{command}"
-        )));
+        return Err(Error::Session(crate::trf!("sessions.one_shot_workspace")));
     }
     if !session.cwd.is_dir() {
-        return Err(Error::Session(format!(
-            "该会话的工作区 {cwd} 已不存在，无法在那里恢复；/resume detail {} 可查看它的内容",
+        return Err(Error::Session(crate::trf!(
+            "sessions.missing_workspace",
             &session.id[..session.id.len().min(8)]
         )));
     }
     if app.store.root().starts_with(&session.cwd) {
-        return Err(Error::Session(format!(
-            "该会话的工作区 {cwd} 包含数据目录，不能在这里切换过去；请退出后运行：{command}"
-        )));
+        return Err(Error::Session(crate::trf!("sessions.nested_data")));
     }
     app.store.save(&app.session)?;
     let original: Vec<_> = std::env::args_os().skip(1).collect();
@@ -1018,9 +996,8 @@ fn resume_elsewhere(app: &mut Application, session: &Session) -> Result<bool> {
         ],
     ));
     print_text(
-        &format!(
-            "[resume] 注意：会话 {} 属于另一个工作区 {cwd}；正在切换到该目录重启并恢复它。当前会话 {} 已保存，回来用 /cd {}。
-",
+        &crate::trf!(
+            "sessions.restart",
             &session.id[..session.id.len().min(8)],
             &app.session.id[..app.session.id.len().min(8)],
             crate::paths::display(&app.settings.cwd)
@@ -1042,30 +1019,25 @@ pub(crate) fn show_conversation(store: &Store, session: &Session) -> Result<()> 
     for turn in &records[records.len().saturating_sub(TURNS)..] {
         text.push_str(&format!(
             "\n> {}\n",
-            crate::text::clip(turn.input.trim(), 800, crate::text::TRUNCATED)
+            crate::text::clip(turn.input.trim(), 800, crate::tr!("sessions.truncated"))
         ));
         if !turn.reply.is_empty() {
             text.push_str(&format!(
                 "{}\n",
-                crate::text::clip(&turn.reply, 2000, crate::text::TRUNCATED)
+                crate::text::clip(&turn.reply, 2000, crate::tr!("sessions.truncated"))
             ));
         }
     }
     let shown = if records.len() > TURNS {
-        format!("共 {} 轮，显示最后 {TURNS} 轮", records.len())
+        crate::trf!("sessions.recent_turns", records.len())
     } else {
         turns(records.len())
     };
     // Which turn "继续" picks up must be visible, not inferred.
     if session.unfinished() {
-        text.push_str("（这一轮没做完：输入“继续”接着做；要做别的事，先用 /new 开新会话）\n");
+        text.push_str(crate::tr!("sessions.unfinished_hint"));
     }
-    print_text(
-        &format!(
-            "── 之前的对话（{shown}；/turns 查看全部）──{text}── 之前的对话到此结束；模型保有完整上下文 ──\n"
-        ),
-        true,
-    )?;
+    print_text(&crate::trf!("sessions.conversation"), true)?;
     Ok(())
 }
 
@@ -1089,31 +1061,30 @@ async fn history(app: &mut Application, line: &str, rest: &[&str]) -> Result<boo
             };
             let mut notes = Vec::new();
             if empty > 0 {
-                notes.push(format!("{empty} 个空会话未列出"));
+                notes.push(crate::trf!("sessions.empty_hidden"));
             }
             if hidden > 0 {
-                notes.push(format!(
-                    "另有 {hidden} 个其他工作区的会话未显示，/resume all 可列出"
-                ));
+                notes.push(crate::trf!("sessions.other_hidden"));
             }
             app.sessions
                 .remember_list(Some(sessions.iter().map(|s| s.id.clone()).collect()));
-            let note = (!notes.is_empty()).then(|| notes.join("；"));
+            let note =
+                (!notes.is_empty()).then(|| notes.join(crate::tr!("sessions.note_separator")));
             let title = if all {
-                "恢复会话 · 全部工作区"
+                crate::tr!("sessions.resume_all")
             } else {
-                "恢复会话"
+                crate::tr!("sessions.resume")
             };
             if !offer_history(app, title, &sessions, "/resume", all, note) {
                 let summaries: Vec<_> = sessions.iter().map(|s| app.store.summary(s)).collect();
                 let mut text = history_lines(&summaries, None, all);
                 for note in &notes {
-                    text.push_str(&format!("{note}。\n"));
+                    text.push_str(&crate::trf!("sessions.note"));
                 }
                 if sessions.is_empty() {
-                    text.push_str("这里还没有会话记录；直接输入请求即可开始。\n");
+                    text.push_str(crate::tr!("sessions.no_history"));
                 } else {
-                    text.push_str("输入编号即可恢复，或用 /resume detail <n> 查看详情。\n");
+                    text.push_str(crate::tr!("sessions.detail_hint"));
                 }
                 say(&text)?;
             }
@@ -1133,13 +1104,13 @@ async fn history(app: &mut Application, line: &str, rest: &[&str]) -> Result<boo
                     .collect();
             app.sessions
                 .remember_list(Some(found.iter().map(|s| s.id.clone()).collect()));
-            let title = format!("搜索：{query}");
+            let title = crate::trf!("sessions.search");
             if found.is_empty() {
-                say("没有找到匹配的会话；换个关键词再试，或用 /resume all 列出全部。\n")?;
+                say(crate::tr!("sessions.no_matches"))?;
             } else if !offer_history(app, &title, &found, "/resume", true, None) {
                 let summaries: Vec<_> = found.iter().map(|s| app.store.summary(s)).collect();
                 let mut text = history_lines(&summaries, None, true);
-                text.push_str("输入编号即可恢复。\n");
+                text.push_str(crate::tr!("sessions.resume_hint"));
                 say(&text)?;
             }
         }
@@ -1164,10 +1135,7 @@ async fn history(app: &mut Application, line: &str, rest: &[&str]) -> Result<boo
                 session.title_source = TitleSource::User;
                 app.store.save(&session)?;
             }
-            say(&format!(
-                "会话 {} 已改名为：{name}\n",
-                &id[..id.len().min(8)]
-            ))?;
+            say(&crate::trf!("sessions.renamed_id", &id[..id.len().min(8)]))?;
         }
         ["detail", reference] => {
             let id = pick(app, reference)?;
@@ -1181,17 +1149,15 @@ async fn history(app: &mut Application, line: &str, rest: &[&str]) -> Result<boo
         ["delete", reference] => {
             let id = pick(app, reference)?;
             if id == app.session.id {
-                return Err(Error::Session(
-                    "不能删除当前会话；请先 /new 开新会话，再删除它".into(),
-                ));
+                return Err(Error::Session(crate::tr!("sessions.delete_active").into()));
             }
             let lease = app.store.acquire(&id)?;
             let session = app.store.load(&id)?;
             authorize_store(app).await?;
             app.store.remove(&session)?;
             drop(lease);
-            say(&format!(
-                "已删除会话 {}（{}）。\n",
+            say(&crate::trf!(
+                "sessions.deleted",
                 &id[..8],
                 session.display_title()
             ))?;
@@ -1200,7 +1166,7 @@ async fn history(app: &mut Application, line: &str, rest: &[&str]) -> Result<boo
             let all = flags.contains(&"all");
             let confirm = flags.contains(&"confirm");
             if flags.iter().any(|flag| !matches!(*flag, "all" | "confirm")) {
-                return Err(Error::Session("用法：/resume clear [all] [confirm]".into()));
+                return Err(Error::Session(crate::tr!("sessions.clear_usage").into()));
             }
             // Empty sessions are not listed, but clearing removes them too.
             let targets: Vec<Session> = app
@@ -1212,13 +1178,13 @@ async fn history(app: &mut Application, line: &str, rest: &[&str]) -> Result<boo
                 .filter(|session| session.id != app.session.id)
                 .collect();
             if !confirm {
-                say(&format!(
-                    "将删除 {} 个会话（{}），保留当前会话。确认请运行 /resume clear{} confirm。\n",
+                say(&crate::trf!(
+                    "sessions.clear_confirm",
                     targets.len(),
                     if all {
-                        "所有工作区"
+                        crate::tr!("sessions.all_workspaces")
                     } else {
-                        "本工作区"
+                        crate::tr!("sessions.this_workspace")
                     },
                     if all { " all" } else { "" }
                 ))?;
@@ -1235,28 +1201,29 @@ async fn history(app: &mut Application, line: &str, rest: &[&str]) -> Result<boo
                     Err(_) => busy += 1,
                 }
             }
-            say(&format!(
-                "已删除 {removed} 个会话；{busy} 个正被其他进程使用，已保留。\n"
-            ))?;
+            say(&crate::trf!("sessions.cleared"))?;
         }
         ["clean"] => {
             authorize_store(app).await?;
             let report = app.store.clean(&app.session.id)?;
-            let mut text = format!(
-                "历史已整理：扫描 {} 个，修复标题 {} 个，移走不可读的 {} 个，跳过使用中的 {} 个。\n",
+            let mut text = crate::trf!(
+                "sessions.cleaned",
                 report.scanned,
                 report.titles_fixed,
                 report.quarantined.len(),
                 report.in_use
             );
             for item in &report.quarantined {
-                text.push_str(&format!(
-                    "  已移走：{}\n",
-                    crate::text::clip(item, 300, crate::text::TRUNCATED)
+                text.push_str(&crate::trf!(
+                    "sessions.moved",
+                    crate::text::clip(item, 300, crate::tr!("sessions.truncated"))
                 ));
             }
             if let Some(backup) = report.backup {
-                text.push_str(&format!("备份：{}\n", crate::paths::display(&backup)));
+                text.push_str(&crate::trf!(
+                    "sessions.backup",
+                    crate::paths::display(&backup)
+                ));
             }
             say(&text)?;
         }
@@ -1289,8 +1256,8 @@ async fn history(app: &mut Application, line: &str, rest: &[&str]) -> Result<boo
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::write(&path, markdown(&app.session))?;
-            say(&format!(
-                "对话记录已导出到 {}\n",
+            say(&crate::trf!(
+                "sessions.exported",
                 crate::paths::display(&path)
             ))?;
         }
@@ -1299,9 +1266,7 @@ async fn history(app: &mut Application, line: &str, rest: &[&str]) -> Result<boo
             return resume(app, &id, true).await;
         }
         _ => {
-            return Err(Error::Session(
-                "用法：/resume [list|all|search <words>|<n|id>|detail <n|id>|rename <n|id> <名字>|delete <n|id>|clear [all] [confirm]|clean|export [file]]".into(),
-            ));
+            return Err(Error::Session(crate::tr!("sessions.resume_usage").into()));
         }
     }
     Ok(false)
@@ -1330,11 +1295,17 @@ async fn authorize_store(app: &Application) -> Result<()> {
 }
 
 fn detail(store: &Store, session: &Session) -> String {
-    let mut out = format!(
-        "{}\nid={} state={:?}\nworkspace={}\nmodel={} ({})\ncreated={} updated={}\nmessages={} user_turns={} compactions={} model_calls={} input_tokens={} output_tokens={} estimated_cost={}\n",
+    let state = match &session.state {
+        State::Idle => crate::tr!("sessions.idle").to_owned(),
+        State::Running => crate::tr!("sessions.running").to_owned(),
+        State::Completed => crate::tr!("sessions.completed").to_owned(),
+        State::Interrupted(reason) => crate::trf!("sessions.interrupted"),
+    };
+    let mut out = crate::trf!(
+        "sessions.detail",
         session.display_title(),
         session.id,
-        session.state,
+        state,
         crate::paths::display(&session.cwd),
         session.model,
         session.protocol,
@@ -1349,7 +1320,9 @@ fn detail(store: &Store, session: &Session) -> String {
         session
             .accounting
             .cost
-            .map_or("unknown".into(), |cost| format!("${cost:.4}"))
+            .map_or(crate::tr!("sessions.unknown").into(), |cost| format!(
+                "${cost:.4}"
+            ))
     );
     let requests: Vec<String> = session
         .turns()
@@ -1357,7 +1330,7 @@ fn detail(store: &Store, session: &Session) -> String {
         .filter_map(|turn| crate::session::title_from(turn.input))
         .collect();
     if !requests.is_empty() {
-        out.push_str("最近的请求：\n");
+        out.push_str(crate::tr!("sessions.requests"));
         for request in requests.iter().rev().take(5).rev() {
             out.push_str(&format!("  - {request}\n"));
         }
@@ -1391,8 +1364,8 @@ async fn replay(app: &mut Application, reference: Option<&str>) -> Result<()> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(&path, replay_html(&session))?;
-    say(&format!(
-        "会话回放已生成：{}\n",
+    say(&crate::trf!(
+        "sessions.replay_saved",
         crate::paths::display(&path)
     ))
 }
@@ -1400,8 +1373,8 @@ async fn replay(app: &mut Application, reference: Option<&str>) -> Result<()> {
 /// Markdown transcript including tool calls and (bounded) results; no secrets are
 /// stored in sessions, so none can be exported.
 pub fn markdown(session: &Session) -> String {
-    let mut out = format!(
-        "# {}\n\n- 会话：`{}`\n- 工作区：`{}`\n- 模型：{}（{}）\n- 创建：{}，更新：{}\n- 模型调用：{} 次，token 输入/输出：{}/{}，预估花费：{}\n\n---\n\n",
+    let mut out = crate::trf!(
+        "sessions.md_header",
         session.display_title(),
         session.id,
         crate::paths::display(&session.cwd),
@@ -1415,7 +1388,9 @@ pub fn markdown(session: &Session) -> String {
         session
             .accounting
             .cost
-            .map_or("unknown".into(), |cost| format!("${cost:.4}"))
+            .map_or(crate::tr!("sessions.unknown").into(), |cost| format!(
+                "${cost:.4}"
+            ))
     );
     let fence = |text: &str, lang: &str| {
         let ticks = if text.contains("```") { "````" } else { "```" };
@@ -1431,18 +1406,22 @@ pub fn markdown(session: &Session) -> String {
             _ => None,
         };
         out.push_str(match (message.role, &mark) {
-            (Role::User, crate::session::turns::Mark::Start { .. }) => "## 用户\n\n",
+            (Role::User, crate::session::turns::Mark::Start { .. }) => {
+                crate::tr!("sessions.md_user")
+            }
             (Role::User, crate::session::turns::Mark::Summary { .. })
                 if crate::engine::handoff::is_handoff(message) =>
             {
-                "## 交接摘要\n\n"
+                crate::tr!("sessions.md_handoff")
             }
-            (Role::User, crate::session::turns::Mark::Summary { .. }) => "## 压缩摘要\n\n",
+            (Role::User, crate::session::turns::Mark::Summary { .. }) => {
+                crate::tr!("sessions.md_compaction")
+            }
             (Role::User, _) if matches!(message.blocks.first(), Some(Block::Text(_))) => {
-                "## 系统提示\n\n"
+                crate::tr!("sessions.md_system")
             }
             (Role::User, _) => "",
-            (Role::Assistant, _) => "## 助手\n\n",
+            (Role::Assistant, _) => crate::tr!("sessions.md_assistant"),
         });
         for (index, block) in message.blocks.iter().enumerate() {
             match block {
@@ -1456,7 +1435,7 @@ pub fn markdown(session: &Session) -> String {
                     out.push_str("\n\n");
                 }
                 Block::ToolUse { name, input, .. } => {
-                    out.push_str(&format!("**工具调用 `{name}`**\n\n"));
+                    out.push_str(&crate::trf!("sessions.md_call"));
                     out.push_str(&fence(
                         &serde_json::to_string_pretty(input).unwrap_or_default(),
                         "json",
@@ -1466,26 +1445,32 @@ pub fn markdown(session: &Session) -> String {
                     content, is_error, ..
                 } => {
                     out.push_str(if *is_error {
-                        "**工具结果（失败）**\n\n"
+                        crate::tr!("sessions.md_error")
                     } else {
-                        "**工具结果**\n\n"
+                        crate::tr!("sessions.md_result")
                     });
                     out.push_str(&fence(
-                        &crate::text::clip(content, 8 * 1024, crate::text::TRUNCATED),
+                        &crate::text::clip(content, 8 * 1024, crate::tr!("sessions.truncated")),
                         "text",
                     ));
                 }
                 Block::Image { media_type, .. } => {
-                    out.push_str(&format!("*[图片附件：{media_type}]*\n\n"));
+                    out.push_str(&crate::trf!("sessions.md_image"));
                 }
                 Block::Reasoning(_) | Block::Thinking(_) => {}
             }
         }
     }
     for call in &session.pending {
-        out.push_str(&format!(
-            "> 待处理的工具调用 `{}`（{:?}）——不属于已完成的历史。\n\n",
-            call.name, call.state
+        out.push_str(&crate::trf!(
+            "sessions.md_pending",
+            call.name,
+            match call.state {
+                CallState::Planned => crate::tr!("sessions.planned"),
+                CallState::Executing => crate::tr!("sessions.executing"),
+                CallState::Uncertain => crate::tr!("sessions.uncertain"),
+                CallState::Finished => crate::tr!("sessions.finished"),
+            }
         ));
     }
     out
@@ -1507,13 +1492,13 @@ fn param_summary(input: &serde_json::Value) -> String {
     const KEYS: [&str; 6] = ["path", "file", "command", "query", "pattern", "url"];
     for key in KEYS {
         if let Some(value) = input.get(key).and_then(serde_json::Value::as_str) {
-            return crate::text::clip(value, 120, crate::text::TRUNCATED);
+            return crate::text::clip(value, 120, crate::tr!("sessions.truncated"));
         }
     }
     crate::text::clip(
         &serde_json::to_string(input).unwrap_or_default(),
         120,
-        crate::text::TRUNCATED,
+        crate::tr!("sessions.truncated"),
     )
 }
 
@@ -1545,7 +1530,7 @@ pub fn replay_html(session: &Session) -> String {
         .and_then(|request| request.lines().next())
         .map(str::trim)
         .filter(|line| !line.is_empty())
-        .unwrap_or("（没有用户请求）");
+        .unwrap_or(crate::tr!("sessions.no_request"));
 
     let mut timeline = String::new();
     let mut round = 0usize;
@@ -1556,7 +1541,8 @@ pub fn replay_html(session: &Session) -> String {
             return;
         }
         timeline.push_str(&format!(
-            "<section class=\"round\"><h2>第 {round} 轮</h2>\n"
+            "<section class=\"round\"><h2>{}</h2>\n",
+            crate::trf!("sessions.round")
         ));
         for item in items.drain(..) {
             timeline.push_str(&item);
@@ -1585,8 +1571,8 @@ pub fn replay_html(session: &Session) -> String {
                                 verify_failures += 1;
                             }
                             let (class, label, text) = match input {
-                                Some(input) => ("user", "用户", input),
-                                None => ("system", "系统", text.as_str()),
+                                Some(input) => ("user", crate::tr!("sessions.user"), input),
+                                None => ("system", crate::tr!("sessions.system"), text.as_str()),
                             };
                             items.push(format!(
                                 "<div class=\"msg {class}\"><div class=\"role\">{label}</div><pre>{}</pre></div>\n",
@@ -1596,8 +1582,9 @@ pub fn replay_html(session: &Session) -> String {
                         // Tool results render with their call, not as messages.
                         Block::ToolResult { .. } => {}
                         Block::Image { media_type, .. } => items.push(format!(
-                            "<div class=\"msg user\"><div class=\"role\">用户</div><p class=\"note\">[图片附件：{}]</p></div>\n",
-                            html_escape(media_type)
+                            "<div class=\"msg user\"><div class=\"role\">{}</div><p class=\"note\">{}</p></div>\n",
+                            crate::tr!("sessions.user"),
+                            crate::trf!("sessions.image", html_escape(media_type))
                         )),
                         _ => {}
                     }
@@ -1607,39 +1594,36 @@ pub fn replay_html(session: &Session) -> String {
                 for block in &message.blocks {
                     match block {
                         Block::Text(text) => items.push(format!(
-                            "<div class=\"msg assistant\"><div class=\"role\">助手</div><pre>{}</pre></div>\n",
+                            "<div class=\"msg assistant\"><div class=\"role\">{}</div><pre>{}</pre></div>\n",
+                            crate::tr!("sessions.assistant"),
                             html_escape(text.trim())
                         )),
                         Block::ToolUse { id, name, input, .. } => {
-                            let (badge, detail) = match results.get(id.as_str()) {
-                                Some((false, content)) => (
-                                    "<span class=\"badge ok\">成功</span>",
-                                    format!(
-                                        "<details><summary>结果</summary><pre>{}</pre></details>",
-                                        html_escape(&crate::text::clip(content, 8 * 1024, crate::text::TRUNCATED))
-                                    ),
-                                ),
-                                Some((true, content)) => (
-                                    "<span class=\"badge err\">失败</span>",
-                                    format!(
-                                        "<details><summary>结果（失败）</summary><pre>{}</pre></details>",
-                                        html_escape(&crate::text::clip(content, 8 * 1024, crate::text::TRUNCATED))
-                                    ),
-                                ),
-                                None => (
-                                    "<span class=\"badge pending\">无结果</span>",
-                                    String::new(),
-                                ),
+                            let (class, badge, detail) = match results.get(id.as_str()) {
+                                Some((failed, content)) => {
+                                    let (class, badge, label) = if *failed {
+                                        ("err", crate::tr!("sessions.failure"), crate::tr!("sessions.error_result"))
+                                    } else {
+                                        ("ok", crate::tr!("sessions.success"), crate::tr!("sessions.result"))
+                                    };
+                                    let content = crate::text::clip(content, 8 * 1024, crate::tr!("sessions.truncated"));
+                                    let detail = format!(
+                                        "<details><summary>{label}</summary><pre>{}</pre></details>",
+                                        html_escape(&content)
+                                    );
+                                    (class, badge, detail)
+                                }
+                                None => ("pending", crate::tr!("sessions.pending"), String::new()),
                             };
                             items.push(format!(
-                                "<div class=\"tool\">{badge} <code>{}</code> <span class=\"args\">{}</span>{detail}</div>\n",
+                                "<div class=\"tool\"><span class=\"badge {class}\">{badge}</span> <code>{}</code> <span class=\"args\">{}</span>{detail}</div>\n",
                                 html_escape(name),
                                 html_escape(&param_summary(input))
                             ));
                         }
                         Block::Image { media_type, .. } => items.push(format!(
-                            "<p class=\"note\">[图片附件：{}]</p>\n",
-                            html_escape(media_type)
+                            "<p class=\"note\">{}</p>\n",
+                            crate::trf!("sessions.image", html_escape(media_type))
                         )),
                         // Results render with their call; reasoning stays internal.
                         Block::ToolResult { .. }
@@ -1652,50 +1636,72 @@ pub fn replay_html(session: &Session) -> String {
     }
     flush(round, &mut items, &mut timeline);
     if timeline.is_empty() {
-        timeline.push_str("<p class=\"note\">这个会话还没有对话内容。</p>\n");
+        timeline.push_str(&format!(
+            "<p class=\"note\">{}</p>\n",
+            crate::tr!("sessions.empty_replay")
+        ));
     }
 
-    let cost = session
-        .accounting
-        .cost
-        .map_or("未知".to_owned(), crate::app::render::usd);
+    let cost = session.accounting.cost.map_or(
+        crate::tr!("sessions.unknown").to_owned(),
+        crate::app::render::usd,
+    );
     let mut summary = format!(
-        "<table><tr><th>模型调用</th><td>{} 次</td></tr>\
-         <tr><th>Token</th><td>输入 {} / 输出 {}</td></tr>\
-         <tr><th>预估花费</th><td>{cost}</td></tr>",
-        session.accounting.model_calls,
-        session.accounting.usage.input,
-        session.accounting.usage.output
+        "<table><tr><th>{}</th><td>{}</td></tr>\
+         <tr><th>Token</th><td>{}</td></tr>\
+         <tr><th>{}</th><td>{cost}</td></tr>",
+        crate::tr!("sessions.model_calls"),
+        crate::trf!("sessions.call_count", session.accounting.model_calls),
+        crate::trf!(
+            "sessions.token_usage",
+            session.accounting.usage.input,
+            session.accounting.usage.output
+        ),
+        crate::tr!("sessions.estimated_cost"),
     );
     if verify_failures > 0 {
         summary.push_str(&format!(
-            "<tr><th>验证结论</th><td>自动验证曾未通过 {verify_failures} 次</td></tr>"
+            "<tr><th>{}</th><td>{}</td></tr>",
+            crate::tr!("sessions.verification"),
+            crate::trf!("sessions.failures"),
         ));
     }
     summary.push_str("</table>\n");
 
+    let lang = if crate::i18n::is_zh() { "zh-CN" } else { "en" };
+    let replay = crate::tr!("sessions.replay");
     format!(
-        "<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n\
+        "<!DOCTYPE html>\n<html lang=\"{lang}\">\n<head>\n<meta charset=\"utf-8\">\n\
 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-<title>会话回放 - {}</title>\n<style>{CSS}</style>\n</head>\n<body>\n\
-<header><h1>会话回放</h1>\n<table class=\"meta\">\
-<tr><th>会话</th><td><code>{}</code></td></tr>\
-<tr><th>工作区</th><td>{}</td></tr>\
-<tr><th>模型</th><td>{}（{}）</td></tr>\
-<tr><th>创建</th><td>{} UTC</td></tr>\
-<tr><th>更新</th><td>{} UTC</td></tr></table>\n</header>\n\
-<section class=\"goal\"><h2>任务目标</h2><p>{}</p></section>\n\
+<title>{replay} - {}</title>\n<style>{CSS}</style>\n</head>\n<body>\n\
+<header><h1>{replay}</h1>\n<table class=\"meta\">\
+<tr><th>{}</th><td><code>{}</code></td></tr>\
+<tr><th>{}</th><td>{}</td></tr>\
+<tr><th>{}</th><td>{}</td></tr>\
+<tr><th>{}</th><td>{}</td></tr>\
+<tr><th>{}</th><td>{}</td></tr></table>\n</header>\n\
+<section class=\"goal\"><h2>{}</h2><p>{}</p></section>\n\
 {timeline}\
-<section class=\"summary\"><h2>收尾</h2>{summary}</section>\n\
+<section class=\"summary\"><h2>{}</h2>{summary}</section>\n\
 </body>\n</html>\n",
         html_escape(&session.display_title()),
+        crate::tr!("sessions.session"),
         html_escape(&session.id),
+        crate::tr!("sessions.workspace_label"),
         html_escape(&crate::paths::display(&session.cwd)),
-        html_escape(&session.model),
-        html_escape(&session.protocol),
+        crate::tr!("sessions.model"),
+        crate::trf!(
+            "sessions.model_name",
+            html_escape(&session.model),
+            html_escape(&session.protocol)
+        ),
+        crate::tr!("sessions.created"),
         crate::session::time::stamp(session.created),
+        crate::tr!("sessions.updated"),
         crate::session::time::stamp(session.updated),
-        html_escape(goal)
+        crate::tr!("sessions.goal"),
+        html_escape(goal),
+        crate::tr!("sessions.summary")
     )
 }
 
@@ -1730,9 +1736,7 @@ async fn cost(app: &Application, rest: &[&str]) -> Result<()> {
         [period] => (Some(*period), None),
         [period, "export", file @ ..] => (Some(*period), Some(file.first().copied())),
         _ => {
-            return Err(Error::Tool(
-                "用法：/status cost [month|YYYY-MM|30d|24h|today|all] [export [file]]".into(),
-            ));
+            return Err(Error::Tool(crate::tr!("sessions.cost_usage").into()));
         }
     };
     let period = parse_period(period_arg, crate::session::now())?;
@@ -1758,14 +1762,14 @@ async fn cost(app: &Application, rest: &[&str]) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(&path, csv(&entries))?;
-        text.push_str(&format!(
-            "已导出 {} 次调用到 {}\n",
+        text.push_str(&crate::trf!(
+            "sessions.calls_exported",
             entries.len(),
             crate::paths::display(&path)
         ));
     }
-    text.push_str(&format!(
-        "账本：{}（每次调用一行 JSON，保留 13 个月）\n",
+    text.push_str(&crate::trf!(
+        "sessions.ledger",
         crate::paths::display(app.sessions.ledger.dir())
     ));
     say(&text)
@@ -1775,9 +1779,12 @@ async fn cost(app: &Application, rest: &[&str]) -> Result<()> {
 
 fn snapshots(app: &Application) -> Result<Arc<Snapshots>> {
     app.sessions.snapshots.clone().ok_or_else(|| {
-        Error::Workspace(format!(
-            "Git 快照不可用（{}）；/undo 只能回滚上一个任务的文件工具编辑（/undo 预览，/undo confirm 执行）",
-            app.sessions.snapshot_error.as_deref().unwrap_or("未启动")
+        Error::Workspace(crate::trf!(
+            "sessions.snapshots_unavailable",
+            app.sessions
+                .snapshot_error
+                .as_deref()
+                .unwrap_or(crate::tr!("sessions.not_started"))
         ))
     })
 }
@@ -1788,9 +1795,7 @@ const UNDO_SHOWN: usize = 15;
 async fn undo_overview(app: &Application) -> Result<()> {
     let snapshots = snapshots(app)?;
     let list = snapshots.list(crate::session::snapshot::KEEP).await?;
-    let mut text = String::from(
-        "回滚点（最新在前；每个任务开始改动前一个，会改东西的 Shell 和子代理前各一个；恢复包含 Shell 的影响）：\n",
-    );
+    let mut text = String::from(crate::tr!("sessions.restore_points"));
     for (index, info) in list.iter().take(UNDO_SHOWN).enumerate() {
         text.push_str(&format!(
             "  #{:<2} {}  {}\n",
@@ -1800,19 +1805,17 @@ async fn undo_overview(app: &Application) -> Result<()> {
         ));
     }
     if list.len() > UNDO_SHOWN {
-        text.push_str(&format!(
-            "  ……还有 {} 个更早的（#{}–#{}）\n",
+        text.push_str(&crate::trf!(
+            "sessions.older",
             list.len() - UNDO_SHOWN,
             UNDO_SHOWN + 1,
             list.len()
         ));
     }
     if list.is_empty() {
-        text.push_str("  还没有回滚点（任务第一次改动前自动创建）\n");
+        text.push_str(crate::tr!("sessions.no_points"));
     }
-    text.push_str(
-        "/undo #n 预览恢复整个工作区；/undo files #n <文件…> 只恢复指定文件；预览后 /undo confirm 执行。\n",
-    );
+    text.push_str(crate::tr!("sessions.undo_hint"));
     say(&text)
 }
 
@@ -1829,13 +1832,13 @@ async fn undo_preview(app: &Application, target: &str, paths: Vec<String>) -> Re
         .map(|path| path.replace('\\', "/").trim_start_matches("./").to_owned())
         .collect();
     let (planned, token) = snapshots.plan(&target.hash, &paths).await?;
-    let mut text = format!(
-        "从快照 {} 恢复{}（{}，{}）：\n",
+    let mut text = crate::trf!(
+        "sessions.preview",
         target.short(),
         if paths.is_empty() {
-            "整个工作区（文件和 Shell 的影响）"
+            crate::tr!("sessions.workspace")
         } else {
-            "所选文件"
+            crate::tr!("sessions.selection")
         },
         crate::session::time::stamp(target.time),
         target.label
@@ -1844,10 +1847,10 @@ async fn undo_preview(app: &Application, target: &str, paths: Vec<String>) -> Re
         text.push_str(&format!("  {:<8} {}\n", item.action, item.path));
     }
     if planned.len() > 200 {
-        text.push_str(&format!("  ……另有 {} 项\n", planned.len() - 200));
+        text.push_str(&crate::trf!("sessions.more_items", planned.len() - 200));
     }
     if planned.is_empty() {
-        text.push_str("  没有差异，无需恢复。\n");
+        text.push_str(crate::tr!("sessions.unchanged"));
         say(&text)?;
         return Ok(());
     }
@@ -1858,9 +1861,7 @@ async fn undo_preview(app: &Application, target: &str, paths: Vec<String>) -> Re
         say(&text)?;
         return Err(err);
     }
-    text.push_str(
-        "恢复前会先为当前状态创建快照，所以这次恢复本身也能撤销。\n运行 /undo confirm 执行（在此之前工作区若有变化会被拒绝）。\n",
-    );
+    text.push_str(crate::tr!("sessions.confirm_hint"));
     crate::persist::atomic_json(
         &pending_path(app),
         &PendingRestore {
@@ -1884,20 +1885,14 @@ async fn undo_apply(app: &mut Application) -> Result<()> {
     let path = pending_path(app);
     let pending = crate::persist::read_json::<PendingRestore>(&path)
         .ok()
-        .ok_or_else(|| {
-            Error::Workspace(
-                "没有待确认的恢复；先用 /undo #n 预览（/undo 列出回滚点），再 /undo confirm".into(),
-            )
-        })?;
+        .ok_or_else(|| Error::Workspace(crate::tr!("sessions.no_preview").into()))?;
     if !app.session.pending.is_empty() {
-        return Err(Error::Session(
-            "有待处理的工具调用；请先 /continue 完成，或用 /resolve <call-id> executed|not-run 确认，再恢复".into(),
-        ));
+        return Err(Error::Session(crate::tr!("sessions.pending_tools").into()));
     }
     let (planned, current) = snapshots.plan(&pending.target.hash, &pending.paths).await?;
     if current != pending.token {
-        return Err(Error::Workspace(format!(
-            "预览之后工作区发生了变化；请重新预览：{}",
+        return Err(Error::Workspace(crate::trf!(
+            "sessions.changed",
             if pending.paths.is_empty() {
                 format!("/undo {}", pending.target.short())
             } else {
@@ -1940,19 +1935,15 @@ async fn undo_apply(app: &mut Application) -> Result<()> {
     )));
     app.session.state = State::Completed;
     app.store.save(&app.session)?;
-    recorded.map_err(|err| {
-        Error::Workspace(format!(
-            "已恢复，但未能更新检查点：{err}；恢复前的状态已保存为快照 {}，请手动核对",
-            &backup[..10]
-        ))
-    })?;
-    say(&format!(
-        "已从快照 {} 恢复{}。之前的验证结果已失效。\n撤销这次恢复：/undo {}（恢复前的快照）。\n",
+    recorded
+        .map_err(|err| Error::Workspace(crate::trf!("sessions.checkpoint_error", &backup[..10])))?;
+    say(&crate::trf!(
+        "sessions.restored",
         pending.target.short(),
         if pending.paths.is_empty() {
-            "整个工作区（文件和 Shell 的影响）".to_owned()
+            crate::tr!("sessions.workspace").to_owned()
         } else {
-            format!(" {} 个文件", pending.paths.len())
+            crate::trf!("sessions.file_count", pending.paths.len())
         },
         &backup[..10]
     ))
@@ -1966,11 +1957,11 @@ async fn task_diff(app: &Application) -> Result<Option<String>> {
         return Ok(None);
     };
     let diff = snapshots.diff(&first).await?;
-    Ok(Some(format!(
-        "自本任务第一个快照 {} 以来的改动（整个工作区，包含 Shell 的影响）：\n{}",
+    Ok(Some(crate::trf!(
+        "sessions.diff",
         &first[..10],
         if diff.trim().is_empty() {
-            "没有改动\n".into()
+            crate::tr!("sessions.no_changes").into()
         } else {
             diff
         }
@@ -1992,7 +1983,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T> {
     tokio::task::spawn_blocking(job)
         .await
-        .map_err(|err| Error::Tool(format!("记忆操作失败：{err}")))?
+        .map_err(|err| Error::Tool(crate::trf!("sessions.memory_failed")))?
 }
 
 async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> {
@@ -2018,8 +2009,8 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
             .await?;
             let mut text = String::new();
             for (scope, entry) in &entries {
-                text.push_str(&format!(
-                    "{} [{}] {}  ({} bytes, {})\n",
+                text.push_str(&crate::trf!(
+                    "sessions.memory_item",
                     &entry.id[..8],
                     scope.name(),
                     entry.title,
@@ -2028,7 +2019,7 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
                 ));
             }
             if entries.is_empty() {
-                text.push_str("还没有记忆；/config memory add <text> 可添加。\n");
+                text.push_str(crate::tr!("sessions.no_memory"));
             }
             say(&text)
         }
@@ -2038,7 +2029,7 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
                 None => (Scope::Project, text_after("add")),
             };
             if content.is_empty() {
-                return Err(Error::Tool("用法：/config memory add [global] <text>".into()));
+                return Err(Error::Tool(crate::tr!("sessions.add_usage").into()));
             }
             memory
                 .authorize_write(scope, CancellationToken::new())
@@ -2066,8 +2057,8 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
                 )
             })
             .await?;
-            say(&format!(
-                "已保存记忆 {} [{}]\n",
+            say(&crate::trf!(
+                "sessions.memory_saved",
                 saved["saved"].as_str().unwrap_or_default(),
                 scope.name()
             ))
@@ -2081,8 +2072,8 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
                 .await?;
             let id = entry.id.clone();
             blocking(move || memory.remove(scope, &id)).await?;
-            say(&format!(
-                "已删除记忆 {} [{}] {}\n",
+            say(&crate::trf!(
+                "sessions.memory_deleted",
                 &entry.id[..8],
                 scope.name(),
                 entry.title
@@ -2091,10 +2082,11 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
         ["search", ..] => {
             let query = text_after("search");
             if query.is_empty() {
-                return Err(Error::Tool("用法：/config memory search <query>".into()));
+                return Err(Error::Tool(crate::tr!("sessions.search_usage").into()));
             }
-            let hits = blocking(move || memory.search(&[Scope::Project, Scope::Global], &query, 10))
-                .await?;
+            let hits =
+                blocking(move || memory.search(&[Scope::Project, Scope::Global], &query, 10))
+                    .await?;
             let mut text = String::new();
             for (scope, entry, score) in &hits {
                 text.push_str(&format!(
@@ -2102,26 +2094,33 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
                     &entry.id[..8],
                     scope.name(),
                     entry.title,
-                    crate::text::clip(&entry.content.replace('\n', " "), 160, crate::text::TRUNCATED)
+                    crate::text::clip(
+                        &entry.content.replace('\n', " "),
+                        160,
+                        crate::tr!("sessions.truncated")
+                    )
                 ));
             }
             if hits.is_empty() {
-                text.push_str("没有匹配的记忆。\n");
+                text.push_str(crate::tr!("sessions.no_memory_matches"));
             }
             say(&text)
         }
         ["review", rest @ ..] if rest.len() <= 1 => {
             let scope = match rest.first() {
                 None => Scope::Project,
-                Some(word) => scope_of(word).ok_or_else(|| {
-                    Error::Tool("用法：/config memory review [project|global]".into())
-                })?,
+                Some(word) => scope_of(word)
+                    .ok_or_else(|| Error::Tool(crate::tr!("sessions.review_usage").into()))?,
             };
             let data_dir = app.store.root().to_path_buf();
             let text = blocking(move || {
                 let entries = memory.entries(scope)?;
                 let (injected, since) = crate::safety::gates::tasks::last_injected(&data_dir);
-                let name = if scope == Scope::Global { "全局" } else { "项目" };
+                let name = if scope == Scope::Global {
+                    crate::tr!("sessions.global")
+                } else {
+                    crate::tr!("sessions.project")
+                };
                 Ok(crate::memory::cleanup::render(
                     name,
                     &entries,
@@ -2149,28 +2148,25 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
                 .ratio()
                     * 100.0
             };
-            let mut text = format!(
-                "项目：{project} 条，{project_bytes} 字节，已用 {:.0}%（{}）\n全局：{global} 条，{global_bytes} 字节，已用 {:.0}%（{}）\n限制：每条 25 KiB，每个范围 300 KiB、{} 条；用到 80% 时可用 /config memory review 找出可删的条目\n注入方式：{}\n",
+            let mut text = crate::trf!(
+                "sessions.stats",
                 used(Scope::Project),
                 crate::paths::display(app.sessions.memory.directory(Scope::Project)),
                 used(Scope::Global),
                 crate::paths::display(app.sessions.memory.directory(Scope::Global)),
                 crate::memory::store::ENTRIES_LIMIT,
                 if total <= INLINE_LIMIT {
-                    "全部记忆直接注入（<= 8 KiB）".to_owned()
+                    crate::tr!("sessions.inline").to_owned()
                 } else {
-                    format!(
-                        "全局记忆全文 + 每个任务最相关的 {} 条 + 按时间排序的索引",
-                        crate::memory::recall::TOP_K
-                    )
+                    crate::trf!("sessions.ranked", crate::memory::recall::TOP_K)
                 }
             );
-            text.push_str(&format!(
-                "向量检索：{}\n",
+            text.push_str(&crate::trf!(
+                "sessions.vector",
                 if app.sessions.recall.embedder.is_some() {
-                    "已配置 memory_embedding（与 BM25 按 0.5 混合）"
+                    crate::tr!("sessions.vector_enabled")
                 } else {
-                    "关闭（仅 BM25）"
+                    crate::tr!("sessions.vector_disabled")
                 }
             ));
             text.push_str(&app.sessions.extractor.status());
@@ -2180,8 +2176,8 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
         ["source", id] => {
             let reference = id.to_string();
             let (scope, entry) = blocking(move || memory.find(&reference)).await?;
-            let mut text = format!(
-                "{} [{}] {}\n来源：{}\n创建 {}，更新 {}\n",
+            let mut text = crate::trf!(
+                "sessions.source",
                 entry.id,
                 scope.name(),
                 entry.title,
@@ -2190,43 +2186,59 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
                 crate::session::time::stamp(entry.updated)
             );
             if entry.provenance.is_empty() {
-                text.push_str("没有出处记录（旧条目或外部写入的条目）\n");
+                text.push_str(crate::tr!("sessions.no_source"));
             }
             let current = crate::memory::store::content_hash(&entry.content);
             for source in &entry.provenance {
-                text.push_str(&format!(
-                    "- {} 于 {}{}{}{}{}\n",
+                text.push_str(&crate::trf!(
+                    "sessions.provenance",
                     source.kind,
                     crate::session::time::stamp(source.at),
                     if source.session.is_empty() {
                         String::new()
                     } else {
-                        format!("，会话 {}", &source.session[..source.session.len().min(8)])
+                        crate::trf!(
+                            "sessions.source_session",
+                            &source.session[..source.session.len().min(8)]
+                        )
                     },
-                    source
-                        .messages
-                        .map_or(String::new(), |(a, b)| format!("，消息 {a}-{b}")),
+                    source.messages.map_or(String::new(), |(a, b)| crate::trf!(
+                        "sessions.source_messages"
+                    )),
                     if source.transcript_hash.is_empty() {
                         String::new()
                     } else {
-                        format!("，对话记录 {}", &source.transcript_hash[..12.min(source.transcript_hash.len())])
+                        crate::trf!(
+                            "sessions.source_transcript",
+                            &source.transcript_hash[..12.min(source.transcript_hash.len())]
+                        )
                     },
                     if source.content_hash == current {
-                        "，与当前内容一致"
+                        crate::tr!("sessions.source_same")
                     } else {
-                        "，内容此后已改变"
+                        crate::tr!("sessions.source_changed")
                     }
                 ));
-                text.push_str(&format!(
-                    "    证据类型：{}；范围：{}；环境：{}；验证时间：{}\n",
+                text.push_str(&crate::trf!(
+                    "sessions.evidence",
                     match source.evidence_type {
-                        Some(crate::memory::store::EvidenceType::UserStatement) => "用户陈述",
-                        Some(crate::memory::store::EvidenceType::ModelInference) => "模型推断",
-                        None => "未知",
+                        Some(crate::memory::store::EvidenceType::UserStatement) =>
+                            crate::tr!("sessions.user_statement"),
+                        Some(crate::memory::store::EvidenceType::ModelInference) =>
+                            crate::tr!("sessions.model_inference"),
+                        None => crate::tr!("sessions.unknown"),
                     },
-                    source.scope.map_or("未知", Scope::name),
-                    source.environment.as_deref().unwrap_or("未知"),
-                    source.verified_at.map_or("未知".into(), crate::session::time::stamp),
+                    source
+                        .scope
+                        .map_or(crate::tr!("sessions.unknown"), Scope::name),
+                    source
+                        .environment
+                        .as_deref()
+                        .unwrap_or(crate::tr!("sessions.unknown")),
+                    source.verified_at.map_or(
+                        crate::tr!("sessions.unknown").into(),
+                        crate::session::time::stamp
+                    ),
                 ));
                 if !source.evidence.is_empty() {
                     for line in source.evidence.lines().take(12) {
@@ -2234,34 +2246,47 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
                     }
                 }
             }
-            text.push_str("出处只记录输入来源，不代表内容属实；依赖前请先核实。\n");
+            text.push_str(crate::tr!("sessions.disclaimer"));
             say(&text)
         }
         ["dream", "backups"] => {
             let dreamer = app.sessions.dreamer.clone();
             let backups = blocking(move || dreamer.backups()).await?;
-            if backups.is_empty() { say("没有可验证的当前项目备份。\n") } else { say(&format!("{}\n", backups.join("\n"))) }
+            if backups.is_empty() {
+                say(crate::tr!("sessions.no_backups"))
+            } else {
+                say(&format!("{}\n", backups.join("\n")))
+            }
         }
         ["dream", "show", backup] => {
             let dreamer = app.sessions.dreamer.clone();
             let backup = backup.to_string();
             let entries = blocking(move || dreamer.backup_entries(&backup)).await?;
-            let text = entries.into_iter().map(|(id, title)| format!("{id} {title}\n")).collect::<String>();
-            say(if text.is_empty() { "备份没有项目记忆。\n" } else { &text })
+            let text = entries
+                .into_iter()
+                .map(|(id, title)| format!("{id} {title}\n"))
+                .collect::<String>();
+            say(if text.is_empty() {
+                crate::tr!("sessions.backup_empty")
+            } else {
+                &text
+            })
         }
         ["dream", "preview", backup, id] => {
             let dreamer = app.sessions.dreamer.clone();
             let backup = backup.to_string();
             let id = id.to_string();
             let (token, preview) = blocking(move || dreamer.preview_restore(&backup, &id)).await?;
-            say(&format!("{preview}\n确认恢复：/config memory dream restore {token}\n"))
+            say(&crate::trf!("sessions.confirm_memory"))
         }
         ["dream", "restore", token] => {
-            memory.authorize_write(Scope::Project, CancellationToken::new()).await?;
+            memory
+                .authorize_write(Scope::Project, CancellationToken::new())
+                .await?;
             let dreamer = app.sessions.dreamer.clone();
             let token = token.to_string();
             let id = blocking(move || dreamer.restore(&token)).await?;
-            say(&format!("已恢复项目记忆 {id}。\n"))
+            say(&crate::trf!("sessions.memory_restored"))
         }
         ["dream"] | ["dream", "status"] => say(&app.sessions.dreamer.status()),
         ["dream", "run"] => {
@@ -2274,18 +2299,16 @@ async fn memory(app: &mut Application, line: &str, args: &[&str]) -> Result<()> 
                     let outcome = dreamer.run("manual").await;
                     let _ = print_text(
                         &match outcome {
-                            Ok(_) => "\n[dream] 记忆整理完成；/config memory dream status 查看摘要。\n".into(),
+                            Ok(_) => crate::tr!("sessions.dream_done").into(),
                             Err(err) => format!("\n[dream] {err}\n"),
                         },
                         true,
                     );
                 });
-                say("已在后台开始整理记忆（只使用记忆工具，最长 5 分钟）；/config memory dream status 查看进度。\n")
+                say(crate::tr!("sessions.dream_started"))
             }
         }
-        _ => Err(Error::Tool(
-            "用法：/config memory [list [project|global]|add [global] <text>|remove <id>|search <query>|stats|review [project|global]|source <id>|dream [status|run|backups|show <backup>|preview <backup> <id>|restore <token>]] 或 /config memory <tool JSON>".into(),
-        )),
+        _ => Err(Error::Tool(crate::tr!("sessions.memory_usage").into())),
     }
 }
 
@@ -2355,7 +2378,7 @@ mod tests {
             false,
         );
         assert!(
-            lines.contains("  1. ") && lines.contains("Fix the bug") && lines.contains("(current)")
+            lines.contains("  1. ") && lines.contains("Fix the bug") && lines.contains("（当前）")
         );
     }
 
@@ -2391,6 +2414,8 @@ mod tests {
         session.accounting.usage.input = 120;
         session.accounting.usage.output = 34;
         let html = replay_html(&session);
+        assert!(html.contains("<html lang=\"zh-CN\">"), "{html}");
+        assert!(!html.contains(" UTC</td>"), "{html}");
         // The goal is the escaped first line of the first request.
         assert!(
             html.contains("<p>修复 &lt;bug&gt; 导致的崩溃</p>"),

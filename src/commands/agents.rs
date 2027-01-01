@@ -27,7 +27,9 @@ use crate::{
     tools::{LocalTools, ToolExecutor},
 };
 
-pub(crate) const HELP: &str = "/status agents [show|stop|park|resume|send|merge|discard <id|main> [confirm] [text]]  子代理和主任务：列出、查看完整报告、中断、挂起、唤醒、发消息、合并或丢弃后台代理的分支";
+pub(crate) fn help_text() -> &'static str {
+    crate::tr!("commands.agents_help")
+}
 
 /// The router's models for sub-agents: live main and fast model, prices by model, and
 /// each model's own window (learned from overflow errors, else the built-in table).
@@ -161,18 +163,17 @@ pub(crate) fn hub(
     let types = TypeRegistry::from_config(file)?;
     let experimental = match file.get("experimental_tools") {
         None => false,
-        Some(value) => value.as_bool().ok_or_else(|| {
-            Error::Session("experimental_tools 必须是 true 或 false；请修改配置文件".into())
-        })?,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| Error::Session(crate::tr!("commands.agents_experimental").into()))?,
     };
     let max_background = match file.get("max_background_agents") {
         None => 4,
         Some(value) => value
             .as_u64()
             .filter(|count| (1..=16).contains(count))
-            .ok_or_else(|| {
-                Error::Session("max_background_agents 必须在 1..16 之间；请修改配置文件".into())
-            })? as usize,
+            .ok_or_else(|| Error::Session(crate::tr!("commands.agents_max_background").into()))?
+            as usize,
     };
     let regression_command = match file.get("regression_command") {
         None => None,
@@ -180,12 +181,7 @@ pub(crate) fn hub(
             value
                 .as_str()
                 .filter(|command| command.contains("{filter}") && command.len() < 4096)
-                .ok_or_else(|| {
-                    Error::Session(
-                        "regression_command 必须是包含 {filter} 的命令字符串；请修改配置文件"
-                            .into(),
-                    )
-                })?
+                .ok_or_else(|| Error::Session(crate::tr!("commands.agents_regression").into()))?
                 .to_owned(),
         ),
     };
@@ -195,9 +191,7 @@ pub(crate) fn hub(
             Some("") => None,
             Some(command) if command.len() < 4096 => Some(command.to_owned()),
             _ => {
-                return Err(Error::Session(
-                    "overlay_check 必须是命令字符串（例如 \"cargo check\"）；请修改配置文件".into(),
-                ));
+                return Err(Error::Session(crate::tr!("commands.agents_overlay").into()));
             }
         },
     };
@@ -208,11 +202,7 @@ pub(crate) fn hub(
                 .as_str()
                 .map(std::path::PathBuf::from)
                 .filter(|path| path.is_absolute())
-                .ok_or_else(|| {
-                    Error::Session(
-                        "mergiraf_path 必须是 mergiraf 程序的绝对路径；请修改配置文件".into(),
-                    )
-                })?;
+                .ok_or_else(|| Error::Session(crate::tr!("commands.agents_mergiraf").into()))?;
             Some(path)
         }
     };
@@ -301,10 +291,7 @@ pub(crate) fn print_idle(hub: &AgentHub) {
     let approvals = hub.approvals.descriptions();
     if !approvals.is_empty() {
         let _ = print_text(
-            &format!(
-                "\n[approval waiting] {}；按回车键回答\n",
-                approvals.join("; ")
-            ),
+            &crate::trf!("commands.agents_waiting", approvals.join("; ")),
             true,
         );
     }
@@ -326,13 +313,21 @@ pub(crate) async fn between_tasks(app: &mut Application) -> Result<()> {
         };
         let asking = CancellationToken::new();
         let mut prompt = crate::domain::Prompt::approval(
-            format!("[{}] 批准 {}？[y/N] ", approval.agent, approval.description),
+            crate::trf!(
+                "commands.agents_approve",
+                approval.agent,
+                approval.description
+            ),
             vec!['y'],
             Vec::new(),
         );
         // The agent has been waiting since it queued the request, not since now.
         prompt.countdown = Some(approval.countdown.clone());
-        let answer = input.ask_or_fallback(prompt, "按拒绝处理".into(), asking.clone());
+        let answer = input.ask_or_fallback(
+            prompt,
+            crate::tr!("commands.agents_denied").into(),
+            asking.clone(),
+        );
         tokio::pin!(answer);
         let answer = tokio::select! {
             answer = &mut answer => answer,
@@ -358,12 +353,12 @@ pub(crate) async fn shutdown(app: &mut Application) {
     if hub.running_count() > 0 {
         if app.settings.one_shot {
             let _ = print_text(
-                &format!(
-                    "[agents] 正在等待 {} 个后台代理{}\n",
+                &crate::trf!(
+                    "commands.agents_wait",
                     hub.running_count(),
                     app.settings
                         .timeout
-                        .map(|limit| format!("，最多 {} 秒", limit.as_secs()))
+                        .map(|limit| crate::trf!("commands.agents_deadline", limit.as_secs()))
                         .unwrap_or_default()
                 ),
                 true,
@@ -374,10 +369,7 @@ pub(crate) async fn shutdown(app: &mut Application) {
             .await;
         } else {
             hub.stop_all().await;
-            let _ = print_text(
-                "[agents] 运行中的后台代理已中断；/status agents resume <id> 可继续\n",
-                true,
-            );
+            let _ = print_text(crate::tr!("commands.agents_interrupted"), true);
         }
     }
     print_notices(&hub);
@@ -385,20 +377,23 @@ pub(crate) async fn shutdown(app: &mut Application) {
 }
 
 fn main_line(app: &Application) -> String {
-    format!(
-        "main     main       {:<11} session={} pending={} cost={} task=\"{}\"",
-        match &app.session.state {
-            State::Running => "running".to_owned(),
-            State::Interrupted(_) => "interrupted".to_owned(),
-            State::Completed => "finished".to_owned(),
-            State::Idle => "idle".to_owned(),
-        },
-        &app.session.id[..8],
+    let state = match &app.session.state {
+        State::Running => crate::tr!("commands.agents_running"),
+        State::Interrupted(_) => crate::tr!("commands.agents_paused"),
+        State::Completed => crate::tr!("commands.agents_finished"),
+        State::Idle => crate::tr!("commands.agents_idle"),
+    };
+    let pad = " ".repeat(11usize.saturating_sub(crate::text::width(state)));
+    crate::trf!(
+        "commands.agents_main",
+        crate::text::head(&app.session.id, 8),
         app.session.pending.len(),
         app.session
             .accounting
             .cost
-            .map_or("unknown".into(), |cost| format!("${cost:.4}")),
+            .map_or(crate::tr!("commands.cost_unknown").into(), |cost| format!(
+                "${cost:.4}"
+            )),
         crate::text::short(&app.session.current_request, 60)
     )
 }
@@ -409,7 +404,9 @@ fn is_main(app: &Application, id: &str) -> bool {
 
 async fn park_main(app: &mut Application) -> Result<String> {
     if app.session.messages.is_empty() {
-        return Err(Error::Session("主会话没有可挂起的任务".into()));
+        return Err(Error::Session(
+            crate::tr!("commands.agents_nothing_to_park").into(),
+        ));
     }
     let record = app.agents.park_main(&app.session)?;
     app.close_session().await?;
@@ -420,9 +417,8 @@ async fn park_main(app: &mut Application) -> Result<String> {
     app.workspace.activate(None)?;
     app.session = session;
     app.lease = lease;
-    Ok(format!(
-        "主任务已挂起为 {}（会话、待处理调用和检查点均保留；文件不会回退）。新会话 {}。\
-         /status agents resume {} 可唤醒它。",
+    Ok(crate::trf!(
+        "commands.agents_parked",
         record.short(),
         app.session.id,
         record.short()
@@ -441,7 +437,7 @@ async fn run_main(app: &mut Application, message: Option<String>) -> Result<()> 
         State::Completed | State::Idle => match message {
             Some(message) => app.execute(Some(message)).await,
             None => {
-                print_text("已唤醒；该任务已经完成，请输入下一个请求。\n", false)?;
+                print_text(crate::tr!("commands.agents_already_done"), false)?;
                 Ok(())
             }
         },
@@ -455,8 +451,7 @@ async fn wake_main(app: &mut Application, id: &str, message: Option<String>) -> 
             || matches!(app.session.state, State::Interrupted(_) | State::Running)
         {
             return Err(Error::Session(
-                "当前任务尚未完成；请先 /status agents park main 挂起它，或 /continue 完成它"
-                    .into(),
+                crate::tr!("commands.agents_unfinished").into(),
             ));
         }
         let lease = app.store.acquire(&record.session_id)?;
@@ -471,7 +466,7 @@ async fn wake_main(app: &mut Application, id: &str, message: Option<String>) -> 
     }
     app.agents.wake_main(&record.id)?;
     print_text(
-        &format!("[session] {}（已从挂起中唤醒）\n", app.session.id),
+        &crate::trf!("commands.agents_resumed", app.session.id),
         false,
     )?;
     run_main(app, message).await
@@ -506,11 +501,11 @@ pub(crate) async fn handle(
             match (*verb, main) {
                 ("show", true) => {
                     return Err(Error::Session(
-                        "主任务没有后台报告；它的过程在当前会话里".into(),
+                        crate::tr!("commands.agents_no_report").into(),
                     ));
                 }
                 ("show", false) => hub.report_text(id)?,
-                ("stop", true) => "前台任务用 Ctrl+C 停止；任务之间它不会运行".into(),
+                ("stop", true) => crate::tr!("commands.agents_stop_main").into(),
                 ("park", true) => park_main(app).await?,
                 ("resume" | "send", true) => {
                     run_main(app, rest(4)).await?;
@@ -518,7 +513,7 @@ pub(crate) async fn handle(
                 }
                 ("merge" | "discard", true) => {
                     return Err(Error::Session(
-                        "主任务直接在你的工作区中修改；查看用 /diff，撤销用 /undo".into(),
+                        crate::tr!("commands.agents_main_changes").into(),
                     ));
                 }
                 ("stop", false) => hub.stop_agent(id, false).await?,
@@ -535,7 +530,7 @@ pub(crate) async fn handle(
                 ("send", false) => {
                     let Some(message) = rest(4) else {
                         return Err(Error::Session(
-                            "send 需要消息内容；用法：/status agents send <id|main> <消息>".into(),
+                            crate::tr!("commands.agents_send_usage").into(),
                         ));
                     };
                     if hub.find_record(id)?.kind == Kind::Main {
@@ -547,13 +542,19 @@ pub(crate) async fn handle(
                 ("merge", false) => hub.merge_agent(id, &cancel).await?,
                 ("discard", false) => hub.discard_agent(id, &cancel).await?,
                 _ => {
-                    return Err(Error::Session(format!(
-                        "未知的 /status agents 操作；用法：\n  {HELP}"
+                    return Err(Error::Session(crate::trf!(
+                        "commands.agents_unknown_action",
+                        help_text()
                     )));
                 }
             }
         }
-        _ => return Err(Error::Session(format!("用法：\n  {HELP}"))),
+        _ => {
+            return Err(Error::Session(crate::trf!(
+                "commands.agents_usage",
+                help_text()
+            )));
+        }
     };
     print_text(&format!("{}\n", output.trim_end()), false)?;
 

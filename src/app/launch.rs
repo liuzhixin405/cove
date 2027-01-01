@@ -58,7 +58,7 @@ pub fn read_piped(
         },
         None => receiver
             .recv()
-            .map_err(|_| std::io::Error::other("读取标准输入的线程意外停止，请重试"))??,
+            .map_err(|_| std::io::Error::other(crate::tr!("app.stdin_failed")))??,
     };
     let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data);
     let truncated = data.len() > limit;
@@ -116,23 +116,19 @@ pub fn attach_files(prompt: &str, files: &[PathBuf]) -> anyhow::Result<String> {
     let mut out = prompt.to_owned();
     for path in files {
         let meta = std::fs::metadata(path).map_err(|err| {
-            anyhow::anyhow!(
-                "--file {}：{err}；请检查路径是否正确",
-                crate::paths::display(path)
-            )
+            anyhow::anyhow!(crate::trf!("app.file_error", crate::paths::display(path)))
         })?;
         anyhow::ensure!(
             meta.is_file() && meta.len() <= FILE_LIMIT,
-            "--file {}：只能附加不超过 256 KiB 的普通文件；更大的文件可放在工作区里，让模型自己读取",
-            crate::paths::display(path)
+            crate::trf!("app.file_size", crate::paths::display(path))
         );
         let data = std::fs::read(path)?;
         let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data);
         let text = std::str::from_utf8(data).map_err(|_| {
-            anyhow::anyhow!(
-                "--file {}：不是 UTF-8 文本（图片请用 --image）",
+            anyhow::anyhow!(crate::trf!(
+                "app.file_encoding",
                 crate::paths::display(path)
-            )
+            ))
         })?;
         out.push_str(&format!(
             "\n\n{}",
@@ -206,10 +202,10 @@ pub fn restart(args: &[OsString]) -> anyhow::Result<u8> {
 fn restart_with(exe: &Path, args: &[OsString]) -> anyhow::Result<u8> {
     use std::os::unix::process::CommandExt;
     let err = std::process::Command::new(exe).args(args).exec();
-    Err(anyhow::anyhow!(
-        "无法重新启动 {}：{err}；请手动再次运行 cove",
+    Err(anyhow::anyhow!(crate::trf!(
+        "app.restart_failed",
         crate::paths::display(&exe)
-    ))
+    )))
 }
 
 #[cfg(windows)]

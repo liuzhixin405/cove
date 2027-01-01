@@ -24,7 +24,7 @@ fn tool(id: &str, name: &str, arguments: Value) -> String {
 const NOWHERE: &str = "http://127.0.0.1:9/v1";
 
 fn cove(root: &Path, data: &Path, url: &str) -> Command {
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -311,7 +311,7 @@ async fn doctor_runs_without_credentials_and_reports_codes() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let doctor = || {
-        let mut command = Command::new(common::exe());
+        let mut command = common::command();
         command
             .arg("--doctor")
             .arg("--cwd")
@@ -386,7 +386,7 @@ async fn doctor_report_is_local_private_and_export_requires_write_access() {
     assert!(!stdout.contains("secret-value") && !stdout.contains("private"));
     assert!(!root.path().join("report.md").exists());
 
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -493,7 +493,7 @@ async fn doctor_report_analysis_obeys_readonly_mode() {
         .lines()
         .find_map(|line| line.strip_prefix("确认 SHA-256: "))
         .unwrap();
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",

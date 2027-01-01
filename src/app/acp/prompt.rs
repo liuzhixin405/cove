@@ -70,17 +70,17 @@ fn part<'a>(kind: &str, item: &'a Value) -> Result<Part<'a>> {
             match (resource.get("text"), resource.get("blob")) {
                 (Some(Value::String(text)), None) => Part::Resource(uri, text),
                 (None, Some(Value::String(data))) => Part::Blob(uri, data, resource),
-                _ => anyhow::bail!("资源必须提供 text 或 blob 中的一个字符串"),
+                _ => anyhow::bail!(crate::tr!("app.resource_type")),
             }
         }
-        _ => anyhow::bail!("不支持此提示类型"),
+        _ => anyhow::bail!(crate::tr!("app.prompt_type")),
     })
 }
 
 fn visit(params: &Value, mut accept: impl FnMut(Part<'_>) -> Result<()>) -> Result<()> {
     let content = params["prompt"]
         .as_array()
-        .ok_or_else(|| anyhow::anyhow!("prompt must be a content array"))?;
+        .ok_or_else(|| anyhow::anyhow!(crate::tr!("app.prompt_array")))?;
     let mut has_content = false;
     for (index, item) in content.iter().enumerate() {
         let kind = item["type"].as_str().unwrap_or("unknown");
@@ -93,10 +93,10 @@ fn visit(params: &Value, mut accept: impl FnMut(Part<'_>) -> Result<()>) -> Resu
                 .pointer("/resource/uri")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            anyhow::bail!("ACP 第 {} 块 ({kind}) {uri}：{error}", index + 1);
+            anyhow::bail!(crate::trf!("app.acp_block", index + 1));
         }
     }
-    ensure!(has_content, "prompt has no text content");
+    ensure!(has_content, crate::tr!("app.prompt_empty"));
     Ok(())
 }
 
@@ -132,7 +132,7 @@ impl Prompt {
                     let text = std::str::from_utf8(&bytes)
                         .ok()
                         .filter(|s| !s.contains('\0'))
-                        .ok_or_else(|| anyhow::anyhow!("资源不是受支持的图片或 UTF-8 文本"))?;
+                        .ok_or_else(|| anyhow::anyhow!(crate::tr!("app.resource_format")))?;
                     format!("Resource {uri}:\n{text}")
                 };
                 Some(Piece::Resource(text))
@@ -144,14 +144,16 @@ impl Prompt {
             } + usize::from(!self.pieces.is_empty());
             self.pieces.push(piece);
         }
-        ensure!(*size <= MAX_CONTENT, "文本和处理后的图片合计超过 8 MiB");
+        ensure!(*size <= MAX_CONTENT, crate::tr!("app.content_limit"));
         Ok(())
     }
 
     fn image(&mut self, bytes: &[u8], item: &Value, size: &mut usize) -> Result<()> {
         let image = images::prepare_checked(bytes).map_err(|err| {
-            let mime = item["mimeType"].as_str().unwrap_or("未声明");
-            anyhow::anyhow!("无法读取图片（{mime}）：{err}")
+            let mime = item["mimeType"]
+                .as_str()
+                .unwrap_or(crate::tr!("app.undeclared"));
+            anyhow::anyhow!(crate::trf!("app.image_error"))
         })?;
         *size += image.data_base64.len();
         self.images.push(image.into());
@@ -160,12 +162,12 @@ impl Prompt {
 }
 
 fn decode(data: &str, remaining: &mut usize) -> Result<Vec<u8>> {
-    const LIMIT: &str = "图片和资源解码后合计不能超过 32 MiB";
-    ensure!(data.len() <= remaining.div_ceil(3) * 4, LIMIT);
+    let limit = crate::tr!("app.decoded_limit");
+    ensure!(data.len() <= remaining.div_ceil(3) * 4, limit);
     let bytes = STANDARD
         .decode(data)
-        .map_err(|_| anyhow::anyhow!("base64 数据无效"))?;
-    ensure!(bytes.len() <= *remaining, LIMIT);
+        .map_err(|_| anyhow::anyhow!(crate::tr!("app.base64")))?;
+    ensure!(bytes.len() <= *remaining, limit);
     *remaining -= bytes.len();
     Ok(bytes)
 }

@@ -19,10 +19,9 @@ use crate::{
     model::routing::ModelRouter,
 };
 
-pub(crate) const HELP: &str = "\
-/model [<name>|fast <name|off>|next <main|fast|auto>|provider <name> [model]|profile [list|switch|save|delete|show] <name>]  查看或切换模型、快速模型、服务商和配置档；next 指定下一个任务的模型（仅一次）
-/config <model|provider|api_key|base_url|system|max_output_tokens> [value]  查看或修改设置   /config effort low|medium|high|xhigh|max|default  思考强度（越低越快）   /config setup  重新运行配置向导
-/status limits  速率限制";
+pub(crate) fn help_text() -> &'static str {
+    crate::tr!("commands.model_help")
+}
 
 /// Live model state owned by the application.
 pub(crate) struct ModelState {
@@ -126,8 +125,8 @@ fn read_root(path: &Path) -> Result<Value> {
     }
     let root = read_json_file(path).map_err(|err| Error::Session(format!("{err:#}")))?;
     if !root.is_object() {
-        return Err(Error::Session(format!(
-            "配置文件 {} 必须是 JSON 对象；请修正后重试",
+        return Err(Error::Session(crate::trf!(
+            "commands.model_invalid_config",
             crate::paths::display(path)
         )));
     }
@@ -138,7 +137,35 @@ fn edit_file(path: &Path, edit: impl FnOnce(&mut Value) -> Result<()>) -> Result
     let _config = crate::persist::lock_for(path)?;
     let mut root = read_root(path)?;
     edit(&mut root)?;
-    write_json_file(path, &root).map_err(|err| Error::Session(format!("保存配置失败：{err:#}")))
+    write_json_file(path, &root)
+        .map_err(|err| Error::Session(crate::trf!("commands.model_save_failed")))
+}
+
+fn save_language(path: &Path, value: &str) -> Result<()> {
+    crate::i18n::validate(value).map_err(|err| Error::Session(err.to_string()))?;
+    edit_file(path, |root| {
+        root["language"] = json!(value);
+        Ok(())
+    })
+}
+
+fn set_language(app: &mut Application, value: &str) -> Result<()> {
+    let path = config_target(&app.settings);
+    save_language(&path, value)?;
+    crate::i18n::set(value).map_err(|err| Error::Session(err.to_string()))?;
+    app.settings.config_path = Some(path);
+    app.settings.file["language"] = json!(value);
+    if let Some(console) = crate::app::console::active() {
+        console.set_completer(super::completer(app));
+    }
+    app.refresh_meter(false);
+    let note = if std::env::var_os("COVE_LANG").is_some() {
+        crate::tr!("commands.model_language_override")
+    } else {
+        ""
+    };
+    print_text(&crate::trf!("commands.model_language_saved"), false)?;
+    Ok(())
 }
 
 fn object(value: &mut Value) -> &mut Map<String, Value> {
@@ -226,11 +253,9 @@ fn normalize_model(raw: &str, provider: &str) -> Result<String> {
         || model.eq_ignore_ascii_case("auto")
         || model.eq_ignore_ascii_case("default")
     {
-        return default_model(provider).map(str::to_owned).ok_or_else(|| {
-            Error::Session(format!(
-                "服务商 {provider} 没有默认模型；请指定模型名，例如 /model <name>"
-            ))
-        });
+        return default_model(provider)
+            .map(str::to_owned)
+            .ok_or_else(|| Error::Session(crate::trf!("commands.model_no_default")));
     }
     let gateway = matches!(
         provider,
@@ -343,9 +368,9 @@ impl Application {
             Reload::Seeded => self.settings.profile.clone(),
         };
         let mut next = Settings::load_with(cli, Some(root.clone()))
-            .map_err(|err| Error::Session(format!("修改未生效：{err:#}")))?;
+            .map_err(|err| Error::Session(crate::trf!("commands.model_apply_failed")))?;
         write_json_file(&path, &root)
-            .map_err(|err| Error::Session(format!("保存配置失败：{err:#}")))?;
+            .map_err(|err| Error::Session(crate::trf!("commands.model_save_failed")))?;
         drop(config_lock);
         next.config_path = Some(path);
         // Reloading takes the window from config and the built-in table again; a local
@@ -379,14 +404,14 @@ impl Application {
         let mut notes = Vec::new();
         if next.prices.is_none() && !crate::model::provider::supports_reported_cost(&next.base_url)
         {
-            notes.push("新模型价格未知；费用统计可能不完整".to_owned());
+            notes.push(crate::tr!("commands.model_prices_unknown").to_owned());
         }
         notes.extend(current.apply_runtime(next));
         self.session.model = current.model.clone();
         self.session.protocol = format!("{:?}", current.protocol);
         print_text(
-            &format!(
-                "provider={} model={}{}（已保存）\n{}",
+            &crate::trf!(
+                "commands.model_saved",
                 current.provider,
                 current.model,
                 current
@@ -395,7 +420,7 @@ impl Application {
                     .map_or(String::new(), |fast| format!(" fast={fast}")),
                 notes
                     .iter()
-                    .map(|note| format!("注意：{note}\n"))
+                    .map(|note| crate::trf!("commands.model_note"))
                     .collect::<String>()
             ),
             false,
@@ -420,8 +445,8 @@ impl Application {
             settings.show_reasoning
         );
         for (model, spend) in &self.session.accounting.by_model {
-            text.push_str(&format!(
-                "  {model}: calls={} input={} (cache read {} / write {}) output={} cost={}\n",
+            text.push_str(&crate::trf!(
+                "commands.model_usage",
                 spend.calls,
                 spend.usage.input,
                 spend.usage.cache_read,
@@ -429,7 +454,9 @@ impl Application {
                 spend.usage.output,
                 spend
                     .cost
-                    .map_or("unknown".into(), |cost| format!("${cost:.4}"))
+                    .map_or(crate::tr!("commands.cost_unknown").into(), |cost| format!(
+                        "${cost:.4}"
+                    ))
             ));
         }
         print_text(&text, false)?;
@@ -452,10 +479,7 @@ impl Application {
             .router
             .pin_next_task(raw)
             .map_err(Error::Session)?;
-        print_text(
-            &format!("下一个任务的模型：{pinned}（仅一次，之后恢复自动路由）\n"),
-            false,
-        )?;
+        print_text(&crate::trf!("commands.model_pinned"), false)?;
         Ok(())
     }
 
@@ -476,11 +500,8 @@ impl Application {
     }
 
     async fn set_provider(&mut self, name: &str, model: Option<&str>) -> Result<()> {
-        let (canonical, ..) = provider_defaults(name).ok_or_else(|| {
-            Error::Session(format!(
-                "未知服务商 {name:?}；其他兼容 OpenAI 的 API 请用 /model provider openai-compatible，再用 /config base_url <url> 设置地址"
-            ))
-        })?;
+        let (canonical, ..) = provider_defaults(name)
+            .ok_or_else(|| Error::Session(crate::trf!("commands.model_unknown_provider")))?;
         let old_default = default_model(&self.settings.provider);
         let model = match model {
             Some(model) => Some(normalize_model(model, canonical)?),
@@ -515,7 +536,7 @@ impl Application {
                     if key.is_none() && message.contains("API_KEY") && self.input.is_some() =>
                 {
                     print_text(&format!("{message}\n"), true)?;
-                    key = Some(ask_key(&format!("{canonical} 的 API 密钥（输入不显示）：")).await?);
+                    key = Some(ask_key(&crate::trf!("commands.model_provider_key")).await?);
                 }
                 other => return other,
             }
@@ -533,10 +554,7 @@ impl Application {
         match args {
             [] | ["list"] => {
                 if profiles.is_empty() {
-                    print_text(
-                        "没有保存的配置档；用 /model profile save <name> 保存当前设置\n",
-                        false,
-                    )?;
+                    print_text(crate::tr!("commands.model_no_profiles"), false)?;
                 }
                 for name in profiles.keys() {
                     let mark = if self.settings.profile.as_deref() == Some(name.as_str()) {
@@ -549,9 +567,9 @@ impl Application {
                 Ok(())
             }
             ["show", name] => {
-                let profile = profiles.get(*name).ok_or_else(|| {
-                    Error::Session(format!("找不到配置档 {name}；/model profile list 查看全部"))
-                })?;
+                let profile = profiles
+                    .get(*name)
+                    .ok_or_else(|| Error::Session(crate::trf!("commands.model_missing_profile")))?;
                 print_text(
                     &format!(
                         "{}\n",
@@ -563,8 +581,8 @@ impl Application {
             }
             ["switch", name] => {
                 if !profiles.contains_key(*name) {
-                    return Err(Error::Session(format!(
-                        "找不到配置档 {name}；/model profile list 查看全部"
+                    return Err(Error::Session(crate::trf!(
+                        "commands.model_missing_profile"
                     )));
                 }
                 let name = (*name).to_owned();
@@ -614,19 +632,16 @@ impl Application {
                     object(profiles).insert(name.clone(), Value::Object(profile));
                     Ok(())
                 })?;
-                print_text(&format!("配置档已保存：{name}\n"), false)?;
+                print_text(&crate::trf!("commands.model_profile_saved"), false)?;
                 if follows_root {
-                    print_text(
-                        "当前设置和根配置相同，这个配置档没有单独的设置，会跟随根配置变化；先改设置（如 /model <名称>）再保存，才会固定下来。\n",
-                        false,
-                    )?;
+                    print_text(crate::tr!("commands.model_profile_inherits"), false)?;
                 }
                 Ok(())
             }
             ["delete", name] => {
                 if !profiles.contains_key(*name) {
-                    return Err(Error::Session(format!(
-                        "找不到配置档 {name}；/model profile list 查看全部"
+                    return Err(Error::Session(crate::trf!(
+                        "commands.model_missing_profile"
                     )));
                 }
                 let name = (*name).to_owned();
@@ -646,11 +661,11 @@ impl Application {
                     self.settings.profile = None;
                     self.settings.cli.profile = None;
                 }
-                print_text(&format!("配置档已删除：{name}\n"), false)?;
+                print_text(&crate::trf!("commands.model_profile_deleted"), false)?;
                 Ok(())
             }
             _ => Err(Error::Session(
-                "用法：/model profile [list|switch|save|delete|show] <name>".into(),
+                crate::tr!("commands.model_profile_usage").into(),
             )),
         }
     }
@@ -669,10 +684,12 @@ impl Application {
             ("api_key", value) => {
                 let key = match value {
                     Some(key) => key.trim().to_owned(),
-                    None if self.input.is_some() => ask_key("API 密钥（输入不显示）：").await?,
+                    None if self.input.is_some() => {
+                        ask_key(crate::tr!("commands.model_key_prompt")).await?
+                    }
                     None => {
-                        show(format!(
-                            "api_key={}（{} 个密钥）",
+                        show(crate::trf!(
+                            "commands.model_key_count",
                             redact(&self.settings.api_key),
                             self.settings.api_keys.len()
                         ))?;
@@ -681,12 +698,11 @@ impl Application {
                 };
                 if key.is_empty() || key.contains("****") {
                     return Err(Error::Session(
-                        "请输入完整的 API 密钥（不是带 **** 的脱敏值）：/config api_key <key>"
-                            .into(),
+                        crate::tr!("commands.model_masked_key").into(),
                     ));
                 }
                 if std::env::var_os("COVE_API_KEY").is_some() {
-                    print_text("注意：已设置 COVE_API_KEY，它仍优先于保存的密钥\n", true)?;
+                    print_text(crate::tr!("commands.model_key_override"), true)?;
                 }
                 self.change(Reload::Seeded, None, |root, settings| {
                     let target = target(root, settings.profile.as_deref());
@@ -712,7 +728,7 @@ impl Application {
                 self.settings
                     .instructions
                     .clone()
-                    .unwrap_or_else(|| "（无）".into()),
+                    .unwrap_or_else(|| crate::tr!("commands.model_none").into()),
             )?,
             ("system", Some(text)) => {
                 let text = text.trim().to_owned();
@@ -736,7 +752,9 @@ impl Application {
                     .parse()
                     .ok()
                     .filter(|tokens| (1..=1_000_000).contains(tokens))
-                    .ok_or_else(|| Error::Session("max_output_tokens 必须在 1..1000000 之间，例如 /config max_output_tokens 8192".into()))?;
+                    .ok_or_else(|| {
+                        Error::Session(crate::tr!("commands.model_tokens_range").into())
+                    })?;
                 self.change(Reload::Seeded, None, |root, settings| {
                     target(root, settings.profile.as_deref())
                         .insert("max_output_tokens".into(), json!(tokens));
@@ -744,8 +762,8 @@ impl Application {
                 })
                 .await?
             }
-            ("effort", None) => show(format!(
-                "effort={}（low|medium|high|xhigh|max|default；越低越快，复杂任务效果可能下降）",
+            ("effort", None) => show(crate::trf!(
+                "commands.model_effort",
                 self.settings.effort.as_deref().unwrap_or("default")
             ))?,
             ("effort", Some(value)) => {
@@ -755,7 +773,7 @@ impl Application {
                     "low" | "medium" | "high" | "xhigh" | "max" => Some(value),
                     _ => {
                         return Err(Error::Session(
-                            "effort 只能是 low|medium|high|xhigh|max|default，例如 /config effort medium".into(),
+                            crate::tr!("commands.model_effort_usage").into(),
                         ));
                     }
                 };
@@ -773,10 +791,7 @@ impl Application {
                     self.settings.effort.as_deref().unwrap_or("default")
                 ))?;
                 if matches!(self.settings.protocol, crate::config::Protocol::Openai) {
-                    print_text(
-                        "注意：effort 只对 Anthropic（含 Bedrock）和 OpenAI Responses 生效\n",
-                        true,
-                    )?;
+                    print_text(crate::tr!("commands.model_effort_providers"), true)?;
                 }
             }
             _ => unreachable!("dispatch only passes known keys"),
@@ -787,7 +802,7 @@ impl Application {
     async fn setup(&mut self) -> Result<()> {
         if self.input.is_none() {
             return Err(Error::Session(
-                "/config setup 需要交互式终端；也可以直接编辑配置文件，或用 /config <key> <value> 逐项设置".into(),
+                crate::tr!("commands.model_interactive").into(),
             ));
         }
         let path = config_target(&self.settings);
@@ -798,7 +813,7 @@ impl Application {
                 self.settings.profile.as_deref(),
             ),
         };
-        crate::app::setup::run(&path, "重新配置服务商、模型和密钥", &current)
+        crate::app::setup::run(&path, crate::tr!("commands.model_setup"), &current)
             .await
             .map_err(|err| Error::Session(format!("{err:#}")))?;
         // The wizard wrote the session's profile (or root); load it as written.
@@ -839,10 +854,7 @@ impl Application {
             blocks.push(crate::model::images::attachment(path)?);
         }
         if !paths.is_empty() {
-            print_text(
-                &format!("[attach] 本条消息附带 {} 个文件\n", paths.len()),
-                true,
-            )?;
+            print_text(&crate::trf!("commands.model_attached", paths.len()), true)?;
         }
         Ok((text, blocks))
     }
@@ -852,10 +864,12 @@ async fn ask_key(prompt: &str) -> Result<String> {
     let prompt = prompt.to_owned();
     let key = tokio::task::spawn_blocking(move || crate::app::ui::prompt_line(&prompt, true))
         .await
-        .map_err(|err| Error::Session(format!("读取输入失败：{err}")))??;
+        .map_err(|err| Error::Session(crate::trf!("commands.model_input_failed")))??;
     let key = key.trim().to_owned();
     if key.is_empty() {
-        return Err(Error::Session("没有输入密钥，未做任何修改".into()));
+        return Err(Error::Session(
+            crate::tr!("commands.model_empty_key").into(),
+        ));
     }
     Ok(key)
 }
@@ -927,16 +941,19 @@ pub(crate) async fn handle(
         ["/model"] | ["/model", "list"] => app.show_models()?,
         // A bare `/model fast` shows how to set it: turning the fast model off takes `off`.
         ["/model", "fast"] => {
-            return Err(Error::Session(format!(
-                "当前快速模型：{}。用法：/model fast <名称> 设置，/model fast off 关闭",
-                app.settings.model_fast.as_deref().unwrap_or("未设置")
+            return Err(Error::Session(crate::trf!(
+                "commands.model_fast_usage",
+                app.settings
+                    .model_fast
+                    .as_deref()
+                    .unwrap_or(crate::tr!("commands.model_unset"))
             )));
         }
         ["/model", "fast", value @ ..] => app.set_fast(&value.join(" ")).await?,
         ["/model", "next", value @ ..] => app.pin_next(&value.join(" "))?,
         ["/model", "provider"] => {
             return Err(Error::Session(
-                "用法：/model provider <服务商> [模型]，例如 /model provider deepseek".into(),
+                crate::tr!("commands.model_provider_usage").into(),
             ));
         }
         ["/model", "provider", name] => app.set_provider(name, None).await?,
@@ -944,6 +961,22 @@ pub(crate) async fn handle(
         ["/model", "profile", rest @ ..] => app.profile(rest).await?,
         ["/model", name] => app.set_model(name).await?,
         ["/config", "setup"] => app.setup().await?,
+        ["/config", "language"] => {
+            let configured = app
+                .settings
+                .file
+                .get("language")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let active = if crate::i18n::is_zh() { "zh" } else { "en" };
+            print_text(&crate::trf!("commands.model_language_current"), false)?;
+        }
+        ["/config", "language", value] => set_language(app, value)?,
+        ["/config", "language", ..] => {
+            return Err(Error::Session(
+                crate::tr!("commands.model_language_usage").into(),
+            ));
+        }
         ["/config", key, ..] if CONFIG_KEYS.contains(key) => {
             let value = rest_after(2);
             app.config_key(key, value.as_deref()).await?
@@ -959,6 +992,25 @@ pub(crate) async fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn language_is_saved_at_the_root_without_rewriting_the_active_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let original = json!({"active_profile":"work","profiles":{"work":{"model":"custom"}}});
+        write_json_file(&path, &original).unwrap();
+        assert!(save_language(&path, "invalid").is_err());
+        assert_eq!(read_root(&path).unwrap(), original);
+        for language in ["en", "zh", "auto"] {
+            save_language(&path, language).unwrap();
+            let mut saved = read_root(&path).unwrap();
+            assert_eq!(
+                saved.as_object_mut().unwrap().remove("language"),
+                Some(json!(language))
+            );
+            assert_eq!(saved, original);
+        }
+    }
 
     #[test]
     fn inline_tokens_leave_the_text_and_keep_layout() {

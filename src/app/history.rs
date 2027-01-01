@@ -233,18 +233,18 @@ impl HistoryView {
         let inner = frame.inner();
         let matches = self.matches(query);
         let right = if query.trim().is_empty() {
-            "输入文字筛选".to_owned()
+            crate::tr!("app.filter_hint").to_owned()
         } else {
-            format!("筛选：{} · {} 条", query.trim(), matches.len())
+            crate::trf!("app.filter_count", query.trim(), matches.len())
         };
         let mut rows = vec![self.frame_top(&frame, &self.title, &right)];
         if matches.is_empty() {
             rows.push(self.frame_row(
                 &frame,
-                &Line::new().push(DIM, "没有匹配的会话（Backspace 修改筛选，Esc 关闭）"),
+                &Line::new().push(DIM, crate::tr!("app.no_sessions")),
                 None,
             ));
-            rows.push(self.frame_bottom(&frame, "Esc 关闭", ""));
+            rows.push(self.frame_bottom(&frame, crate::tr!("app.close"), ""));
             return rows;
         }
         let selected = self.selected.min(matches.len() - 1);
@@ -310,23 +310,23 @@ impl HistoryView {
         }
         if preview {
             let (index, hit) = matches[selected];
-            rows.push(self.frame_sep(&frame, "预览"));
+            rows.push(self.frame_sep(&frame, crate::tr!("app.preview")));
             for line in self.preview(&self.entries[index], hit, query, inner) {
                 rows.push(self.frame_row(&frame, &line, None));
             }
         }
-        let mut hint = "↑↓ 选择 · Enter 继续 · Tab 查看对话".to_owned();
+        let mut hint = crate::tr!("app.session_keys").to_owned();
         if query.trim().is_empty() {
-            hint.push_str(" · 1-9 直接选");
+            hint.push_str(crate::tr!("app.session_numbers"));
         }
         if self.other_scope.is_some() {
             hint.push_str(if self.show_cwd {
-                " · Ctrl+A 本工作区"
+                crate::tr!("app.workspace_here")
             } else {
-                " · Ctrl+A 全部工作区"
+                crate::tr!("app.workspace_all")
             });
         }
-        hint.push_str(" · Ctrl+R 改名 · Esc 关闭");
+        hint.push_str(crate::tr!("app.session_close"));
         rows.push(self.frame_bottom(
             &frame,
             &hint,
@@ -352,14 +352,14 @@ impl HistoryView {
             );
         }
         let state = match (entry.current, summary.interrupted, summary.unfinished) {
-            (true, _, _) => "当前",
-            (_, true, _) => "已中断",
-            (_, _, true) => "未完成",
+            (true, _, _) => crate::tr!("app.current"),
+            (_, true, _) => crate::tr!("app.interrupted"),
+            (_, _, true) => crate::tr!("app.unfinished"),
             _ => "",
         };
         right = right
             .push(WARN, pad_right(state, 8))
-            .push(DIM, format!("{:>3} 轮", summary.turns.len()))
+            .push(DIM, crate::trf!("app.session_turns", summary.turns.len()))
             .push(DIM, pad_left(&time::relative(summary.updated), 14));
         spread(left, right, inner)
     }
@@ -379,7 +379,7 @@ impl HistoryView {
             return vec![Line::new(); 5];
         };
         if let Some(turn) = hit.filter(|turn| *turn != last_index) {
-            let mut found = label(&format!("命中 #{}", turn + 1));
+            let mut found = label(&crate::trf!("app.hit", turn + 1));
             found.0.extend(
                 highlight(
                     &snippet(&one_line(&turns[turn].input), query, inner / 2),
@@ -397,9 +397,13 @@ impl HistoryView {
             .collect();
         for (offset, &turn) in earlier.iter().rev().enumerate() {
             rows.push(
-                label(if offset == 0 { "之前" } else { "" })
-                    .push(DIM, format!("#{} ", turn + 1))
-                    .push(USER, one_line(&turns[turn].input)),
+                label(if offset == 0 {
+                    crate::tr!("app.earlier")
+                } else {
+                    ""
+                })
+                .push(DIM, format!("#{} ", turn + 1))
+                .push(USER, one_line(&turns[turn].input)),
             );
         }
         while rows.len() < 2 {
@@ -407,27 +411,28 @@ impl HistoryView {
         }
         let last = &turns[last_index];
         rows.push(
-            label("最近一问")
+            label(crate::tr!("app.last_input"))
                 .push(DIM, format!("#{} ", last_index + 1))
                 .push(USER, one_line(&last.input)),
         );
         rows.push(match first_sentence(&last.reply) {
-            Some(sentence) => label("最近结论").push("", sentence),
-            None => label("最近结论").push(DIM, "（没有文字回复）"),
+            Some(sentence) => label(crate::tr!("app.last_reply")).push("", sentence),
+            None => label(crate::tr!("app.last_reply")).push(DIM, crate::tr!("app.no_reply")),
         });
         let summary = &entry.summary;
         let mut meta = vec![summary.model.rsplit('.').next().unwrap_or("").to_owned()];
         if summary.lines_added + summary.lines_removed > 0 {
-            meta.push(format!(
-                "+{} −{} 行",
-                summary.lines_added, summary.lines_removed
+            meta.push(crate::trf!(
+                "app.diff_lines",
+                summary.lines_added,
+                summary.lines_removed
             ));
         }
         if let Some(cost) = summary.cost {
             meta.push(crate::app::render::usd(cost));
         }
         if summary.compacted {
-            meta.push("压缩过".into());
+            meta.push(crate::tr!("app.compacted").into());
         }
         meta.push(format!("#{}", &summary.id[..summary.id.len().min(8)]));
         rows.push(Line::new().push(DIM, meta.join(" · ")));
@@ -529,16 +534,12 @@ impl HistoryView {
         };
         let mut lines = Vec::new();
         let right = if reader.filtering {
-            format!(
-                "筛选：{}▏ {} 条（Enter 完成 · Esc 取消） ",
-                reader.query,
-                matches.len()
-            )
+            crate::trf!("app.filter_edit", reader.query, matches.len())
         } else if !reader.query.is_empty() {
-            format!("筛选：{} · {} 条 ", reader.query, matches.len())
+            crate::trf!("app.filter_matches", reader.query, matches.len())
         } else {
-            format!(
-                "{} 轮 · {} ",
+            crate::trf!(
+                "app.turn_count",
                 summary.turns.len(),
                 time::relative(summary.updated)
             )
@@ -549,10 +550,10 @@ impl HistoryView {
             inner,
         );
         lines.push(self.render_line(&title, inner, Some(TITLE_BG)));
-        lines.push(self.rule(&format!("你的输入 · {} 条", matches.len()), "", inner));
+        lines.push(self.rule(&crate::trf!("app.inputs", matches.len()), "", inner));
         if matches.is_empty() {
             lines.push(self.render_line(
-                &Line::new().push(DIM, "  没有匹配的输入（Backspace 修改，Esc 清空）"),
+                &Line::new().push(DIM, crate::tr!("app.no_inputs")),
                 inner,
                 None,
             ));
@@ -574,16 +575,16 @@ impl HistoryView {
                     )
                     .push(DIM, format!("{:>3}  ", index + 1));
                 if turn.steer {
-                    left = left.push(WARN, "插话 ");
+                    left = left.push(WARN, crate::tr!("app.steer"));
                 }
                 left.0
                     .extend(highlight(&one_line(&turn.input), USER, &reader.query).0);
                 let mut tags = Vec::new();
                 if turn.images > 0 {
-                    tags.push(format!("图片 {}", turn.images));
+                    tags.push(crate::trf!("app.images", turn.images));
                 }
                 if turn.archived {
-                    tags.push("已压缩".to_owned());
+                    tags.push(crate::tr!("app.compacted_tag").to_owned());
                 }
                 let line = spread(
                     left,
@@ -601,11 +602,11 @@ impl HistoryView {
         let max_scroll = answer.len().saturating_sub(page);
         let scroll = reader.scroll.min(max_scroll);
         let label = matches.get(selected).map_or(String::new(), |&turn| {
-            format!("第 {}/{} 轮的回答", turn + 1, summary.turns.len())
+            crate::trf!("app.answer_turn", turn + 1, summary.turns.len())
         });
         let range = if answer.len() > page {
-            format!(
-                "{}-{} / {} 行",
+            crate::trf!(
+                "app.line_range",
                 scroll + 1,
                 (scroll + page).min(answer.len()),
                 answer.len()
@@ -631,10 +632,7 @@ impl HistoryView {
             Some(flash) => self.paint(FLASH, &crate::text::clip_width(&format!(" {flash}"), inner)),
             None => self.paint(
                 DIM,
-                &crate::text::clip_width(
-                    " ↑↓/单击 选择对话 · 滚轮/PgUp/PgDn 滚动 · 拖动选中即复制（可跨屏）· c 复制整段 · o 在编辑器打开 · / 筛选 · Enter 继续此会话 · Esc 返回",
-                    inner,
-                ),
+                &crate::text::clip_width(crate::tr!("app.reader_keys"), inner),
             ),
         };
         lines.push(hint);
@@ -658,14 +656,14 @@ impl HistoryView {
             ));
         }
         if input.len() > INPUT_LINES {
-            out.push_str(&self.paint(DIM, &format!("  …（提问共 {} 行）\n", input.len())));
+            out.push_str(&self.paint(DIM, &crate::trf!("app.input_lines", input.len())));
         }
         if turn.images > 0 {
-            out.push_str(&self.paint(DIM, &format!("  [附带 {} 张图片]\n", turn.images)));
+            out.push_str(&self.paint(DIM, &crate::trf!("app.attached_images", turn.images)));
         }
         out.push('\n');
         if turn.reply.is_empty() {
-            out.push_str(&self.paint(DIM, "（这一轮没有文字回复）"));
+            out.push_str(&self.paint(DIM, crate::tr!("app.no_turn_reply")));
         } else {
             let mut markdown = crate::app::render::Markdown::default();
             out.push_str(&self.paint("1;37", "●"));
@@ -709,7 +707,7 @@ impl HistoryView {
         if control && matches!(key.code, KeyCode::Char('c')) {
             // Ctrl+C copies a selection, as terminals do; without one it leaves.
             if let Some(text) = self.selection_text() {
-                self.flash = Some(copy_text(&text, "选中内容"));
+                self.flash = Some(copy_text(&text, crate::tr!("app.selection")));
                 return ReaderAction::None;
             }
             return self.leave();
@@ -758,7 +756,7 @@ impl HistoryView {
             KeyCode::Char('c' | 'C') => {
                 let flash = current.map(|turn| {
                     let text = &self.entries[reader.entry].summary.turns[turn].reply;
-                    copy_text(text, "回答（Markdown 原文）")
+                    copy_text(text, crate::tr!("app.raw_reply"))
                 });
                 self.flash = flash;
                 return ReaderAction::None;
@@ -878,7 +876,7 @@ impl HistoryView {
                 if clicked {
                     reader.selection = None;
                 } else if let Some(text) = self.selection_text() {
-                    self.flash = Some(copy_text(&text, "选中内容"));
+                    self.flash = Some(copy_text(&text, crate::tr!("app.selection")));
                 }
             }
             _ => {}
@@ -992,7 +990,7 @@ impl HistoryView {
 
 fn group_of(entry: &HistoryEntry) -> &'static str {
     if entry.current {
-        "当前会话"
+        crate::tr!("app.current_session")
     } else {
         time::group(entry.summary.updated)
     }
@@ -1259,19 +1257,19 @@ fn reverse_columns(text: &str, from: usize, to: usize) -> String {
 /// Writes the clipboard, retrying while another program holds it (about 0.5 s).
 fn copy_text(text: &str, what: &str) -> String {
     if text.trim().is_empty() {
-        return "没有可复制的文字".into();
+        return crate::tr!("app.nothing_to_copy").into();
     }
     // `arboard` is a Windows-only dependency (see Cargo.toml), like the image paste
     // path in `paste.rs`; elsewhere the reader's editor is the way to copy.
     #[cfg(not(windows))]
     {
         let _ = what;
-        "仅 Windows 支持写入本机剪贴板；请用 o 在编辑器中打开后复制".into()
+        crate::tr!("app.copy_windows").into()
     }
     #[cfg(windows)]
     {
         if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
-            return "远程会话无法写入本机剪贴板；请用 o 在编辑器中打开后复制".into();
+            return crate::tr!("app.copy_remote").into();
         }
         let mut failure = String::new();
         for _ in 0..10 {
@@ -1279,13 +1277,13 @@ fn copy_text(text: &str, what: &str) -> String {
                 .and_then(|mut clipboard| clipboard.set_text(text.to_owned()))
             {
                 Ok(()) => {
-                    return format!("✓ 已复制{what}（{} 字）到剪贴板", text.chars().count());
+                    return crate::trf!("app.copied", text.chars().count());
                 }
                 Err(error) => failure = error.to_string(),
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        format!("复制失败：{failure}")
+        crate::trf!("app.copy_failed")
     }
 }
 
@@ -1295,15 +1293,15 @@ fn open_in_editor(summary: &SessionSummary, turn: usize) -> String {
     let record = &summary.turns[turn];
     let dir = std::env::temp_dir().join("cove-history");
     if let Err(error) = std::fs::create_dir_all(&dir) {
-        return format!("打开失败：{error}");
+        return crate::trf!("app.open_failed");
     }
     let path = dir.join(format!(
         "{}-{}.md",
         &summary.id[..summary.id.len().min(8)],
         turn + 1
     ));
-    let body = format!(
-        "# {}\n\n> 第 {}/{} 轮 · {}\n\n## 提问\n\n{}\n\n## 回答\n\n{}\n",
+    let body = crate::trf!(
+        "app.turn_markdown",
         summary.title,
         turn + 1,
         summary.turns.len(),
@@ -1312,7 +1310,7 @@ fn open_in_editor(summary: &SessionSummary, turn: usize) -> String {
         record.reply.trim()
     );
     if let Err(error) = std::fs::write(&path, body) {
-        return format!("打开失败：{error}");
+        return crate::trf!("app.open_failed");
     }
     let target = path.clone();
     std::thread::spawn(move || {
@@ -1350,7 +1348,7 @@ fn open_in_editor(summary: &SessionSummary, turn: usize) -> String {
         };
         let _ = opened;
     });
-    format!("正在用编辑器打开 {}", crate::paths::display(&path))
+    crate::trf!("app.editor_open", crate::paths::display(&path))
 }
 
 #[cfg(test)]

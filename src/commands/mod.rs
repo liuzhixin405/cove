@@ -1,5 +1,5 @@
 //! Slash commands by feature area. Each area owns one module with
-//! `HELP` (one or more help lines) and `handle`, which returns `Ok(None)` when
+//! `help_text` (one or more help lines) and `handle`, which returns `Ok(None)` when
 //! the line is not one of its commands, `Ok(Some(exit))` when it handled it.
 //! Areas are tried before the built-in commands in `app.rs`, in this order.
 
@@ -13,7 +13,7 @@ pub(crate) mod workflows;
 
 use crate::{app::Application, domain::Result};
 
-pub(crate) use project::unknown_command;
+pub(crate) use project::{is_command_error, unknown_command};
 
 pub(crate) async fn dispatch(app: &mut Application, line: &str) -> Result<Option<bool>> {
     let args: Vec<&str> = line.split_whitespace().collect();
@@ -55,31 +55,26 @@ pub(crate) fn shortcut(line: &str) -> Option<String> {
 /// Help lines of each area with its `/help` group title.
 pub(crate) fn help_sections() -> [(&'static str, &'static str); 7] {
     [
-        ("模型", model::HELP),
-        ("安全", safety::HELP),
-        ("会话", sessions::HELP),
-        ("扩展", extensions::HELP),
-        ("子代理", agents::HELP),
-        ("项目", project::HELP),
-        ("工作流", workflows::HELP),
+        (crate::tr!("commands.mod_model"), model::help_text()),
+        (crate::tr!("commands.mod_safety"), safety::help_text()),
+        (crate::tr!("commands.mod_sessions"), sessions::help_text()),
+        (
+            crate::tr!("commands.mod_extensions"),
+            extensions::help_text(),
+        ),
+        (crate::tr!("commands.mod_agents"), agents::help_text()),
+        (crate::tr!("commands.mod_project"), project::help_text()),
+        (crate::tr!("commands.mod_workflows"), workflows::help_text()),
     ]
 }
 
 /// Help lines contributed by the areas, appended to the built-in `/help`.
 pub(crate) fn help() -> String {
-    [
-        model::HELP,
-        safety::HELP,
-        sessions::HELP,
-        extensions::HELP,
-        agents::HELP,
-        project::HELP,
-        workflows::HELP,
-    ]
-    .iter()
-    .filter(|help| !help.is_empty())
-    .map(|help| format!("{help}\n"))
-    .collect()
+    help_sections()
+        .into_iter()
+        .filter(|(_, help)| !help.is_empty())
+        .map(|(_, help)| format!("{help}\n"))
+        .collect()
 }
 
 /// The `/help` lines of `/config` and its subcommands, shown by a bare `/config`;
@@ -100,13 +95,7 @@ pub(crate) fn config_usage(subcommand: Option<&str>) -> String {
 pub(crate) fn completer(app: &Application) -> crate::app::completion::Completer {
     // Skill directories are looked at again, so a new SKILL.md completes at once.
     if let Err(err) = app.tools.skills.refresh() {
-        let _ = crate::app::ui::print_text(
-            &format!(
-                "[warning] 技能未重新加载：{err}
-"
-            ),
-            true,
-        );
+        let _ = crate::app::ui::print_text(&crate::trf!("commands.mod_reload"), true);
     }
     let lines = project::usage_lines();
     let plugins = app
@@ -117,7 +106,7 @@ pub(crate) fn completer(app: &Application) -> crate::app::completion::Completer 
         .collect();
     crate::app::completion::Completer::new(
         &lines,
-        app.tools.skills.index().unwrap_or_default(),
+        app.tools.skills.ui_index().unwrap_or_default(),
         plugins,
         app.settings.cwd.clone(),
     )

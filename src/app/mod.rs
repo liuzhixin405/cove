@@ -124,16 +124,13 @@ pub(crate) async fn assemble(
     crate::safety::protected::protect(&settings.data_dir);
     if let Some(what) = crate::safety::protected::too_wide(&settings.cwd) {
         let what = match what {
-            "a filesystem root" => "文件系统根目录",
-            "your home directory" => "用户主目录",
-            "a directory holding your home directory" => "用户主目录的上级目录",
+            "a filesystem root" => crate::tr!("app.root"),
+            "your home directory" => crate::tr!("app.home"),
+            "a directory holding your home directory" => crate::tr!("app.home_parent"),
             other => other,
         };
         print_text(
-            &format!(
-                "[warning] 当前工作区是{what}（{}）：文件工具能访问其下的所有内容，自动快照已关闭。日常使用请在项目目录里启动 cove（或加 --cwd <目录>）。\n",
-                crate::paths::display(&settings.cwd)
-            ),
+            &crate::trf!("app.broad_workspace", crate::paths::display(&settings.cwd)),
             true,
         )?;
     }
@@ -251,10 +248,7 @@ pub(crate) async fn assemble(
     match crate::memory::preferences::migrate_language(store.root(), &memory, &preferences.file) {
         Ok(Some(notice)) => print_text(&notice, true)?,
         Ok(None) => {}
-        Err(err) => print_text(
-            &format!("[偏好] 没能把全局记忆里的语言偏好移到全局偏好，下次启动再试：{err}\n"),
-            true,
-        )?,
+        Err(err) => print_text(&crate::trf!("app.migrate_preference"), true)?,
     }
     let mut mcp_servers = catalog.servers.clone();
     for server in frontend.mcp_servers {
@@ -303,7 +297,7 @@ pub(crate) async fn assemble(
             crate::engine::prompt::system_context(&cwd, &index, &listed)
         })
         .await
-        .map_err(|err| Error::Tool(format!("project context failed: {err}")))?
+        .map_err(|err| Error::Tool(crate::trf!("app.context_error")))?
     };
     let ledger = Arc::new(Ledger::default());
     let readonly: Arc<dyn ToolExecutor> = Arc::new(AllowedTools {
@@ -588,9 +582,11 @@ impl Application {
             if self.settings.continue_task {
                 self.execute(None).await?;
             } else {
-                let prompt = self.settings.prompt.take().ok_or_else(|| {
-                    Error::Session("缺少单次运行的提示词：用 cove -p \"提示词\" 运行".into())
-                })?;
+                let prompt = self
+                    .settings
+                    .prompt
+                    .take()
+                    .ok_or_else(|| Error::Session(crate::tr!("app.prompt_required").into()))?;
                 if prompt.starts_with('/') {
                     self.command(&prompt).await?;
                 } else {
@@ -666,8 +662,8 @@ impl Application {
         }
         for frozen in crate::agents::freeze::in_project(self.store.root(), &self.agents.root) {
             print_text(
-                &format!(
-                    "[冻结] 会话 {} 的任务在 auto 模式下冻结了（{}），挂起了 {} 个子代理；cove 不会自动恢复，处理好后用 /continue 选择这个会话继续\n",
+                &crate::trf!(
+                    "app.frozen_session",
                     frozen.session_id.get(..8).unwrap_or(&frozen.session_id),
                     frozen.reason,
                     frozen.agents.len()
@@ -681,13 +677,7 @@ impl Application {
         let result = self.repl_lines(reader).await;
         // `/restart` resumes the session by itself; "next time" would mislead.
         if self.session.has_conversation() && !crate::app::launch::restart_requested() {
-            print_text(
-                &format!(
-                    "会话已保存。下次在这里输入“继续”，或用 cove --resume {} 启动。\n",
-                    &self.session.id[..8]
-                ),
-                true,
-            )?;
+            print_text(&crate::trf!("app.saved", &self.session.id[..8]), true)?;
         }
         result
     }
@@ -700,8 +690,8 @@ impl Application {
             .map_or(String::new(), |branch| format!(" ({branch})"));
         let cwd = crate::paths::display(&self.settings.cwd);
         if crate::app::console::rich() {
-            return format!(
-                "\x1b[1;36mcove\x1b[0m \x1b[2m{}\x1b[0m  {} \x1b[2m({}) · {} 模式\x1b[0m\n\x1b[2m{cwd}{branch} · 会话 {}\x1b[0m\n\x1b[2m/help 命令 · / 或 @ 补全 · 两次 Esc 中断 · ! 插话 · /exit 退出\x1b[0m\n",
+            return crate::trf!(
+                "app.banner_rich",
                 env!("CARGO_PKG_VERSION"),
                 self.settings.model,
                 self.settings.provider,
@@ -709,8 +699,8 @@ impl Application {
                 &self.session.id[..8],
             );
         }
-        format!(
-            "cove {} · {}（{}）· 模式 {} · {cwd}{branch}\n/help 查看命令，输入 / 或 @ 可补全；按两次 Esc 或 Ctrl+C 停止任务；运行中输入文字自动插话、! 优先插话；/exit 保存并退出。\n",
+        crate::trf!(
+            "app.banner",
             env!("CARGO_PKG_VERSION"),
             self.settings.model,
             self.settings.provider,
@@ -747,7 +737,7 @@ impl Application {
             let mut resuming = false;
             // Steering the last task ended before taking runs as the next task.
             let line = if let Some(steer) = console.and_then(|console| console.take_steer()) {
-                print_text("[steer] 任务已先结束，这条内容作为新消息发送\n", true)?;
+                print_text(crate::tr!("app.steer_late"), true)?;
                 let (text, attachments, failures) = steer.into_next_line();
                 for failure in failures {
                     print_text(&format!("[steer] {failure}\n"), true)?;
@@ -763,7 +753,7 @@ impl Application {
                     None
                 } else {
                     self.ask_preference().await.unwrap_or_else(|err| {
-                        let _ = print_error(&format!("[偏好] {err}"));
+                        let _ = print_error(&crate::trf!("app.preference_error"));
                         None
                     })
                 };
@@ -818,8 +808,7 @@ impl Application {
                                 Wake::Nothing => {}
                                 Wake::Hint => {
                                     if let Some(console) = console {
-                                        console
-                                            .set_hint("后台结果已到，会随你的下一条消息交给模型");
+                                        console.set_hint(crate::tr!("app.background_ready"));
                                     }
                                 }
                                 // The interrupted task is about to be continued, and its
@@ -859,10 +848,7 @@ impl Application {
             }
             if automatic {
                 automatic_runs += 1;
-                print_text(
-                    "\n[后台] 后台结果已到，cove 自动继续处理（连按两次 Esc 中断；设置 COVE_AUTO_CONTINUE=0 可关闭）\n",
-                    true,
-                )?;
+                print_text(crate::tr!("app.background_auto"), true)?;
             } else {
                 automatic_runs = 0;
             }
@@ -873,9 +859,9 @@ impl Application {
             }
             if let Some(console) = console {
                 let shown_task = if automatic {
-                    "处理后台结果"
+                    crate::tr!("app.process_results")
                 } else if resuming {
-                    "自动继续中断的任务"
+                    crate::tr!("app.resume_interrupted")
                 } else {
                     line
                 };
@@ -895,7 +881,7 @@ impl Application {
             let result = if automatic {
                 self.execute(Some(line.into())).await.map(|_| false)
             } else if resuming {
-                print_text("\n[自动继续] 继续被中断的任务\n", true)?;
+                print_text(crate::tr!("app.resuming"), true)?;
                 self.execute(None).await.map(|_| false)
             } else if line == "/" {
                 // A bare `/` asks for the command list.
@@ -954,8 +940,8 @@ impl Application {
                         resumed += 1;
                         resume_at = Some(tokio::time::Instant::now() + RESUME_PAUSE);
                         print_text(
-                            &format!(
-                                "[自动继续] 模型服务一直不可用，任务已中断；{}后自动继续（第 {resumed}/{RESUMES_AFTER_OUTAGE} 次；发消息或执行其他命令即取消，/status、/help 等查看命令不影响；设置 COVE_AUTO_CONTINUE=0 可关闭）\n",
+                            &crate::trf!(
+                                "app.outage",
                                 crate::safety::unattended::wait_words(RESUME_PAUSE)
                             ),
                             true,
@@ -1084,8 +1070,8 @@ pub(crate) fn fresh(settings: &Settings) -> Session {
 /// (each request is accounted to the model that served it).
 pub(crate) fn validate_identity(session: &Session, settings: &Settings) -> Result<()> {
     if session.cwd != settings.cwd {
-        return Err(Error::Session(format!(
-            "该会话属于另一个工作区（{}）；请在那个目录启动 cove 再恢复它，或用 /new 在当前目录开新会话",
+        return Err(Error::Session(crate::trf!(
+            "app.workspace_mismatch",
             crate::paths::display(&session.cwd)
         )));
     }
@@ -1193,25 +1179,24 @@ impl Application {
         let text = match reply {
             Reply::Yes => match preferences.accept(candidate) {
                 Ok(text) => text,
-                Err(err) => format!("[偏好] 没有记成全局偏好：{err}\n"),
+                Err(err) => crate::trf!("app.preference_failed"),
             },
             Reply::No => {
                 preferences.decline(candidate)?;
                 if candidate.rules.is_some() {
-                    "[偏好] 只留在项目规则里，以后不再问这一条。\n".to_owned()
+                    crate::tr!("app.project_only").to_owned()
                 } else {
-                    "[偏好] 不记成全局偏好，以后不再问这一条。\n".to_owned()
+                    crate::tr!("app.preference_declined").to_owned()
                 }
             }
             Reply::Later => {
                 preferences.later(candidate);
-                "[偏好] 以后再问；也可以用 /rules pending 处理。\n".to_owned()
+                crate::tr!("app.preference_later").to_owned()
             }
             Reply::Task(text) => {
                 preferences.later(candidate);
                 typed = Some(text);
-                "[偏好] 以后再问（/rules pending 可以处理）；刚才输入的内容作为任务执行。\n"
-                    .to_owned()
+                crate::tr!("app.preference_task").to_owned()
             }
         };
         print_text(&text, true)?;
@@ -1225,10 +1210,7 @@ impl Application {
         };
         for rule in rules.take_unseen() {
             let _ = print_text(
-                &format!(
-                    "[项目规则] 记下一条：{}（/rules 查看或删除）\n",
-                    crate::text::visible_row(&rule)
-                ),
+                &crate::trf!("app.rule_saved", crate::text::visible_row(&rule)),
                 true,
             );
         }
@@ -1299,16 +1281,16 @@ impl Application {
         };
         let context = rebuilt.then(|| self.context_estimate(&self.session.messages) as u64);
         let thinking = if matches!(self.settings.protocol, crate::config::Protocol::Openai) {
-            "默认".to_owned()
+            crate::tr!("app.thinking_default").to_owned()
         } else if matches!(self.settings.protocol, crate::config::Protocol::Anthropic)
             && self.settings.thinking == Some(crate::model::provider::Thinking::Disabled)
         {
-            "关闭".to_owned()
+            crate::tr!("app.thinking_off").to_owned()
         } else {
             self.settings
                 .effort
                 .clone()
-                .unwrap_or_else(|| "默认".into())
+                .unwrap_or_else(|| crate::tr!("app.thinking_default").into())
         };
         let usage = &self.session.accounting.usage;
         // Set before the meter, whose update redraws the row.
@@ -1339,9 +1321,7 @@ impl Application {
                 | Error::Stopped(_)
                 | Error::Verification { .. }
                 | Error::Cancelled
-        ) || matches!(err, Error::Session(text)
-                if text.starts_with("未知命令") || text.contains("的参数不对")
-                    || text.starts_with("unknown command") || text.starts_with("invalid arguments"));
+        ) || matches!(err, Error::Session(text) if crate::commands::is_command_error(text));
         if !logged {
             self.diagnostics.error(source, &err.to_string());
         }
@@ -1355,10 +1335,10 @@ impl Application {
         };
         if !stopped.is_empty() {
             let _ = print_text(
-                &format!(
-                    "[后台] {reason}，已停止 {} 个后台命令：{}\n",
+                &crate::trf!(
+                    "app.jobs_stopped",
                     stopped.len(),
-                    stopped.join("、")
+                    stopped.join(crate::tr!("app.list_separator"))
                 ),
                 true,
             );
@@ -1377,17 +1357,16 @@ impl Application {
             ),
         )
         .await
-        .map_err(|_| {
-            Error::Session(
-                "SessionEnd 钩子 10 秒内未结束；会话已保存，可用 /config hooks 查看运行记录".into(),
-            )
-        })
+        .map_err(|_| Error::Session(crate::tr!("app.end_timeout").into()))
         .and_then(|r| r);
         let mcp = self.tools.mcp.close(None, None).await;
         self.browser.shutdown().await;
         // Background shell commands belong to the session.
-        self.stop_background("stopped: the session ended", "会话结束")
-            .await;
+        self.stop_background(
+            "stopped: the session ended",
+            crate::tr!("app.session_ended"),
+        )
+        .await;
         let save = self.store.flush(&self.session);
         let errors = [hook, mcp, save]
             .into_iter()
@@ -1409,8 +1388,8 @@ impl Application {
                 .installed
                 .contains_key(&manifest.name)
         {
-            return Err(Error::Tool(format!(
-                "插件 {0} 已注册；如需重新安装，先执行 /config plugins uninstall {0}",
+            return Err(Error::Tool(crate::trf!(
+                "app.plugin_registered",
                 manifest.name
             )));
         }
@@ -1422,18 +1401,13 @@ impl Application {
             .await?;
         self.registry.change(|state| {
             if state.installed.len() >= 32 {
-                return Err(Error::Tool(
-                    "最多安装 32 个插件；先用 /config plugins uninstall <name> 卸载不用的".into(),
-                ));
+                return Err(Error::Tool(crate::tr!("app.plugin_limit").into()));
             }
             state.disabled.remove(&format!("plugin:{}", manifest.name));
             state.installed.insert(manifest.name, path);
             Ok(())
         })?;
-        print_text(
-            "本地插件清单已登记，/restart 后加载；可执行扩展仍需 --trust-extensions 并在运行时授权。源文件没有被复制或执行。\n",
-            false,
-        )?;
+        print_text(crate::tr!("app.plugin_installed"), false)?;
         Ok(())
     }
 
@@ -1441,23 +1415,20 @@ impl Application {
         let value = match args {
             [] => {
                 print_text(
-                    &format!(
-                        "/config 的子命令：\n{}扩展进程：{}\n",
+                    &crate::trf!(
+                        "app.config_usage",
                         crate::commands::config_usage(None),
                         if self.settings.trust_extensions {
-                            "已信任"
+                            crate::tr!("app.trusted")
                         } else {
-                            "未信任；可执行的扩展需要 /config trust（信任此项目）或 --trust-extensions"
+                            crate::tr!("app.untrusted")
                         }
                     ),
                     false,
                 )?;
                 return Ok(());
             }
-            ["skills"] => self
-                .tools
-                .skills
-                .execute(crate::extensions::skills::SkillArgs::List)?,
+            ["skills"] => self.tools.skills.ui_listing()?,
             ["mcp"] => {
                 let result = self
                     .tools
@@ -1502,26 +1473,18 @@ impl Application {
                     .hook_runs
                     .iter_mut()
                     .find(|run| run.id == *id)
-                    .ok_or_else(|| {
-                        Error::Session(format!(
-                            "找不到钩子运行记录 {id}；/config hooks 列出最近的运行及其 ID"
-                        ))
-                    })?;
+                    .ok_or_else(|| Error::Session(crate::trf!("app.hook_missing")))?;
                 if !matches!(run.state, HookState::Running | HookState::Uncertain) {
-                    return Err(Error::Session(
-                        "这次钩子运行已有结果，无需处理；/config hooks 查看状态".into(),
-                    ));
+                    return Err(Error::Session(crate::tr!("app.hook_resolved").into()));
                 }
                 run.state = HookState::Acknowledged;
                 run.outcome.push_str("\nOperator acknowledged effects; not evidence of success. Hook will not be retried.");
                 self.store.save(&self.session)?;
-                serde_json::json!({"acknowledged":id,"warning":"不会重放或验证该钩子；如有结果不确定的工具调用，请另行用 /resolve 处理。"})
+                serde_json::json!({"acknowledged":id,"warning":crate::tr!("app.hook_ack")})
             }
             ["plugins", "uninstall", id] => {
                 if !self.registry.snapshot()?.installed.contains_key(*id) {
-                    return Err(Error::Tool(format!(
-                        "插件 {id} 不是用 /config plugins install 安装的；可用 /config plugins disable {id} 停用，或从配置文件的扩展设置里删掉它"
-                    )));
+                    return Err(Error::Tool(crate::trf!("app.plugin_external")));
                 }
                 self.authorizer
                     .authorize(
@@ -1549,9 +1512,7 @@ impl Application {
                         "plugin"
                     }
                     _ => {
-                        return Err(Error::Tool(format!(
-                            "没有这个扩展：{kind} {id}；可用 /config skills|mcp|hooks|plugins 列出可用的 ID"
-                        )));
+                        return Err(Error::Tool(crate::trf!("app.extension_missing")));
                     }
                 };
                 self.authorizer
@@ -1577,15 +1538,15 @@ impl Application {
                         self.tools.mcp.close(Some(id), None).await?;
                     }
                 }
-                serde_json::json!({"id":id,"action":action,"note":"已加载的条目立即生效；新登记的插件需 /restart 后生效。"})
+                serde_json::json!({"id":id,"action":action,"note":crate::tr!("app.extension_updated")})
             }
             [subcommand, ..] => {
                 // A known subcommand with a missing or wrong argument gets its own usage.
                 let usage = crate::commands::config_usage(Some(subcommand));
                 return Err(Error::Tool(if usage.is_empty() {
-                    "无法识别的 /config 用法；输入 /config 查看全部子命令".into()
+                    crate::tr!("app.config_unknown").into()
                 } else {
-                    format!("参数缺少或不对。用法：\n{}", usage.trim_end())
+                    crate::trf!("app.config_args", usage.trim_end())
                 }));
             }
         };
@@ -1699,10 +1660,7 @@ impl Application {
         self.store.save(&self.session)?;
         if !unknown.is_empty() {
             print_text(
-                &format!(
-                    "[note] 上一个任务在执行 {} 时中断，其效果未知；已如实告知模型。可用 /diff 查看改动，/undo 回滚。\n",
-                    unknown.join(", ")
-                ),
+                &crate::trf!("app.prior_interruption", unknown.join(", ")),
                 true,
             )?;
         }
@@ -1732,9 +1690,7 @@ impl Application {
         // The record is written before anything is parked: an agent parked without
         // one would wait until the user found and woke it by hand.
         if let Err(save_err) = crate::agents::freeze::save(&root, &frozen) {
-            print_error(&format!(
-                "[冻结] 冻结记录写入失败（{save_err}），没有挂起子代理，它们仍在运行；任务已停下，处理好后输入 /continue 或“继续”接着做"
-            ))?;
+            print_error(&crate::trf!("app.freeze_failed"))?;
             return Ok(());
         }
         self.agents
@@ -1750,7 +1706,7 @@ impl Application {
             // Should this write fail, the first record stays: thaw wakes only the
             // agents still parked, so the extra names in it do no harm.
             if let Err(save_err) = crate::agents::freeze::save(&root, &frozen) {
-                print_error(&format!("[冻结] 冻结记录更新失败：{save_err}"))?;
+                print_error(&crate::trf!("app.freeze_update"))?;
             }
         }
         let parked = running
@@ -1758,13 +1714,13 @@ impl Application {
             .filter(|id| self.agents.is_parked(id))
             .count();
         print_text(
-            &format!(
-                "[冻结] auto 模式：{}，不再重试，任务已冻结并保存{}。cove 不会自动恢复；处理好后输入 /continue 或“继续”，会先恢复子代理再接着做\n",
+            &crate::trf!(
+                "app.freeze",
                 crate::agents::freeze::cause(err),
                 if parked == 0 {
                     String::new()
                 } else {
-                    format!("，已挂起 {parked} 个运行中的子代理")
+                    crate::trf!("app.parked")
                 }
             ),
             true,
@@ -1792,13 +1748,7 @@ impl Application {
         if !continuing {
             crate::agents::freeze::remove(&root, &self.session.id);
             if !parked.is_empty() {
-                print_text(
-                    &format!(
-                        "[冻结] 冻结时挂起的 {} 个子代理仍保持挂起，可用 /status agents resume <id> 唤醒\n",
-                        parked.len()
-                    ),
-                    true,
-                )?;
+                print_text(&crate::trf!("app.still_parked", parked.len()), true)?;
             }
             return Ok(());
         }
@@ -1808,7 +1758,7 @@ impl Application {
             match self.agents.resume_frozen(id).await {
                 Ok(_) => woken += 1,
                 Err(err) => {
-                    print_error(&format!("[解冻] 子代理 {id} 没有恢复：{err}"))?;
+                    print_error(&crate::trf!("app.resume_failed"))?;
                     if self.agents.is_parked(id) {
                         still_parked.push(id.clone());
                     }
@@ -1820,23 +1770,14 @@ impl Application {
         if still_parked.is_empty() {
             crate::agents::freeze::remove(&root, &self.session.id);
         } else {
-            retry_note = format!(
-                "；没恢复的 {} 个仍挂起，下次 /continue 再试",
-                still_parked.len()
-            );
+            retry_note = crate::trf!("app.retry_parked", still_parked.len());
             frozen.agents = still_parked;
             if let Err(save_err) = crate::agents::freeze::save(&root, &frozen) {
-                print_error(&format!("[解冻] 冻结记录更新失败：{save_err}"))?;
-                retry_note = "；没恢复的仍挂起，可用 /status agents resume <id> 唤醒".into();
+                print_error(&crate::trf!("app.thaw_update"))?;
+                retry_note = crate::tr!("app.wake_parked").into();
             }
         }
-        print_text(
-            &format!(
-                "[解冻] 继续冻结的任务（冻结原因：{}）；恢复了 {woken}/{total} 个子代理{retry_note}\n",
-                frozen.reason
-            ),
-            true,
-        )?;
+        print_text(&crate::trf!("app.thaw", frozen.reason), true)?;
         Ok(())
     }
 
@@ -1859,7 +1800,7 @@ impl Application {
     ) -> Result<()> {
         let acp_frontend = self.controls == Controls::Acp;
         if acp_frontend && event_sink.is_none() {
-            return Err(Error::Session("ACP 缺少任务事件通道".into()));
+            return Err(Error::Session(crate::tr!("app.acp_channel").into()));
         }
         crate::process::set_lock_wait(Arc::new(crate::app::locks::ToolLocks {
             input: self.input.clone(),
@@ -1888,21 +1829,14 @@ impl Application {
         }
         if let Some(prompt) = &prompt {
             for secret in crate::safety::permission::safety::secrets(prompt) {
-                print_text(
-                    &format!(
-                        "[safety] 警告：你的消息里似乎有密钥（{secret}），它会发送给模型服务商并保存在会话中。\n"
-                    ),
-                    true,
-                )?;
+                print_text(&crate::trf!("app.secret_warning"), true)?;
             }
         }
         if prompt.is_some() {
             if !self.session.pending.is_empty()
                 || matches!(self.session.state, State::Running | State::Interrupted(_))
             {
-                return Err(Error::Session(
-                    "上一个任务还没结束：用 /continue 选择要继续的会话，或用 /new 开新会话".into(),
-                ));
+                return Err(Error::Session(crate::tr!("app.previous_task").into()));
             }
             // A new request leaves what a freeze parked waiting, and says how to wake it.
             self.thaw(false).await?;
@@ -1949,7 +1883,7 @@ impl Application {
         if let Some(consumer) = consumer {
             consumer
                 .await
-                .map_err(|err| Error::Session(format!("输出线程异常退出：{err}")))??;
+                .map_err(|err| Error::Session(crate::trf!("app.output_error")))??;
         }
         // The task is over, however it ended: show the window to whoever started it.
         if !acp_frontend && !self.settings.one_shot && std::io::stdin().is_terminal() {
@@ -1980,10 +1914,10 @@ impl Application {
                 {
                     events
                         .send(crate::domain::Event::Notice(
-                            "任务因连续无进展而提前停止，尚未完成。".into(),
+                            crate::tr!("app.stalled").into(),
                         ))
                         .await
-                        .map_err(|_| Error::Session("ACP event receiver closed".into()))?;
+                        .map_err(|_| Error::Session(crate::tr!("app.acp_receiver").into()))?;
                 }
                 return Err(Error::Stopped(stopped));
             }
@@ -1994,8 +1928,8 @@ impl Application {
             print_report(&report)?;
         }
         if report.unrecovered_tool_failure && self.settings.one_shot {
-            return Err(Error::Tool(format!(
-                "任务过程中有 {} 个工具调用失败，最终结果仍需核对；可用 /doctor trace 查看失败记录，或 /expand <n> 查看工具输出",
+            return Err(Error::Tool(crate::trf!(
+                "app.tool_failures",
                 report.tools_failed
             )));
         }
@@ -2053,7 +1987,7 @@ impl Application {
         .await;
         consumer
             .await
-            .map_err(|err| Error::Session(format!("输出线程异常退出：{err}")))??;
+            .map_err(|err| Error::Session(crate::trf!("app.output_error")))??;
         let note = match result {
             Ok(note) => note,
             Err(err) => {
@@ -2088,8 +2022,11 @@ impl Application {
         self.store.flush(&self.session)?;
         // The old session's background commands are not handed over: the new session
         // would never hear of their ends.
-        self.stop_background("stopped: the session was handed off", "交接到新会话")
-            .await;
+        self.stop_background(
+            "stopped: the session was handed off",
+            crate::tr!("app.session_handoff"),
+        )
+        .await;
         self.workspace.activate(None)?;
         let origin = std::mem::replace(&mut self.session, next);
         self.lease = lease;
@@ -2105,13 +2042,13 @@ impl Application {
         // On stdout like `/new` and `/resume`: the id a script continues with.
         print_text(&format!("[session] {}\n", self.session.id), false)?;
         print_text(
-            &format!(
-                "已交接到新会话 {}：上下文约 {before} -> 约 {after} tokens（{}）。原会话 {} 保留，输入 /back 回到原会话。\n",
+            &crate::trf!(
+                "app.handed_off",
                 crate::text::head(&self.session.id, 8),
                 if facts.files.is_empty() {
-                    "本会话没有用文件工具改过文件".to_owned()
+                    crate::tr!("app.handoff_empty").to_owned()
                 } else {
-                    format!("带上了改过的 {} 个文件", facts.files.len())
+                    crate::trf!("app.handoff_files", facts.files.len())
                 },
                 crate::text::head(&origin.id, 8),
             ),
@@ -2146,38 +2083,32 @@ impl Application {
         }
         let args: Vec<_> = line.split_whitespace().collect();
         match args.as_slice() {
-            ["/help"] => print_text(
-                &format!(
-                    "/help  /status  /new  /resume [id]  /continue  /compact  /diff  /undo [confirm]  /resolve <call-id> executed|not-run  /config [skills|mcp|hooks|plugins|memory]  /exit\n{}前台任务用 Ctrl+C 停止；命令在任务之间执行。未知的斜杠命令不会发给模型。\n",
-                    crate::commands::help()
-                ),
-                false,
-            )?,
+            ["/help"] => print_text(&crate::trf!("app.help", crate::commands::help()), false)?,
             ["/exit"] => {
                 self.store.save(&self.session)?;
                 return Ok(true);
             }
             ["/status"] => {
                 let state = match &self.session.state {
-                    State::Idle => "空闲".to_owned(),
-                    State::Running => "运行中".to_owned(),
-                    State::Interrupted(reason) => format!("已中断（{reason}）"),
-                    State::Completed => "已完成".to_owned(),
+                    State::Idle => crate::tr!("app.idle").to_owned(),
+                    State::Running => crate::tr!("app.running").to_owned(),
+                    State::Interrupted(reason) => crate::trf!("app.state_interrupted"),
+                    State::Completed => crate::tr!("app.completed").to_owned(),
                 };
                 let protocol = match self.settings.protocol {
                     crate::config::Protocol::Anthropic => "Anthropic",
-                    crate::config::Protocol::Openai => "OpenAI 兼容",
+                    crate::config::Protocol::Openai => crate::tr!("app.openai"),
                     crate::config::Protocol::Responses => "OpenAI Responses",
                 };
                 let call_state = |state: &CallState| match state {
-                    CallState::Planned => "未开始",
-                    CallState::Executing => "执行中",
-                    CallState::Uncertain => "结果不明",
-                    CallState::Finished => "已完成",
+                    CallState::Planned => crate::tr!("app.planned"),
+                    CallState::Executing => crate::tr!("app.executing"),
+                    CallState::Uncertain => crate::tr!("app.uncertain"),
+                    CallState::Finished => crate::tr!("app.completed"),
                 };
                 print_text(
-                    &format!(
-                        "会话 {}  状态 {}\n工作区 {}\n供应商 {}  协议 {}  模型 {}  API 地址 {}  配置档 {}  配置文件 {}  代理 {}\n消息 {} 条  上下文 ~{}/{} tokens（窗口 {}）  压缩 {} 次\n模型调用 {} 次  输入 {} tokens  输出 {} tokens  预估费用 {}\n待处理调用 {}\n构建 {}\n",
+                    &crate::trf!(
+                        "app.status",
                         self.session.id,
                         state,
                         crate::paths::display(&self.session.cwd),
@@ -2202,9 +2133,9 @@ impl Application {
                         self.session
                             .accounting
                             .cost
-                            .map_or("未知".into(), crate::app::render::usd),
+                            .map_or(crate::tr!("app.unknown").into(), crate::app::render::usd),
                         if self.session.pending.is_empty() {
-                            "无".to_owned()
+                            crate::tr!("app.none").to_owned()
                         } else {
                             self.session
                                 .pending
@@ -2243,7 +2174,7 @@ impl Application {
             }
             ["/resume", id] => {
                 if *id == self.session.id {
-                    print_text("已经在使用这个会话。\n", false)?;
+                    print_text(crate::tr!("app.session_current"), false)?;
                     return Ok(false);
                 }
                 let lease = self.store.acquire(id)?;
@@ -2272,23 +2203,24 @@ impl Application {
                 .await;
                 consumer
                     .await
-                    .map_err(|err| Error::Session(format!("输出线程异常退出：{err}")))??;
+                    .map_err(|err| Error::Session(crate::trf!("app.output_error")))??;
                 result?;
             }
             ["/diff"] => print_text(&self.workspace.diff()?, false)?,
             ["/undo"] => print_text(
-                &format!(
-                    "Git 快照不可用（{}），只能回滚上一个任务的文件工具编辑（write/edit，不含 Shell 的影响）；/undo confirm 执行：\n{}",
-                    self.sessions.snapshot_error.as_deref().unwrap_or("未启动"),
+                &crate::trf!(
+                    "app.undo_preview",
+                    self.sessions
+                        .snapshot_error
+                        .as_deref()
+                        .unwrap_or(crate::tr!("app.not_started")),
                     self.workspace.undo_preview()?
                 ),
                 false,
             )?,
             ["/undo", "confirm"] => {
                 if !self.session.pending.is_empty() {
-                    return Err(Error::Session(
-                        "还有未完成的工具调用，暂不能回滚；先 /continue 完成任务，或用 /resolve <call-id> executed|not-run 处理（/status 列出待处理调用）".into(),
-                    ));
+                    return Err(Error::Session(crate::tr!("app.undo_pending").into()));
                 }
                 print_text(&self.workspace.undo_preview()?, false)?;
                 self.authorizer
@@ -2307,32 +2239,20 @@ impl Application {
                 self.store.save(&self.session)?;
                 self.workspace
                     .activate(self.session.current_checkpoint.as_deref())?;
-                print_text(
-                    "已回滚文件工具的改动。之前的验证结果已失效；shell 命令的效果没有还原。\n",
-                    false,
-                )?;
+                print_text(crate::tr!("app.undo_done"), false)?;
             }
             ["/resolve", id, decision] if matches!(*decision, "executed" | "not-run") => {
                 if !matches!(self.session.state, State::Interrupted(_)) {
-                    return Err(Error::Session(
-                        "当前没有被中断的任务，无需 /resolve；直接发消息或 /continue 即可".into(),
-                    ));
+                    return Err(Error::Session(crate::tr!("app.resolve_unneeded").into()));
                 }
                 let call = self
                     .session
                     .pending
                     .iter_mut()
                     .find(|call| call.id == *id)
-                    .ok_or_else(|| {
-                        Error::Session(format!(
-                            "没有待处理调用 {id}；/status 的“待处理调用”一行列出可用的 ID"
-                        ))
-                    })?;
+                    .ok_or_else(|| Error::Session(crate::trf!("app.resolve_missing")))?;
                 if call.state != CallState::Uncertain {
-                    return Err(Error::Session(
-                        "只有结果不确定（Uncertain）的调用需要 /resolve；其余调用 /continue 会自动处理"
-                            .into(),
-                    ));
+                    return Err(Error::Session(crate::tr!("app.resolve_uncertain").into()));
                 }
                 // A file call without a path touched no file: nothing to settle in the
                 // workspace journal.
@@ -2354,10 +2274,7 @@ impl Application {
                     self.session.task_sticky_failure = true;
                 }
                 self.store.save(&self.session)?;
-                print_text(
-                    "已记录处理结果；/continue 继续任务，已确认执行的调用不会重放。\n",
-                    false,
-                )?;
+                print_text(crate::tr!("app.resolved"), false)?;
             }
             _ => {
                 // `/mcp`, `/memory`, `/usage`, `/cost` …: short names other agents use for
@@ -2367,13 +2284,7 @@ impl Application {
                 }
                 // Built-in suggestions first, then skills and plugin commands.
                 let extra = crate::commands::extensions::did_you_mean(self, line);
-                return Err(match crate::commands::unknown_command(line) {
-                    // One suggestion: skills and plugin commands only when no built-in fits.
-                    Error::Session(text) if !text.contains("你是不是想输入") => {
-                        Error::Session(format!("{text}{extra}"))
-                    }
-                    err => err,
-                });
+                return Err(crate::commands::unknown_command(line, &extra));
             }
         }
         Ok(false)
@@ -2400,8 +2311,7 @@ async fn drive<T>(
         signal = console::interrupted(), if controls == Controls::Terminal => {
             signal.map_or_else(Error::Io, |()| Error::Cancelled)
         },
-        () = deadline => Error::Limit(format!(
-            "任务超过时限（{}）；输入 /continue，或调高 --timeout / max_turn_minutes",
+        () = deadline => Error::Limit(crate::trf!("app.timeout",
             crate::app::diagnostics::duration(
                 timeout.unwrap_or_default().as_millis() as u64
             )
@@ -2411,10 +2321,7 @@ async fn drive<T>(
     match tokio::time::timeout(Duration::from_secs(10), &mut future).await {
         Ok(Err(Error::Cancelled)) | Ok(Ok(_)) => Err(reason),
         Ok(Err(err)) => Err(err),
-        Err(_) => Err(Error::Limit(
-            "停止任务后的清理超过 10 秒；状态已保存，用 /status 查看待处理调用，/continue 继续"
-                .into(),
-        )),
+        Err(_) => Err(Error::Limit(crate::tr!("app.cleanup_timeout").into())),
     }
 }
 

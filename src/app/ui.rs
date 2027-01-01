@@ -73,7 +73,7 @@ fn approval_box(prompt: &str) -> String {
     for (index, line) in head.lines().enumerate() {
         if index == 0 {
             out.push_str(&format!("\x1b[33m┌\x1b[0m \x1b[1;33m{line}\x1b[0m\n"));
-        } else if line.starts_with("警告") {
+        } else if line.starts_with("⚠ ") {
             out.push_str(&format!("\x1b[33m│\x1b[0m \x1b[31m{line}\x1b[0m\n"));
         } else if line.split_once(". ").is_some_and(|(number, _)| {
             !number.is_empty() && number.chars().all(|c| c.is_ascii_digit())
@@ -90,9 +90,7 @@ fn approval_box(prompt: &str) -> String {
             out.push_str(&format!("\x1b[33m│\x1b[0m {line}\n"));
         }
     }
-    out.push_str(&format!(
-        "\x1b[33m└\x1b[0m \x1b[2m按 y/s/a 直接选，或上下键选择后回车；直接回车 = 拒绝\x1b[0m\n{tail}"
-    ));
+    out.push_str(&crate::trf!("app.approval_keys"));
     out
 }
 
@@ -101,7 +99,7 @@ struct RawMode;
 impl Drop for RawMode {
     fn drop(&mut self) {
         if let Err(err) = terminal::disable_raw_mode() {
-            eprintln!("无法恢复终端输入模式：{err}；如果终端显示异常，请关闭后重新打开它");
+            eprintln!("{}", crate::trf!("app.restore_mode"));
         }
     }
 }
@@ -112,9 +110,7 @@ pub fn prompt_line(prompt: &str, masked: bool) -> Result<String> {
         return console.ask_blocking(prompt, masked);
     }
     if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
-        return Err(Error::Approval(
-            "这里需要在终端里输入；请在终端窗口中运行 cove，或先写好配置文件（见 docs/config.example.json）".into(),
-        ));
+        return Err(Error::Approval(crate::tr!("app.terminal_required").into()));
     }
     read_answer(prompt, &CancellationToken::new(), masked)
 }
@@ -328,7 +324,7 @@ async fn rich_events(mut receiver: tokio::sync::mpsc::Receiver<AgentEvent>) -> s
     let mut buffered = String::new();
     // Hidden reasoning since then; a dim row says how long it took.
     let mut thinking: Option<std::time::Instant> = None;
-    activity("思考中");
+    activity(crate::tr!("app.thinking"));
     // Starts a block of another kind on a fresh row, after a blank row.
     let open_block = |block: &mut Block,
                       next: Block,
@@ -364,7 +360,7 @@ async fn rich_events(mut receiver: tokio::sync::mpsc::Receiver<AgentEvent>) -> s
                 if block != Block::Reply {
                     open_block(&mut block, Block::Reply, &mut line_done, &mut markdown)?;
                     console::write(true, "\x1b[1;37m●\x1b[0m ")?;
-                    activity("回复中");
+                    activity(crate::tr!("app.replying"));
                     open = None;
                 }
                 buffered.push_str(&markdown.push(&crate::text::visible(&text)));
@@ -375,14 +371,14 @@ async fn rich_events(mut receiver: tokio::sync::mpsc::Receiver<AgentEvent>) -> s
                 }
             }
             AgentEvent::Reasoning(text) => {
-                activity("思考中");
+                activity(crate::tr!("app.thinking"));
                 if !SHOW_REASONING.load(std::sync::atomic::Ordering::Relaxed) {
                     thinking.get_or_insert_with(std::time::Instant::now);
                     continue;
                 }
                 if block != Block::Reasoning {
                     open_block(&mut block, Block::Reasoning, &mut line_done, &mut markdown)?;
-                    console::write(false, "\x1b[2m✻ 思考过程\x1b[0m\n")?;
+                    console::write(false, crate::tr!("app.reasoning"))?;
                     open = None;
                 }
                 let text = crate::text::visible(&text);
@@ -398,7 +394,7 @@ async fn rich_events(mut receiver: tokio::sync::mpsc::Receiver<AgentEvent>) -> s
                         .as_deref()
                         .is_some_and(|root| render::scratch_call(&name, &input, root));
                 if scratch {
-                    activity("运行辅助脚本");
+                    activity(crate::tr!("app.helper"));
                     running.push((name, title, false, true));
                     continue;
                 }
@@ -451,9 +447,9 @@ async fn rich_events(mut receiver: tokio::sync::mpsc::Receiver<AgentEvent>) -> s
                     .position(|(running, _, _, _)| *running == name)
                     .map(|at| running.remove(at));
                 let next = |running: &[(String, String, bool, bool)]| match running.last() {
-                    Some((_, _, _, true)) => "运行辅助脚本".to_owned(),
+                    Some((_, _, _, true)) => crate::tr!("app.helper").to_owned(),
                     Some((_, title, _, _)) => title.clone(),
-                    None => "思考中".to_owned(),
+                    None => crate::tr!("app.thinking").to_owned(),
                 };
                 if let Some((_, _, _, true)) = finished {
                     hidden.push(id);
@@ -527,11 +523,7 @@ async fn rich_events(mut receiver: tokio::sync::mpsc::Receiver<AgentEvent>) -> s
     let ids: Vec<String> = hidden.iter().map(|id| format!("#{id}")).collect();
     console::write(
         false,
-        &format!(
-            "\x1b[2m（{} 个辅助脚本调用未展示：{}，/expand 查看）\x1b[0m\n",
-            hidden.len(),
-            ids.join(" ")
-        ),
+        &crate::trf!("app.hidden_helpers", hidden.len(), ids.join(" ")),
     )
 }
 
@@ -541,10 +533,10 @@ fn thought(seconds: f64) -> String {
     let hint = if HINTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
         ""
     } else {
-        "（配置 show_reasoning: true 可显示思考内容）"
+        crate::tr!("app.reasoning_hint")
     };
-    format!(
-        "\x1b[2;3m✻ 思考了 {}{hint}\x1b[0m\n",
+    crate::trf!(
+        "app.thought",
         crate::app::render::duration(seconds.max(1.0))
     )
 }
@@ -575,9 +567,7 @@ impl ReplInput {
                 let result = match read {
                     Ok(0) => Ok(None),
                     Ok(_) if line.len() <= 64 * 1024 => Ok(Some(line)),
-                    Ok(_) => Err(Error::Limit(
-                        "输入行超过 64 KiB；请把长文本存成文件，再用 @路径 附加".into(),
-                    )),
+                    Ok(_) => Err(Error::Limit(crate::tr!("app.input_size").into())),
                     Err(err) => Err(Error::Io(err)),
                 };
                 let finished = !matches!(result, Ok(Some(_)));
@@ -607,7 +597,7 @@ impl ReplInput {
         let receiver = self
             .lines
             .as_mut()
-            .ok_or_else(|| Error::Session("输入源不可用；请重新启动 cove".into()))?;
+            .ok_or_else(|| Error::Session(crate::tr!("app.input_closed").into()))?;
         tokio::select! {
             signal = tokio::signal::ctrl_c() => { signal?; Err(Error::Cancelled) },
             line = receiver.recv() => line.unwrap_or(Ok(None)),
@@ -620,23 +610,23 @@ pub fn print_text(text: &str, diagnostic: bool) -> std::io::Result<()> {
 }
 
 pub fn print_error(text: &str) -> std::io::Result<()> {
-    console::write(false, &format!("错误：{}\n", crate::text::visible(text)))
+    console::write(false, &crate::trf!("app.error", crate::text::visible(text)))
 }
 
 pub fn print_report(report: &TaskReport) -> std::io::Result<()> {
     let cost = report
         .estimated_cost
-        .map(|cost| format!("预估费用 {}", crate::app::render::usd(cost)))
-        .unwrap_or_else(|| "费用未知".into());
+        .map(|cost| crate::trf!("app.cost", crate::app::render::usd(cost)))
+        .unwrap_or_else(|| crate::tr!("app.cost_unknown").into());
     let verification = match report.verification {
-        Some(crate::safety::verify::Outcome::Passed) => "验证通过",
-        Some(crate::safety::verify::Outcome::Failed) => "验证未通过",
-        Some(crate::safety::verify::Outcome::NotRun) => "验证未运行",
-        None => "无自动验证",
+        Some(crate::safety::verify::Outcome::Passed) => crate::tr!("app.passed"),
+        Some(crate::safety::verify::Outcome::Failed) => crate::tr!("app.failed"),
+        Some(crate::safety::verify::Outcome::NotRun) => crate::tr!("app.not_run"),
+        None => crate::tr!("app.no_verification"),
     };
     let stop = report.stop.map(|stop| stop.note()).or_else(|| {
         (report.verification == Some(crate::safety::verify::Outcome::Failed))
-            .then(|| "自动检查失败".to_owned())
+            .then(|| crate::tr!("app.checks_failed").to_owned())
     });
     if console::rich() {
         let seconds = console::active().map_or(0.0, |console| console.elapsed());
@@ -660,13 +650,13 @@ pub fn print_report(report: &TaskReport) -> std::io::Result<()> {
         );
     }
     let ending = match &stop {
-        Some(stop) => format!("{stop}，任务没有完成"),
-        None => "这是模型自行结束，不代表已独立验收".to_owned(),
+        Some(stop) => crate::trf!("app.incomplete"),
+        None => crate::tr!("app.model_ended").to_owned(),
     };
     console::write(
         false,
-        &format!(
-            "\n[summary] 模型调用 {} 次，工具 {} 个（失败 {}），输入 {} / 输出 {} tokens，{}；{verification}；{ending}\n",
+        &crate::trf!(
+            "app.summary",
             report.model_calls,
             report.tools_run,
             report.tools_failed,

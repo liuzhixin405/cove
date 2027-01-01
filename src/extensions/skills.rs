@@ -156,6 +156,30 @@ struct Skill {
     steps: Vec<String>,
 }
 
+impl Skill {
+    fn ui_description(&self) -> &str {
+        if self.origin != Origin::Builtin {
+            return &self.description;
+        }
+        match self.name.as_str() {
+            "commit-messages" => crate::tr!("storage.skill_commit"),
+            "executing-plans" => crate::tr!("storage.skill_execute"),
+            "github-code-review" => crate::tr!("storage.skill_review"),
+            "github-pr-workflow" => crate::tr!("storage.skill_pr"),
+            "karpathy-guidelines" => crate::tr!("storage.skill_guidelines"),
+            "performance-optimization" => crate::tr!("storage.skill_performance"),
+            "plan" => crate::tr!("storage.skill_plan"),
+            "requesting-code-review" => crate::tr!("storage.skill_request"),
+            "safe-refactoring" => crate::tr!("storage.skill_refactor"),
+            "spike" => crate::tr!("storage.skill_spike"),
+            "systematic-debugging" => crate::tr!("storage.skill_debug"),
+            "task-split" => crate::tr!("storage.skill_split"),
+            "test-driven-development" => crate::tr!("storage.skill_tdd"),
+            _ => &self.description,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum List {
@@ -205,6 +229,10 @@ pub struct Parsed {
 
 /// Splits optional YAML frontmatter (BOM and CRLF tolerant) from the body.
 pub fn parse(content: &str) -> Result<Parsed> {
+    parse_for(content, false)
+}
+
+fn parse_for(content: &str, for_model: bool) -> Result<Parsed> {
     let content = content
         .strip_prefix('\u{feff}')
         .unwrap_or(content)
@@ -228,14 +256,24 @@ pub fn parse(content: &str) -> Result<Parsed> {
     let has_frontmatter = front.is_some();
     let front: Front = match front {
         Some(text) if text.len() > 4096 => {
-            return Err(Error::Tool("skill metadata exceeds 4 KiB".into()));
+            let message = if for_model {
+                "skill metadata exceeds 4 KiB"
+            } else {
+                crate::tr!("storage.skill_metadata")
+            };
+            return Err(Error::Tool(message.into()));
         }
         Some(text) if text.trim().is_empty() => Front::default(),
         // The line parser accepts `description: a: b`, which strict YAML rejects.
         Some(text) => match serde_yaml_ng::from_str(&text) {
             Ok(front) => front,
-            Err(err) => lenient(&text)
-                .ok_or_else(|| Error::Tool(format!("invalid skill metadata: {err}")))?,
+            Err(err) => lenient(&text).ok_or_else(|| {
+                Error::Tool(if for_model {
+                    format!("invalid skill metadata: {err}")
+                } else {
+                    crate::trf!("storage.skill_invalid")
+                })
+            })?,
         },
         // A skill written as one YAML document without `---` delimiters (`name:`,
         // `description: >`, steps ...): take its name and description from that document.
@@ -578,7 +616,7 @@ impl Skills {
             entries.remove(name);
         }
         if entries.len() > MAX_SKILLS {
-            return Err(Error::Tool(format!("at most {MAX_SKILLS} skills")));
+            return Err(Error::Tool(crate::trf!("storage.skill_limit")));
         }
         skills.entries = RwLock::new(entries);
         Ok(skills)
@@ -611,8 +649,8 @@ impl Skills {
         files.sort();
         for file in files {
             if let Err(err) = self.load_file(entries, &file, origin.clone(), plugin, project) {
-                self.warnings.push(format!(
-                    "skills: {} not loaded: {err}",
+                self.warnings.push(crate::trf!(
+                    "storage.skill_warning",
                     crate::paths::display(&file)
                 ));
             }
@@ -631,7 +669,7 @@ impl Skills {
         if let Some(root) = project
             && !real.starts_with(root.canonicalize()?)
         {
-            return Err(Error::Tool("points outside the project".into()));
+            return Err(Error::Tool(crate::tr!("storage.skill_outside").into()));
         }
         let parsed = parse(&read_text(&real, FILE_LIMIT)?)?;
         let fallback = match file.file_stem().and_then(|s| s.to_str()) {
@@ -654,7 +692,7 @@ impl Skills {
             if fallback.starts_with("auto-") && identifier(&fallback) {
                 name = fallback;
             } else {
-                return Err(Error::Tool(format!("invalid skill name {name:?}")));
+                return Err(Error::Tool(crate::trf!("storage.skill_name")));
             }
         }
         entries.insert(
@@ -688,13 +726,31 @@ impl Skills {
 
     /// Enabled skills as (name, description), for the system prompt index.
     pub fn index(&self) -> Result<Vec<(String, String)>> {
+        self.description_index(false)
+    }
+
+    pub fn ui_index(&self) -> Result<Vec<(String, String)>> {
+        self.description_index(true)
+    }
+
+    fn description_index(&self, ui: bool) -> Result<Vec<(String, String)>> {
         let mut list = Vec::new();
         for skill in self.read().values() {
             if self.enabled(skill)? {
-                let mut description =
-                    crate::text::clip_chars(&skill.description, DESCRIPTION_LIMIT);
+                let source = if ui {
+                    skill.ui_description()
+                } else {
+                    &skill.description
+                };
+                let mut description = crate::text::clip_chars(source, DESCRIPTION_LIMIT);
                 if !skill.paths.is_empty() {
-                    description.push_str(&format!(" (files: {})", skill.paths.join(",")));
+                    let paths = skill.paths.join(",");
+                    let files = if ui {
+                        crate::trf!("storage.skill_files", paths)
+                    } else {
+                        format!(" (files: {paths})")
+                    };
+                    description.push_str(&files);
                 }
                 list.push((skill.name.clone(), description));
             }
@@ -703,12 +759,12 @@ impl Skills {
     }
 
     /// Operator listing with sources and conditions.
-    pub fn listing(&self) -> Result<Value> {
+    pub fn ui_listing(&self) -> Result<Value> {
         let mut list = Vec::new();
         for skill in self.read().values() {
             list.push(
                 json!({"name":skill.name,"origin":skill.origin.label(),"plugin":skill.plugin,
-                "description":crate::text::clip_chars(&skill.description, DESCRIPTION_LIMIT),"paths":skill.paths,
+                "description":crate::text::clip_chars(skill.ui_description(), DESCRIPTION_LIMIT),"paths":skill.paths,
                 "allowed_tools":skill.allowed_tools,"steps":skill.steps.len(),
                 "source":source(&skill.body),"enabled":self.enabled(skill)?}),
             );
@@ -716,36 +772,47 @@ impl Skills {
         Ok(json!(list))
     }
 
-    fn get(&self, name: &str) -> Result<Skill> {
-        let skill = self
-            .read()
-            .get(name)
-            .cloned()
-            .ok_or_else(|| Error::Tool("unknown skill".into()))?;
+    fn get(&self, name: &str, for_model: bool) -> Result<Skill> {
+        let skill = self.read().get(name).cloned().ok_or_else(|| {
+            let message = if for_model {
+                "unknown skill"
+            } else {
+                crate::tr!("storage.skill_unknown")
+            };
+            Error::Tool(message.into())
+        })?;
         if !self.enabled(&skill)? {
-            return Err(Error::Tool("skill is disabled".into()));
+            let message = if for_model {
+                "skill is disabled"
+            } else {
+                crate::tr!("storage.skill_disabled")
+            };
+            return Err(Error::Tool(message.into()));
         }
         if let Body::File(path) = &skill.body
             && path.canonicalize()? != *path
         {
-            return Err(Error::Tool(
-                "skill path replaced by a link; reload configuration".into(),
-            ));
+            let message = if for_model {
+                "skill path replaced by a link; reload configuration"
+            } else {
+                crate::tr!("storage.skill_link")
+            };
+            return Err(Error::Tool(message.into()));
         }
         Ok(skill)
     }
 
     fn body(skill: &Skill) -> Result<String> {
         match &skill.body {
-            Body::Embedded(text) => Ok(parse(text)?.body),
-            Body::File(path) => Ok(parse(&read_text(path, FILE_LIMIT)?)?.body),
+            Body::Embedded(text) => Ok(parse_for(text, true)?.body),
+            Body::File(path) => Ok(parse_for(&read_text(path, FILE_LIMIT)?, true)?.body),
         }
     }
 
     /// The text a skill invocation hands the model: ordered steps, a tool allowlist
     /// directive, the body and, for `/<skill> args`, the user's arguments.
     pub fn render(&self, name: &str, arguments: Option<&str>) -> Result<String> {
-        let skill = self.get(name)?;
+        let skill = self.get(name, true)?;
         let mut out = format!("[Skill: {}]\n\n", skill.name);
         if !skill.steps.is_empty() {
             out.push_str("Follow these steps in order. Do not skip ahead or reorder them; treat each one as a checkpoint to complete (and verify) before starting the next:\n");
@@ -766,14 +833,15 @@ impl Skills {
     }
 
     /// Full file text and source for `/config skills show`.
-    pub fn show(&self, name: &str) -> Result<Value> {
-        let skill = self.get(name)?;
+    pub fn ui_show(&self, name: &str) -> Result<Value> {
+        let skill = self.get(name, false)?;
         let text = match &skill.body {
             Body::Embedded(text) => (*text).to_owned(),
             Body::File(path) => read_text(path, FILE_LIMIT)?,
         };
         Ok(
-            json!({"name":skill.name,"origin":skill.origin.label(),"source":source(&skill.body),"content":text}),
+            json!({"name":skill.name,"origin":skill.origin.label(),"source":source(&skill.body),
+                   "description":skill.ui_description(),"content":text}),
         )
     }
 
@@ -790,12 +858,12 @@ impl Skills {
                 Ok(json!(list))
             }
             SkillArgs::Load { name } => {
-                let skill = self.get(&name)?;
+                let skill = self.get(&name, true)?;
                 Ok(json!({"name":name,"source":source(&skill.body),
                     "untrusted_instruction_data":self.render(&name, None)?}))
             }
             SkillArgs::Read { name, path } => {
-                let skill = self.get(&name)?;
+                let skill = self.get(&name, true)?;
                 if path.is_absolute()
                     || path
                         .components()
@@ -959,20 +1027,20 @@ fn discover_root(
     for entry in walk.build() {
         *scanned += 1;
         if *scanned > 4096 {
-            return Err(Error::Tool("skill scan exceeds 4096 entries".into()));
+            return Err(Error::Tool(crate::tr!("storage.skill_scan").into()));
         }
-        let entry = entry.map_err(|err| Error::Tool(format!("skill discovery: {err}")))?;
+        let entry = entry.map_err(|err| Error::Tool(crate::trf!("storage.skill_discovery")))?;
         if entry.file_name() != "SKILL.md" || !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
         let path = entry.path().canonicalize()?;
         if !path.starts_with(&source.value) {
-            return Err(Error::Tool("skill path escaped configured root".into()));
+            return Err(Error::Tool(crate::tr!("storage.skill_path").into()));
         }
         let parsed = parse(&read_text(&path, FILE_LIMIT)?)?;
         if !parsed.has_frontmatter {
-            return Err(Error::Tool(format!(
-                "skill requires YAML frontmatter: {}",
+            return Err(Error::Tool(crate::trf!(
+                "storage.skill_frontmatter",
                 crate::paths::display(&path)
             )));
         }
@@ -981,14 +1049,14 @@ fn discover_root(
             || parsed.description.trim().is_empty()
             || parsed.description.len() > 1024
         {
-            return Err(Error::Tool("invalid skill name/description".into()));
+            return Err(Error::Tool(crate::tr!("storage.skill_description").into()));
         }
         let name = source
             .plugin
             .as_ref()
             .map_or(meta_name.clone(), |p| format!("{p}/{meta_name}"));
         if !strict.insert(name.clone()) {
-            return Err(Error::Tool(format!("duplicate skill {name}")));
+            return Err(Error::Tool(crate::trf!("storage.skill_duplicate")));
         }
         let origin = if source.plugin.is_some() {
             Origin::Plugin
@@ -1006,7 +1074,7 @@ fn discover_root(
             ),
         );
         if strict.len() > 128 {
-            return Err(Error::Tool("at most 128 skills".into()));
+            return Err(Error::Tool(crate::tr!("storage.skill_max").into()));
         }
     }
     Ok(())
@@ -1258,15 +1326,16 @@ mod tests {
                 .ends_with("User arguments: x")
         );
         assert!(skills.contains("tidy") && skills.contains("commit-messages"));
+        let ui: BTreeMap<_, _> = skills.ui_index().unwrap().into_iter().collect();
+        assert_eq!(ui["plan"], "inner plan");
+        assert_eq!(ui["commit-messages"], crate::tr!("storage.skill_commit"));
+        let model: BTreeMap<_, _> = skills.index().unwrap().into_iter().collect();
+        assert!(model["commit-messages"].starts_with("Write clear Conventional Commits"));
+        assert_eq!(model["plan"], "inner plan");
         assert!(!skills.contains("spike"));
         if link_ok {
             assert!(!skills.contains("leak"));
-            assert!(
-                skills
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("outside the project"))
-            );
+            assert!(skills.warnings.iter().any(|w| w.contains("指向项目外")));
         }
         let cwd = cwd.canonicalize().unwrap();
         assert_eq!(skills.matching("main.go", &cwd)[0].0, "go");

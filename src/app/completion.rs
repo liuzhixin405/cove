@@ -120,7 +120,7 @@ impl Completer {
             ("/skill", []) => self
                 .skills
                 .iter()
-                .map(|name| candidate(name, "技能"))
+                .map(|name| candidate(name, crate::tr!("app.skill")))
                 .collect(),
             ("/help", []) => self
                 .usages
@@ -201,7 +201,14 @@ impl Completer {
             } else {
                 format!("@{path}")
             };
-            found.push(candidate(&text, if directory { "目录" } else { "" }));
+            found.push(candidate(
+                &text,
+                if directory {
+                    crate::tr!("app.directory")
+                } else {
+                    ""
+                },
+            ));
         }
         found.sort_by_key(|found| found.text.to_lowercase());
         found.truncate(PATH_LIMIT);

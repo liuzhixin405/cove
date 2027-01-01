@@ -107,9 +107,9 @@ impl LockWait for ToolLocks {
             // the user stops it; ending it from here would lose its result.
             if !ours.is_empty() {
                 let _ = print_text(
-                    &format!(
-                        "[锁等待] {tool} 在等待锁，占用者是本会话的后台命令 {}；等它结束后会继续，不需要结束它\n",
-                        ours.join("、")
+                    &crate::trf!(
+                        "app.lock_background",
+                        ours.join(crate::tr!("app.list_separator"))
                     ),
                     true,
                 );
@@ -119,8 +119,8 @@ impl LockWait for ToolLocks {
             }
             if holders.is_empty() {
                 let _ = print_text(
-                    &format!(
-                        "[锁等待] {tool} 在等待另一个进程释放锁，没找到占用者（{}）；继续等待，按两次 Esc 可中断\n",
+                    &crate::trf!(
+                        "app.lock_unknown",
                         crate::text::clip_width(line.trim(), 100)
                     ),
                     true,
@@ -139,7 +139,7 @@ impl LockWait for ToolLocks {
                 })
                 .collect();
             let more = if holders.len() > 5 {
-                format!("\n  …另有 {} 个", holders.len() - 5)
+                crate::trf!("app.lock_more", holders.len() - 5)
             } else {
                 String::new()
             };
@@ -147,36 +147,35 @@ impl LockWait for ToolLocks {
                 let why = if lock.killable {
                     ""
                 } else {
-                    "（中途结束可能损坏包数据库，请等它完成）"
+                    crate::tr!("app.lock_risk")
                 };
-                let _ = print_text(
-                    &format!("[锁等待] {tool} 在等待锁，占用者：{list}{more}\n继续等待{why}\n"),
-                    true,
-                );
+                let _ = print_text(&crate::trf!("app.lock_wait"), true);
                 return;
             };
             let prompt = crate::domain::Prompt::choice(
-                format!(
-                    "{tool} 在等待锁，被以下进程占用：{list}{more}\n1. 结束这些进程 (k)\n2. 继续等待 (w)\n选择？[k/W] "
-                ),
+                crate::trf!("app.lock_choice"),
                 vec!['k'],
                 vec![
-                    ("1".to_owned(), "结束这些进程 (k)".to_owned()),
-                    ("2".to_owned(), "继续等待 (w)".to_owned()),
+                    ("1".to_owned(), crate::tr!("app.lock_stop").to_owned()),
+                    ("2".to_owned(), crate::tr!("app.lock_keep").to_owned()),
                 ],
             );
             let Ok(Some(answer)) = input
-                .ask_or_fallback(prompt, "继续等待".into(), cancel.clone())
+                .ask_or_fallback(
+                    prompt,
+                    crate::tr!("app.lock_fallback").into(),
+                    cancel.clone(),
+                )
                 .await
             else {
                 // Cancelled, or nobody answered (unattended): keep waiting, and let other
                 // questions have the terminal.
                 return;
             };
-            if !matches!(
-                answer.trim().to_lowercase().as_str(),
-                "k" | "1" | "kill" | "结束"
-            ) {
+            let answer = answer.trim().to_lowercase();
+            if !matches!(answer.as_str(), "k" | "1" | "kill")
+                && answer != crate::tr!("app.stop_alias")
+            {
                 return;
             }
             let mut ended = 0;
@@ -185,10 +184,7 @@ impl LockWait for ToolLocks {
                     ended += 1;
                 }
             }
-            let _ = print_text(
-                &format!("[锁等待] 已结束 {ended}/{} 个占用锁的进程\n", holders.len()),
-                true,
-            );
+            let _ = print_text(&crate::trf!("app.lock_stopped", holders.len()), true);
         })
     }
 }

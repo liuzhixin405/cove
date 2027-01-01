@@ -120,16 +120,12 @@ pub fn describe(path: &Path) -> String {
 pub fn clipboard_image(dir: &Path) -> Result<PathBuf> {
     use sha2::Digest;
     if std::env::var_os("SSH_CONNECTION").is_some() || std::env::var_os("SSH_TTY").is_some() {
-        return Err(Error::Session(
-            "远程会话里读不到本机剪贴板；请用 @路径 附加图片文件".into(),
-        ));
+        return Err(Error::Session(crate::tr!("app.remote_image").into()));
     }
     let image = arboard::Clipboard::new()
         .and_then(|mut clipboard| clipboard.get_image())
-        .map_err(|_| {
-            Error::Session("剪贴板里没有图片；先复制或截取一张图片，或用 @路径 附加文件".into())
-        })?;
-    let too_large = |_| Error::Session("剪贴板图片尺寸过大；请保存为文件后用 @路径 附加".into());
+        .map_err(|_| Error::Session(crate::tr!("app.clipboard_empty").into()))?;
+    let too_large = |_| Error::Session(crate::tr!("app.clipboard_size").into());
     let width = u32::try_from(image.width).map_err(too_large)?;
     let height = u32::try_from(image.height).map_err(too_large)?;
     let mut png = Vec::new();
@@ -137,16 +133,12 @@ pub fn clipboard_image(dir: &Path) -> Result<PathBuf> {
         let mut encoder = png::Encoder::new(&mut png, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().map_err(|err| {
-            Error::Session(format!(
-                "剪贴板图片转换失败：{err}；请保存为文件后用 @路径 附加"
-            ))
-        })?;
-        writer.write_image_data(&image.bytes).map_err(|err| {
-            Error::Session(format!(
-                "剪贴板图片转换失败：{err}；请保存为文件后用 @路径 附加"
-            ))
-        })?;
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| Error::Session(crate::trf!("app.clipboard_failed")))?;
+        writer
+            .write_image_data(&image.bytes)
+            .map_err(|err| Error::Session(crate::trf!("app.clipboard_failed")))?;
     }
     let hash = sha2::Sha256::digest(&png);
     let name: String = hash[..4].iter().map(|byte| format!("{byte:02x}")).collect();
@@ -190,9 +182,7 @@ fn prune_clipboard(dir: &Path, days: u64) {
 
 #[cfg(not(windows))]
 pub fn clipboard_image(_dir: &Path) -> Result<PathBuf> {
-    Err(Error::Session(
-        "仅 Windows 支持粘贴剪贴板图片；请粘贴或拖入图片文件路径，或用 @路径 附加".into(),
-    ))
+    Err(Error::Session(crate::tr!("app.clipboard_windows").into()))
 }
 
 #[cfg(test)]

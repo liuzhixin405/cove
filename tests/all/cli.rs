@@ -92,7 +92,7 @@ impl Invocation {
 
 fn cli(root: &std::path::Path, url: &str, protocol: &str) -> Invocation {
     let data = tempfile::tempdir().unwrap();
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         protocol,
@@ -129,7 +129,7 @@ fn persistent_cli_within(
     seconds: u64,
 ) -> Command {
     let seconds = seconds.to_string();
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -289,6 +289,135 @@ fn saved_id(data: &std::path::Path) -> String {
         .unwrap()
         .unwrap();
     entry.path().file_stem().unwrap().to_str().unwrap().into()
+}
+
+async fn language_repl(mut command: Command, input: &[u8]) -> String {
+    use std::process::Stdio;
+    let mut child = command
+        .env_remove("COVE_CONFIG")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).await.unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+    assert!(output.status.success(), "{text}");
+    text
+}
+
+#[tokio::test]
+async fn i18n_ac2_switch_persist_and_override() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let command = || {
+        let mut cmd = persistent_cli(root.path(), data.path(), "http://127.0.0.1:1/v1");
+        cmd.env_remove("COVE_LANG");
+        cmd
+    };
+    let output = language_repl(
+        command(),
+        b"/config language zh\n/config language\n/config language en\n/config language\n/exit\n",
+    )
+    .await;
+    assert!(
+        output.contains("界面语言：zh") && output.contains("Interface language: en (active: en)"),
+        "{output}"
+    );
+    let output = language_repl(command(), b"/config language\n/exit\n").await;
+    assert!(
+        output.contains("Interface language: en (active: en)"),
+        "{output}"
+    );
+    let mut overridden = command();
+    overridden.env("COVE_LANG", "zh");
+    let output = language_repl(overridden, b"/config language\n/exit\n").await;
+    assert!(output.contains("界面语言：en（当前：zh）"), "{output}");
+    let help = command().arg("--help").launch().await.unwrap();
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Usage:"));
+}
+
+#[tokio::test]
+async fn i18n_ac1_english_help_and_setup() {
+    let root = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let mut command = persistent_cli(root.path(), data.path(), "http://127.0.0.1:1/v1");
+    command.env("COVE_LANG", "en");
+    let text = language_repl(command, b"/help\n/doctor codes\n/exit\n").await;
+    let han = regex::Regex::new(r"\p{Han}").unwrap();
+    assert!(
+        text.contains("/config") && text.contains("Authentication failed"),
+        "{text}"
+    );
+    assert!(!han.is_match(&text), "{text}");
+    for area in ["cli", "setup", "config"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("locales")
+            .join("en")
+            .join(format!("{area}.json"));
+        assert!(
+            !han.is_match(&std::fs::read_to_string(path).unwrap()),
+            "{area}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn i18n_ac8_model_requests_are_independent_of_interface_language() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("note.txt"), "Hello").unwrap();
+    let han = regex::Regex::new(r"\p{Han}").unwrap();
+    let mut baseline = None;
+    for language in ["zh", "en"] {
+        let (url, server) = common::mock_server(vec![
+            tool("read1", "read", json!({"path":"note.txt"})),
+            openai(json!({"content":"Hello"}), "stop"),
+        ])
+        .await;
+        let mut invocation = cli(root.path(), &url, "openai");
+        invocation
+            .command
+            .env("COVE_LANG", language)
+            .env("HOME", home.path())
+            .env("USERPROFILE", home.path())
+            .env("GIT_CONFIG_GLOBAL", home.path().join(".gitconfig"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("COVE_CONFIG")
+            .arg("--no-auto");
+        let output = invocation.output().await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let requests = server.await.unwrap();
+        let mut actual = Vec::new();
+        for request in &requests {
+            let wire = request.to_string();
+            assert!(
+                han.find(&wire).is_none(),
+                "{language}: {:?}",
+                han.find(&wire)
+            );
+            let system = &request["messages"][0];
+            assert_eq!(system["role"], "system");
+            assert!(!request["tools"].as_array().unwrap().is_empty());
+            actual.push((system.to_string(), request["tools"].to_string()));
+        }
+        let reply = requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["role"] == "tool")
+            .unwrap();
+        assert!(reply["content"].to_string().contains("Hello"));
+        if let Some(expected) = &baseline {
+            assert_eq!(&actual, expected);
+        }
+        baseline = Some(actual);
+    }
 }
 
 #[tokio::test]
@@ -908,7 +1037,7 @@ async fn headless_default_permission_allows_a_workspace_write() {
         openai(json!({"content":"Wrote ok.txt."}), "stop"),
     ])
     .await;
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -958,7 +1087,8 @@ async fn stream_without_terminal_event_cannot_dispatch_tools() {
 
 #[tokio::test]
 async fn cli_help_is_available_without_credentials() {
-    let output = Command::new(common::exe())
+    let output = common::command()
+        .env("COVE_LANG", "en")
         .arg("--help")
         .env_remove("COVE_API_KEY")
         .launch()
@@ -991,7 +1121,7 @@ async fn task_deadline_cancels_a_pending_http_stream_without_hanging() {
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").await.unwrap();
         tokio::time::sleep(Duration::from_secs(10)).await;
     });
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command.args([
         "--provider",
         "openai",
@@ -1043,7 +1173,7 @@ async fn user_config_selects_profile_model_and_limits() {
         .to_string(),
     )
     .unwrap();
-    let output = Command::new(common::exe())
+    let output = common::command()
         .args(["-p", "say done", "--timeout", "20"])
         .arg("--cwd")
         .arg(root.path())
@@ -1071,7 +1201,7 @@ async fn user_config_selects_profile_model_and_limits() {
     assert_eq!(requests[0]["max_tokens"], 777);
     assert!(requests[0].to_string().contains("Prefer small diffs."));
 
-    let missing = Command::new(common::exe())
+    let missing = common::command()
         .args(["-p", "x", "--profile", "nope"])
         .arg("--cwd")
         .arg(root.path())
@@ -1159,7 +1289,7 @@ async fn verification_gate_feeds_failures_back_until_checks_pass() {
 }
 
 #[tokio::test]
-async fn failed_verification_exits_nonzero_with_the_final_command() {
+async fn i18n_ac5_failed_verification_exits_nonzero_and_resumes_in_english() {
     let root = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
     let check = "git hash-object missing.py";
@@ -1172,6 +1302,12 @@ async fn failed_verification_exits_nonzero_with_the_final_command() {
         tool("w1", "write", json!({"path":"a.py","content":"draft"})),
         openai(json!({"content":"Done."}), "stop"),
         openai(json!({"content":"No further changes."}), "stop"),
+        tool(
+            "w2",
+            "write",
+            json!({"path":"missing.py","content":"fixed"}),
+        ),
+        openai(json!({"content":"Recovered."}), "stop"),
     ])
     .await;
     let output = persistent_cli(root.path(), data.path(), &url)
@@ -1189,6 +1325,21 @@ async fn failed_verification_exits_nonzero_with_the_final_command() {
     let entry: Value = serde_json::from_str(checks.trim()).unwrap();
     assert_eq!(entry["status"], "failed");
     assert!(entry["task_id"].is_string() && entry["session_id"].is_string());
+    let output = persistent_cli(root.path(), data.path(), &url)
+        .env("COVE_LANG", "en")
+        .args(["--resume", &saved_id(data.path()), "--continue"])
+        .launch()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("Recovered."));
+    let checks = std::fs::read_to_string(data.path().join("verify_ledger.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(checks.lines().last().unwrap()).unwrap();
+    assert_eq!(last["status"], "passed");
     server.await.unwrap();
 }
 
@@ -1461,7 +1612,7 @@ async fn write_sub_agent_changes_files_under_the_parent_checkpoint() {
 async fn print_mode_does_not_wait_forever_on_an_idle_stdin_pipe() {
     let dir = tempfile::tempdir().unwrap();
     let data = tempfile::tempdir().unwrap();
-    let mut command = Command::new(common::exe());
+    let mut command = common::command();
     command
         .args([
             "--provider",
