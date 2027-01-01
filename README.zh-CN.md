@@ -2,56 +2,72 @@
 
 [English](README.md) · 简体中文
 
-**终端里的双语 AI 编程助手：读代码、改代码、跑命令和测试，改坏了整体撤销，花费逐笔可查。**
+**一个需求，两种实现，同一组测试。**
 
-一个可执行文件，不用装运行时。支持 DeepSeek、OpenAI、Anthropic、AWS Bedrock、通义、Kimi、智谱、豆包、OpenRouter，以及任何 OpenAI 兼容接口（包括本地模型）。
+cove 是终端里的 AI 编程助手。拿不准哪种写法更好？用 `/race` 让两个 AI 代理各自在独立工作区里实现一版。把测试结果、改动行数和费用放在一起看，再决定用哪一版。
 
-需要 OpenAI Responses API 时，设置 `OPENAI_API_KEY`，用 `cove --provider openai-responses --model <模型名>`。仅对识别出的推理模型请求加密推理内容并发送已配置的 `effort`。`openai` 和 `openai-compatible` 仍走 Chat Completions。详见[供应商配置](docs/reference.zh-CN.md)。
+**[下载最新正式版 ↗](https://github.com/liuzhixin405/cove/releases/latest)**　无需安装 Rust，无需编译。点击对应平台直接下载：
+
+[Windows x64 (.exe)](https://github.com/liuzhixin405/cove/releases/latest/download/cove-x86_64-pc-windows-msvc.exe) · [macOS 苹果芯片](https://github.com/liuzhixin405/cove/releases/latest/download/cove-aarch64-apple-darwin) · [macOS Intel](https://github.com/liuzhixin405/cove/releases/latest/download/cove-x86_64-apple-darwin) · [Linux x64](https://github.com/liuzhixin405/cove/releases/latest/download/cove-x86_64-unknown-linux-gnu)
+
+[安装](#安装) · [第一次使用](#第一次使用) · [权限与安全](#权限与安全) · [接入本地模型](#配置) · [技术参考](docs/reference.zh-CN.md)
+
+> **「满 100 打九折，为什么刚好 100 还收原价？」**
+>
+> 把 `>` 改成 `>=` 只要一个字符。真正要确认的是：99 还收原价吗？100 正好收 90 吗？加上会员折扣以后呢？
 
 ![cove 演示：先找出并修好一个失败的测试，再加一个会员折扣需求并补上测试](docs/assets/demo.gif)
 
-<sub>真实录制，没有剪辑：先修好一个边界条件 bug，再加会员折扣需求、补 4 个测试，共 6 个测试通过，花费 $0.01。</sub>
+<sub>未剪辑实录 · 修复折扣边界，再加会员折扣 · 新增 4 个测试，6 个全部通过 · 本次估算费用 $0.01</sub>
 
-## 和同类工具的不同
+## 当 AI 说「修好了」
 
-- **撤销包括 Shell 的改动。** 每个任务动手前，cove 把工作区快照到一个私有 Git 仓库（不碰你的 `.git`）；脚本改的文件也能 `/undo`，恢复本身也能再撤销。
-- **改完自己验证。** 改过文件后自动推断并运行构建和测试，失败的输出交回模型修，最多 3 轮；pytest 和 `go test` 会排除改动前就失败的用例；模型没做任何改动就回复时不再白跑一遍。模型自己原样跑通的测试，提交前和收尾时按内容复用，不重跑。
-- **原地打转会停。** 连续 12 轮既没有新改动、也没有拿到新信息，cove 停下来，列出反复出现的错误，问你停下、换思路还是继续。
-- **记住你的纠正。** 你纠正过的做法写进 `.cove/rules.md`，跟着仓库走；之后每个任务都遵守，提交前的 AI 审查也按它检查。
-- **花费算得准。** 按实际作答的模型计价，缓存读写分开算；输入行上方的状态行一直显示上下文长度和本会话花费。
+**先看它怎么证明。** cove 根据改动推断该跑的构建和测试。检查失败，模型拿到原始报错，最多再修 3 轮。用 pytest 或 `go test` 时，cove 还会区分哪些用例在改动前就已经失败。相同命令在相同内容上跑通过，收尾和提交前就能复用结果。
+
+**加一个新需求，看看两种方案怎么改。** 会员折扣也要上线了。是在现有函数里加个判断，还是把优惠规则拆开？在工作区干净的 Git 分支上输入：
+
+```text
+/race 会员享八五折，不能和满 100 打九折叠加。结算时取更低的价格，补上边界测试。
+```
+
+两版都通过时，可以再比一比：哪一版改动更小？下次加优惠券，哪一版更好扩展？如果项目没有可用的验证命令，cove 会把结果标为「未验证」，不会算作通过。
+
+连续 12 轮没有改动、也没有新信息时，cove 会停下并列出反复出现的错误。想知道这段尝试花了多少，用 `/usage` 看本次会话的模型用量和缓存读写。
 
 ## 安装
 
-**预编译版**：在 Releases 页面下载对应平台的文件（Windows 是 `cove-x86_64-pc-windows-msvc.exe`），改名为 `cove.exe`，放进 `PATH` 里的一个目录。
+从 [GitHub Releases](https://github.com/liuzhixin405/cove/releases/latest) 的 **Assets** 里选对应平台的可执行文件，或用页首直链。无需下载 `Source code` 压缩包。
 
-**从源码构建**（Rust stable）：
+- **Windows**：把下载的文件改名为 `cove.exe`，放到 `PATH` 中的目录。
+- **macOS / Linux**：把下载的文件改名为 `cove`，在文件所在目录运行 `chmod +x cove`，再将它放到 `PATH` 中的目录。
 
-```powershell
-cargo build --release --locked
-# 产物：target\release\cove.exe
-```
+打开新终端，运行 `cove --version` 确认安装成功。[历史版本](https://github.com/liuzhixin405/cove/releases) · [从源码构建](docs/reference.zh-CN.md#构建)
 
-主要在 Windows 上开发和测试。Windows MSVC 工具链需要 Visual Studio C++ Build Tools，见[构建](docs/reference.zh-CN.md#构建)。
+## 第一次使用
 
-## 60 秒上手
+> [!IMPORTANT]
+> 直接运行 `cove` 使用 `bypass`，大多数操作不会询问。下面先用 `plan` 只读探索，熟悉项目后再切换到允许编辑的模式。Shell 命令以你的系统权限运行，没有沙箱。
 
 1. 进入项目目录，启动：
 
    ```powershell
    cd D:\my-project
-   cove
+   cove --permission plan
    ```
 
 2. 第一次运行会进入设置向导：选服务商、确认地址和模型、输入 API key。配置存到 `%USERPROFILE%\.cove\config.json`，之后 `/config setup` 可以重来。
-3. 直接说要做什么：
+3. 先找代码和测试，再决定要不要动手。以订单项目为例：
 
    ```text
-   > 这个项目的入口在哪里，整体结构是怎样的
-   > 修复 OrderServiceTests 里失败的测试，并跑一遍相关测试
-   > 给 /api/orders 加分页参数，照着现有接口的写法来
+   订单折扣在哪里算？找出对应测试，看看有没有覆盖刚好满 100 的情况。
+   /mode default
+   先补 99 和 100 两个边界测试，确认能复现，再修折扣逻辑。不要改其他文件。
+   /diff
    ```
 
-每一步都显示在屏幕上：读了哪个文件、改了哪几行、命令的退出码；结束时列出模型调用次数、token 和花费。连不上或报错时，运行 `cove --doctor` 检查配置、密钥和网络。
+`/mode default` 允许直接编辑项目内的文件，部分高风险操作会先询问。要让团队以后也按同一套规则做，输入 `/rules add 修改计价逻辑前先补边界测试`，把约定写入 `.cove/rules.md`。提交前的 AI 审查也会参考它。
+
+想换界面语言，输入 `/config language en` 或 `/config language zh`，不用重启。连不上模型时，运行 `cove --doctor` 检查配置、密钥和网络。
 
 ## 常用操作
 
@@ -86,11 +102,18 @@ Get-Content error.log | cove -p "这个报错是什么原因"    # 管道内容�
 cove -p "分析这段代码的问题" --permission plan          # 只读
 ```
 
-**收尾验证**：Shell 改动也会参与检查。用 `run_in_background` 启动的常驻服务不阻塞验证。检查通过但工作区内容在检查期间改变时，收尾和提交前验证最多重试一次。最终验证失败时会列出未通过的命令，任务记为中断，可用 `/continue` 继续修复。`-p` 非零退出，ACP 返回错误。
+**检查没过，怎么接着修？** cove 会列出失败的命令，把任务记为中断。输入 `/continue` 接着修，不用再描述一遍问题。脚本可以判断 `-p` 的非零退出码；编辑器通过 ACP 收到错误。
+
+<details>
+<summary>编辑器接入、后台服务和收尾验证细节</summary>
+
+Shell 改动也会参与检查。用 `run_in_background` 启动的常驻服务不阻塞验证。检查通过但工作区内容在检查期间改变时，收尾和提交前验证最多重试一次。
 
 **接入支持 ACP v1 的编辑器**：将编辑器的 Agent 命令设为 `cove --acp`。ACP 使用 stdin/stdout 上的 JSON-RPC；要在编辑器里逐项审批，请同时传 `--permission default`（默认仍是 `bypass`）。支持图片、内嵌文本和图片资源、会话恢复、工具与计划更新、审批、取消和 stdio MCP。客户端请求的版本号在 0–65535 范围内时，cove 均回复 v1。当前不支持编辑器文件系统/终端协议、音频或 HTTP/SSE MCP。详见[技术参考](docs/reference.zh-CN.md#项目命令诊断与命令行)。
 
 自动验证 .NET 项目时，如果改动涉及较多测试项目，且根目录唯一的简单 `.slnx` 确认包含这些项目，cove 会用一次 `dotnet test` 代替逐项目运行。`/doctor trace` 可区分压缩请求和摘要实际应用的结果。
+
+</details>
 
 ## 权限与安全
 
@@ -133,6 +156,10 @@ cove -p "分析这段代码的问题" --permission plan          # 只读
 
 ## 配置
 
+可选 DeepSeek、OpenAI、Anthropic、AWS Bedrock、通义、Kimi、智谱、豆包、OpenRouter，也可以连接本地模型或其他 OpenAI 兼容接口。
+
+使用 OpenAI Responses API 时，设置 `OPENAI_API_KEY`，运行 `cove --provider openai-responses --model <模型名>`。仅对识别出的推理模型请求加密推理内容并发送已配置的 `effort`。`openai` 和 `openai-compatible` 仍走 Chat Completions。详见[供应商配置](docs/reference.zh-CN.md#模型供应商与切换)。
+
 - **界面语言**：用户配置根字段 `language` 可设为 `auto`（默认）、`zh` 或 `en`。`auto` 在系统界面语言为中文时用中文，其他情况（包括无法识别）用英文。`/config language [auto|zh|en]` 不带值查看，带值立即切换并保存；环境变量 `COVE_LANG` 优先于配置。切换语言不改变发给模型的内容：内置提示、工具定义、工具结果及其原样预览、内置技能正文都用英文。模型仍按你的语言回复。
 - **用户配置**：`%USERPROFILE%\.cove\config.json`，可以写多套 `profiles` 用 `--profile` 切换。完整示例见 [config.example.json](docs/config.example.json)，字段表见[配置文件](docs/reference.zh-CN.md#配置文件)。
 - **界面里直接改**：`/model`、`/config api_key`、`/config effort high`，立即生效并写回配置。
@@ -141,7 +168,10 @@ cove -p "分析这段代码的问题" --permission plan          # 只读
 
 ### 本地模型示例：llama.cpp + Qwen4-35B-A3B
 
-不花 API 费用、数据不出本机。下面是实际长期稳定运行的一套，对应 [config.example.json](docs/config.example.json) 里的 `local` 配置。
+想在自己的机器上跑推理，可以从 [config.example.json](docs/config.example.json) 的 `local` 配置开始。模型请求发往本机，不产生云端模型费用。
+
+<details>
+<summary>展开查看 llama-server 启动参数、完整配置和实测速度</summary>
 
 **电脑配置**：支持 Vulkan 的 GPU，显存要放得下整个 Q4_K_M 模型（约 34 GB）；显存不够时调小 `-ngl`，落到 CPU 的层会占用系统内存，速度也明显下降。
 
@@ -200,6 +230,8 @@ llama-server.exe ^
 - 走 Anthropic 协议还会让“完成后追问一次是否做完”默认不触发（`done_check` 的 `auto` 只对非 Anthropic 协议生效，见[完成闸门](docs/reference.zh-CN.md#完成闸门)）；需要这个追问就显式写 `"done_check": "on"`。
 
 **实测速度**（在 2026-12 用上面这套参数，对本机服务发 150 token 的短提示）：生成约 21 token/s，MTP 推测解码接受率约 60%（81/134）。长提示会明显变慢：此前用旧参数（`-fa off -c 55296`）实测 7000 token 的提示，处理约 244 token/s、生成约 11 token/s，新参数下未重测。所以本地模型适合小而明确的改动和问答；大范围调查仍建议用云端模型。
+
+</details>
 
 ## 进阶功能
 

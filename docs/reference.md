@@ -2,9 +2,21 @@
 
 English | [简体中文](reference.zh-CN.md)
 
-This is the full reference for features and implementation details. For everyday use, start with the [user guide](../README.md).
+New to cove? [Walk through a failing test](../README.md#first-run). If you’re already in a task, start with the question you need answered.
 
-cove is a coding agent for the terminal, written in Rust. Both the project and the executable are called **cove**. The current version, **0.10.3**, ships as a single executable with a persistent interactive console and a one-shot task mode. A few top-level commands group related operations. See [architecture and design](design.md) and the [extensions guide](extensions.md).
+| Question | Where to look |
+| --- | --- |
+| Which settings are in effect? | [Configuration and startup](#configuration-and-startup) · [Models and routing](#models-providers-and-switching) |
+| Can cove run this command without asking? | [Permissions and limits](#permissions-and-limits) · [Project trust](#project-trust-and-covejson) |
+| A task stopped. What happens if I resume it? | [Session recovery](#sessions-recovery-and-interaction) · [Failure semantics](#files-output-and-failure-semantics) |
+| Which checks ran, and what can I undo? | [Completion gates](#completion-gates) · [Rollback boundaries](#context-and-rollback-boundaries) |
+| How do I compare two patches? | [Run two implementations](#two-solutions-to-one-request-race) · [Inspect and apply changesets](#unified-changesets-and-application) |
+| How do I connect my own tools? | [Extensions guide](extensions.md) · [CLI and diagnostics](#project-commands-diagnostics-and-cli) |
+
+[Build from source](#build) · [Architecture and design](design.md) · [Known limitations](#missing-features-and-known-limitations)
+
+<details>
+<summary>Version history through 0.10.3</summary>
 
 0.10.3 adds an optional OpenAI Responses provider, `openai-responses` (`--provider openai-responses`); `openai` and `openai-compatible` still use Chat Completions. Only recognized reasoning models receive the configured `effort` and a request for encrypted reasoning. cove manages history with `store:false`, takes message order and tool calls from the final frame's `response.output`, and records truncation, stream interruptions and usage on failure as usual. ACP prompts accept images, `resource_link` and embedded text/image resources. Any integer `protocolVersion` from 0 to 65535 gets a v1 response. File headers identify images for normal vision routing. Resource links retain only the URI and are never followed automatically; history replays placeholders such as `[image image/png]`. Limits: 48 MiB per message including newline, 32 MiB of decoded images and blobs per prompt, 8 MiB combined base64 images and text after preprocessing. One bad block rejects the entire prompt with `-32602`. MCP tool definitions no longer vary with connections or inventories; use `mcp` with `action=tools` on demand. Final and pre-commit verification now cover external changes such as Shell writes. If workspace content changes during checks or cannot be reconfirmed, the ledger records `invalidated` and retries at most once. Long-lived `run_in_background` commands don't block completion, but writes moved to the background on timeout still do. Final failure lists commands and statuses and marks the task interrupted (`-p` exits nonzero; ACP returns an error). If changes affect at least two .NET test projects and the sole simple root `.slnx` explicitly includes them all, verification runs `dotnet test` once. Rereading a file changed externally after a current-session checkpoint no longer clears undo protection; files mixing in external changes cannot serve as before-images. Compaction traces show the trigger and whether the summary was applied. In empty sessions `/handoff` suggests `/resume` to find older work. Windows plugin clones use generated staging directory names to avoid `\\?\` prefix failures.
 
@@ -33,6 +45,8 @@ cove is a coding agent for the terminal, written in Rust. Both the project and t
 0.9.2 defaults interactive browsing to headless in the background, without taking desktop focus or mouse control. For QR codes, passwords or CAPTCHAs, use `/browser open <url>` or let the model pass `headless: false` for a visible handoff. Subsequent actions stay there until `close` before returning to headless. `/help`, `/browser status` and tool instructions reflect this.
 
 0.9.1 adds interactive browsing and tightens 0.9.0 permissions and check slots. `browser` launches visible Chrome/Edge with an independent `<data_dir>/browser-profile`. Use accessibility-tree `[ref]` values to click, type, select, upload and switch tabs; handle QR codes, passwords and CAPTCHAs manually, then `snapshot` to resume. It never types into password fields and refuses unclear focus. Detached, obscured or off-screen targets error; click-opened popups become current. Local access depends on the requesting frame; public or sandboxed iframes in local pages cannot reach local addresses. An in-process proxy checks each resolved hostname address, covering WebSockets and DNS rebinding. Allow rules must explicitly name `browser_local` and `browser_upload`; `allow network` and `allow web_*` do not authorize browsing. Upload paths and outside-workspace UNC/device paths are checked before resolution. `read_outside` patterns `<directory>/*` cover direct files only; `<directory>/**` covers the subtree. After denial, running tests/builds requires approval when the runner compiles or imports source written this task. Check slots link ignored dependencies and large files, mark incomplete environments on link failure and clean crash leftovers and slots unused for 14 days. Narrowed `cargo test` falls back to full tests for doctests or macro definitions. Citation checks recognize ellipsized paths. Resizing conhost no longer duplicates status lines. Commands still running from previous tasks temporarily invalidate current passes. `-p` treats later-resolved exploratory failures as success, but file-changing failures remain failures. CLI `--trust-extensions` also enables project `.cove.json` `mcp_servers` and `skills_registry` without overriding same-name user MCP servers. `mcp` takes a snapshot before `call` for `/undo`.
+
+</details>
 
 ## Implemented features
 

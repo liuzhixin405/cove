@@ -2,56 +2,72 @@
 
 English · [简体中文](README.zh-CN.md)
 
-**A bilingual AI coding assistant for your terminal. Read and edit code, run commands and tests, undo an entire task, and track what each call costs.**
+**One task. Two implementations. The same tests.**
 
-One executable, no runtime to install. Use DeepSeek, OpenAI, Anthropic, AWS Bedrock, Qwen, Kimi, Zhipu, Doubao, OpenRouter or any OpenAI-compatible endpoint, including local models.
+cove is a coding agent for your terminal. Not sure which approach to take? Run `/race` to have two agents build competing solutions in separate worktrees. Compare test results, lines changed and cost before choosing which patch to apply.
 
-For the OpenAI Responses API, set `OPENAI_API_KEY` and run `cove --provider openai-responses --model <model>`. cove requests encrypted reasoning content and sends the configured `effort` only for recognized reasoning models. `openai` and `openai-compatible` still use Chat Completions. See [provider configuration](docs/reference.md).
+**[Download the latest release ↗](https://github.com/liuzhixin405/cove/releases/latest)** — No Rust toolchain or compilation required. Download the executable for your platform:
+
+[Windows x64 (.exe)](https://github.com/liuzhixin405/cove/releases/latest/download/cove-x86_64-pc-windows-msvc.exe) · [macOS Apple silicon](https://github.com/liuzhixin405/cove/releases/latest/download/cove-aarch64-apple-darwin) · [macOS Intel](https://github.com/liuzhixin405/cove/releases/latest/download/cove-x86_64-apple-darwin) · [Linux x64](https://github.com/liuzhixin405/cove/releases/latest/download/cove-x86_64-unknown-linux-gnu)
+
+[Installation](#installation) · [First run](#first-run) · [Permissions](#permissions-and-safety) · [Local models](#configuration) · [Technical reference](docs/reference.md)
+
+> **“The discount starts at $100. Why am I paying full price on a $100 order?”**
+>
+> The fix is one character: `>` becomes `>=`. The interesting part is proving that $99 still costs $99, $100 now costs $90, and the next discount rule won’t break either case.
 
 ![cove fixing the $100 discount boundary and running two tests](docs/assets/demo-en.gif)
 
 <sub>Condensed terminal replay with a local mock model. cove edits a real Python file and runs the tests. [Original uncut demo in Chinese](docs/assets/demo.gif).</sub>
 
-## What sets cove apart
+## When the agent says “fixed”
 
-- **Undo shell changes too.** Before a task makes changes, cove snapshots the workspace in a private Git repository, leaving your `.git` alone. `/undo` restores files changed by scripts, and you can undo a restore.
-- **Verify changes automatically.** After edits, cove detects and runs builds and tests, sending failures back to the model for up to three rounds of fixes. For pytest and `go test`, it discounts tests that already failed before the changes. No edits means no unnecessary run. If the model already ran the exact checks successfully, cove reuses the results for matching content at commit time and at the end of the task.
-- **Stop when stuck.** After 12 consecutive rounds without changes or new information, cove lists recurring errors and asks whether to stop, try another approach or continue.
-- **Remember corrections.** Corrections go in `.cove/rules.md` and travel with the repository. They apply to future tasks and pre-commit AI reviews.
-- **See what you spend.** cove prices the model that actually answered, accounting for cache reads and writes separately. The status line above the input shows context size and session cost.
+**Check the evidence.** cove picks builds and tests based on what changed. When a check fails, the model gets the actual error output and up to three rounds to fix it. For pytest and `go test`, cove distinguishes new failures from tests that were already failing. If the same command passed on the same content, cove can reuse that result at the end of the task and before a commit.
+
+**Now change the requirements.** Members get their own discount. Should you add a condition to the existing function or split the discounts into separate rules? Start on a Git branch with a clean working tree:
+
+```text
+/race Members get 15% off. Don't stack it with the 10% discount on orders of $100 or more. Apply the better deal and add boundary tests.
+```
+
+If both pass, compare the patches. Which touches less code? Which would make coupons easier to add next month? If cove can’t find a verification command, it marks the result **unverified**, not passed.
+
+After 12 consecutive rounds without changes or new information, cove stops and lists recurring errors. To see what the attempt cost, use `/usage` for session totals, including cache reads and writes.
 
 ## Installation
 
-**Prebuilt binary**: download the file for your platform from Releases. On Windows, rename `cove-x86_64-pc-windows-msvc.exe` to `cove.exe` and place it in a directory on your `PATH`.
+Use the direct links above or pick your executable under **Assets** on [GitHub Releases](https://github.com/liuzhixin405/cove/releases/latest). Skip the `Source code` archives.
 
-**Build from source** (stable Rust):
+- **Windows:** Rename the file to `cove.exe` and move it to a directory on your `PATH`.
+- **macOS / Linux:** Rename the file to `cove`, run `chmod +x cove` in the download directory, then move it to a directory on your `PATH`.
 
-```powershell
-cargo build --release --locked
-# Output: target\release\cove.exe
-```
+Open a new terminal and run `cove --version` to check your installation. [All releases](https://github.com/liuzhixin405/cove/releases) · [Build from source](docs/reference.md#build)
 
-cove is developed and tested primarily on Windows. The Windows MSVC toolchain requires Visual Studio C++ Build Tools. See [building](docs/reference.md#build).
+## First run
 
-## Get started in 60 seconds
+> [!IMPORTANT]
+> Running `cove` without a permission setting starts in `bypass`, which runs most actions without approval. Start in read-only `plan` mode below, then enable edits when you’re ready. Shell commands run with your system privileges, without a sandbox.
 
 1. Start cove in your project:
 
    ```powershell
    cd D:\my-project
-   cove
+   cove --permission plan
    ```
 
 2. On first launch, the setup wizard asks you to choose a provider, confirm the endpoint and model, and enter an API key. Settings go in `%USERPROFILE%\.cove\config.json`. Run `/config setup` to start over.
-3. Tell cove what you need:
+3. Find the code and its tests before allowing edits. In a checkout service, that might look like this:
 
    ```text
-   > Where's the entry point? How is this project organized?
-   > Fix the failing test in OrderServiceTests and run the related tests.
-   > Add pagination to /api/orders following the conventions of the other endpoints.
+   Where do we calculate discounts? Do the tests cover an order of exactly $100?
+   /mode default
+   Add tests for $99 and $100. Reproduce the failure, then fix the discount. Leave unrelated files alone.
+   /diff
    ```
 
-Watch each step: files read, lines edited and command exit codes. When the task finishes, cove reports model calls, tokens and cost. If you see connection or setup errors, run `cove --doctor` to check configuration, credentials and connectivity.
+`/mode default` allows direct edits inside the project and asks before certain higher-risk actions. To keep the testing convention for future tasks, enter `/rules add Write boundary tests before changing pricing logic`. cove saves the rule in `.cove/rules.md` and uses it in pre-commit AI reviews too.
+
+Switch languages with `/config language en` or `/config language zh` without restarting. If the model doesn’t connect, run `cove --doctor` to check configuration, credentials and connectivity.
 
 ## Common tasks
 
@@ -86,11 +102,18 @@ Get-Content error.log | cove -p "What caused this error?"  # Piped input follows
 cove -p "Analyze the problems in this code" --permission plan  # Read-only
 ```
 
-**Final verification** includes shell changes. Persistent services started with `run_in_background` do not block it. If checks pass but workspace contents change during the run, final and pre-commit verification retry at most once. A final failure lists the failing commands and marks the task interrupted. Use `/continue` to resume fixing it. `-p` exits with a nonzero status and ACP returns an error.
+**What if the final check fails?** cove lists the failing commands and marks the task interrupted. Type `/continue` to pick up the repair without restating the problem. Scripts get a nonzero exit status from `-p`; editors get an ACP error.
+
+<details>
+<summary>Editor setup, background services and final verification</summary>
+
+Final verification includes shell changes. Persistent services started with `run_in_background` do not block it. If checks pass but workspace contents change during the run, final and pre-commit verification retry at most once.
 
 **Editors supporting ACP v1**: set the editor's agent command to `cove --acp`. ACP uses JSON-RPC over stdin/stdout. Add `--permission default` for individual approvals in the editor (the default remains `bypass`). Supported features include images, embedded text and image resources, session resumption, tool and plan updates, approvals, cancellation and stdio MCP. cove responds with v1 for client version requests in the range 0–65535. Editor filesystem and terminal protocols, audio and HTTP/SSE MCP are not supported yet. See the [technical reference](docs/reference.md#project-commands-diagnostics-and-cli).
 
 When many .NET test projects are affected and a single simple `.slnx` in the root is confirmed to include them, automatic verification runs `dotnet test` once instead of testing each project separately. `/doctor trace` distinguishes compaction requests from the summaries actually applied.
+
+</details>
 
 ## Permissions and safety
 
@@ -135,6 +158,10 @@ For detailed rules, `policies.json` and script restrictions after denial, see [p
 
 ## Configuration
 
+Choose DeepSeek, OpenAI, Anthropic, AWS Bedrock, Qwen, Kimi, Zhipu, Doubao or OpenRouter, or connect a local model or another OpenAI-compatible endpoint.
+
+For the OpenAI Responses API, set `OPENAI_API_KEY` and run `cove --provider openai-responses --model <model>`. cove requests encrypted reasoning content and sends the configured `effort` only for recognized reasoning models. `openai` and `openai-compatible` still use Chat Completions. See [provider configuration](docs/reference.md#models-providers-and-switching).
+
 - **Interface language**: set the root `language` field in your user configuration to `auto` (default), `zh` or `en`. `auto` selects Chinese on Chinese-language systems and English otherwise, including when detection fails. `/config language [auto|zh|en]` shows the setting without an argument or switches and saves it immediately with one. `COVE_LANG` overrides the setting. Changing the interface leaves model input unchanged: built-in prompts, tool definitions, tool results and their raw previews, and built-in skill instructions use English. The model still replies in your language.
 - **User configuration**: `%USERPROFILE%\.cove\config.json` supports multiple `profiles`, selected with `--profile`. See [config.example.json](docs/config.example.json) and the [field reference](docs/reference.md#configuration-file).
 - **Live settings**: `/model`, `/config api_key` and `/config effort high` take effect immediately and save to the configuration file.
@@ -143,7 +170,10 @@ For detailed rules, `policies.json` and script restrictions after denial, see [p
 
 ### Local model example: llama.cpp + Qwen4-35B-A3B
 
-No API fees and data stays on your machine. This setup has run reliably over an extended period and corresponds to the `local` profile in [config.example.json](docs/config.example.json).
+For inference on your own hardware, start with the `local` profile in [config.example.json](docs/config.example.json). Model requests go to your local server without incurring cloud inference charges.
+
+<details>
+<summary>Show llama-server arguments, the full profile and measured performance</summary>
 
 **Hardware**: a Vulkan-capable GPU with enough VRAM for the entire Q4_K_M model (about 34 GB). If VRAM is limited, lower `-ngl`. Layers moved to the CPU consume system RAM and slow inference considerably.
 
@@ -206,6 +236,8 @@ Run one task at a time and avoid overlapping subagents, long compactions and the
 - The Anthropic protocol also disables the default extra completion check (`done_check` set to `auto` applies only to non-Anthropic protocols; see [completion gates](docs/reference.md#completion-gates)). Set `"done_check": "on"` to request it explicitly.
 
 **Measured performance** (December 2026, 150-token prompt sent to the local server with the arguments above): about 21 tokens/s generation and 60% MTP draft acceptance (81/134). Long prompts are considerably slower. With older settings (`-fa off -c 55296`), a 7000-token prompt processed at about 244 tokens/s and generated at about 11 tokens/s. That workload has not been retested with the new settings. Local models suit small, well-defined edits and questions. For broad investigations, a cloud model is still recommended.
+
+</details>
 
 ## Advanced features
 

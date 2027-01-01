@@ -2,7 +2,18 @@
 
 English · [简体中文](extensions.zh-CN.md)
 
-Current version: 0.10.3. Extensions use the same tool calls, permissions, cancellation, limits and persistence as the rest of cove. There is no separate agent platform. This guide covers the `extensions` configuration object and the corresponding model tools. For `hooks.json`, plugins under `<data_dir>/plugins/`, the skill marketplace and project trust, see the [technical reference](reference.md#extensions-skills-plugins-hooks-mcp-and-project-trust). `<data_dir>` defaults to `~/.cove`.
+Suppose your team wants every pricing change to include a boundary test. Which extension do you need?
+
+| What you want cove to do | Start with |
+| --- | --- |
+| Follow a repeatable checklist for discount rules | **Skill** — instructions the model loads when needed |
+| Look up the current promotion in an internal service | **MCP** — a tool the model can call |
+| Run a script at a specific point in the task | **Hook** — a command tied to an event |
+| Share skills and tools as one package | **Plugin** — a manifest that groups extensions |
+
+Extensions follow the same permission, cancellation and usage limits as built-in tools. A skill can tell the model **how** to run a test. It cannot grant permission to run it.
+
+This guide covers the `extensions` object and its model tools. For `hooks.json`, plugins under `<data_dir>/plugins/`, the skill marketplace and project trust, see the [technical reference](reference.md#extensions-skills-plugins-hooks-mcp-and-project-trust). `<data_dir>` defaults to `~/.cove`.
 
 ## 1. Configuration and trust
 
