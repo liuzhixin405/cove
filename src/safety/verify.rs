@@ -37,7 +37,7 @@ impl Outcome {
 
 pub struct Verification {
     pub outcome: Outcome,
-    /// One line per command, for the user.
+    /// One line per command: UI text after a reply, English for the commit tool.
     pub summary: String,
     /// Failing command output, for the model.
     pub detail: String,
@@ -1342,9 +1342,9 @@ impl CommandVerifier {
     ) -> Result<Verification> {
         let commands = &plan.commands;
         let stage = if after_reply {
-            "回复已结束，自动验证中（无需操作）"
+            crate::tr!("safety.auto_verify")
         } else {
-            "提交前验证中"
+            crate::tr!("safety.precommit_verify")
         };
         let mut announced = false;
         let mut summary = String::new();
@@ -1372,13 +1372,21 @@ impl CommandVerifier {
                 self.record(check, decision, scope);
             };
             if let Some(source) = decision.reuse {
-                summary.push_str(&format!(
-                    "passed   {command} ({})\n",
-                    match source {
-                        ReuseSource::Task => "already run successfully after the last edit",
-                        ReuseSource::SameContent => "already passed on this exact content",
-                    }
-                ));
+                summary.push_str(&if after_reply {
+                    let note = match source {
+                        ReuseSource::Task => crate::tr!("safety.reuse_task"),
+                        ReuseSource::SameContent => crate::tr!("safety.reuse_content"),
+                    };
+                    crate::trf!("safety.reuse_summary")
+                } else {
+                    format!(
+                        "passed   {command} ({})\n",
+                        match source {
+                            ReuseSource::Task => "already run successfully after the last edit",
+                            ReuseSource::SameContent => "already passed on this exact content",
+                        }
+                    )
+                });
                 record(CheckRecord {
                     command: command.clone(),
                     status: "reused".into(),
@@ -1391,14 +1399,13 @@ impl CommandVerifier {
             if let Some(progress) = &self.progress {
                 if after_reply && !std::mem::replace(&mut announced, true) {
                     progress
-                        .line(
-                            "[验证] 回复已结束，正在自动运行检查，不需要你操作".into(),
-                            false,
-                        )
+                        .line(crate::tr!("safety.verify_notice").into(), false)
                         .await;
                 }
                 progress.activity(format!("{stage} · {command}")).await;
-                progress.line(format!("[验证] $ {command}"), false).await;
+                progress
+                    .line(crate::trf!("safety.verify_command"), false)
+                    .await;
             }
             let preapproved = self
                 .detected
@@ -1415,7 +1422,11 @@ impl CommandVerifier {
                     Err(
                         Error::Approval(reason) | Error::Denied(reason) | Error::Unattended(reason),
                     ) => {
-                        summary.push_str(&format!("not run  {command} ({reason})\n"));
+                        summary.push_str(&if after_reply {
+                            crate::trf!("safety.not_run_summary")
+                        } else {
+                            format!("not run  {command} ({reason})\n")
+                        });
                         record(CheckRecord {
                             command: command.clone(),
                             status: "not_run".into(),
@@ -1467,20 +1478,17 @@ impl CommandVerifier {
             let duration_ms = started.elapsed().as_millis();
             if let Some(progress) = &self.progress {
                 let state = if output.stalled.is_some() {
-                    "卡住，已中止"
+                    crate::tr!("safety.stalled")
                 } else if output.timed_out {
-                    "超时"
+                    crate::tr!("safety.timed_out")
                 } else if output.code == Some(0) {
-                    "通过"
+                    crate::tr!("safety.passed")
                 } else {
-                    "失败"
+                    crate::tr!("safety.failed")
                 };
                 progress
                     .line(
-                        format!(
-                            "[验证] {command} → {state}（{:.0}s）",
-                            duration_ms as f64 / 1000.0
-                        ),
+                        crate::trf!("safety.verify_result", duration_ms as f64 / 1000.0),
                         false,
                     )
                     .await;
@@ -1501,14 +1509,24 @@ impl CommandVerifier {
                             status: "invalidated".into(),
                             exit_code: output.code,
                             duration_ms,
-                            evidence: "检查期间工作区内容改变或无法确认".into(),
+                            evidence:
+                                "Workspace contents changed or could not be verified during checks"
+                                    .into(),
                         });
                         outcome = Outcome::NotRun;
-                        summary.push_str("检查期间工作区内容改变或无法确认，结果已失效\n");
+                        summary.push_str(if after_reply {
+                            crate::tr!("safety.invalidated_summary")
+                        } else {
+                            "Workspace contents changed or could not be verified during checks; results are invalid\n"
+                        });
                         break;
                     }
                 }
-                summary.push_str(&format!("passed   {command}\n"));
+                summary.push_str(&if after_reply {
+                    crate::trf!("safety.passed_summary")
+                } else {
+                    format!("passed   {command}\n")
+                });
                 record(CheckRecord {
                     command: command.clone(),
                     status: "passed".into(),
@@ -1523,9 +1541,11 @@ impl CommandVerifier {
             if let Some(reason) = &output.stalled {
                 // Stuck says nothing certain about the change either: not verified, and
                 // the reason names what was still running and since when nothing moved.
-                summary.push_str(&format!(
-                    "not run  {command}（卡住，已中止；not verified）\n{reason}\n"
-                ));
+                summary.push_str(&if after_reply {
+                    crate::trf!("safety.stalled_summary")
+                } else {
+                    format!("not run  {command} (stalled, stopped; not verified)\n{reason}\n")
+                });
                 record(CheckRecord {
                     command: command.clone(),
                     status: "stalled".into(),
@@ -1540,10 +1560,12 @@ impl CommandVerifier {
             }
             if output.timed_out {
                 // A slow check says nothing about the change: not verified, not failed.
-                summary.push_str(&format!(
-                    "not run  {command} (timed out after {}s; not verified)\n",
-                    timeout.as_secs()
-                ));
+                let seconds = timeout.as_secs();
+                summary.push_str(&if after_reply {
+                    crate::trf!("safety.timeout_summary")
+                } else {
+                    format!("not run  {command} (timed out after {seconds}s; not verified)\n")
+                });
                 record(CheckRecord {
                     command: command.clone(),
                     status: "timed_out".into(),
@@ -1565,19 +1587,13 @@ impl CommandVerifier {
             if let Some(judged) = &judged
                 && judged.new.is_empty()
             {
-                let note = format!(
-                    "{} 个失败的用例改动前就失败，与本次改动无关",
-                    judged.old.len()
-                );
+                let note = crate::trf!("safety.preexisting", judged.old.len());
                 if let Some(progress) = &self.progress {
                     progress
-                        .line(format!("[验证] {command} → 通过（{note}）"), false)
+                        .line(crate::trf!("safety.verify_preexisting"), false)
                         .await;
                 }
-                summary.push_str(&format!(
-                    "passed   {command}（{note}：{}）\n",
-                    list(&judged.old, 5)
-                ));
+                summary.push_str(&crate::trf!("safety.old_failures", list(&judged.old, 5)));
                 record(CheckRecord {
                     command: command.clone(),
                     status: "preexisting".into(),
@@ -1590,11 +1606,12 @@ impl CommandVerifier {
             let status = format!("exit_code={:?}", output.code);
             let judged_text = judged.as_ref().map(Judged::detail).unwrap_or_default();
             match &judged {
-                Some(judged) if !judged.old.is_empty() => summary.push_str(&format!(
-                    "failed   {command} ({status}; 新失败 {} 个，另有 {} 个改动前就失败)\n",
+                Some(judged) if !judged.old.is_empty() => summary.push_str(&crate::trf!(
+                    "safety.new_failures",
                     judged.new.len(),
                     judged.old.len()
                 )),
+                _ if after_reply => summary.push_str(&crate::trf!("safety.failed_summary")),
                 _ => summary.push_str(&format!("failed   {command} ({status})\n")),
             }
             detail.push_str(&format!(
@@ -1612,7 +1629,9 @@ impl CommandVerifier {
             break;
         }
         if let Some(progress) = &self.progress {
-            progress.activity("思考中".into()).await;
+            progress
+                .activity(crate::tr!("safety.thinking").into())
+                .await;
         }
         Ok(Verification {
             outcome,
@@ -1667,7 +1686,7 @@ impl CommandVerifier {
         let lock = || {
             self.baselines
                 .lock()
-                .map_err(|_| Error::Tool("verification baseline lock poisoned".into()))
+                .map_err(|_| Error::Tool(crate::tr!("safety.baseline_lock").into()))
         };
         let cached = lock()?.get(&key).cloned();
         let before = match cached {
@@ -1782,7 +1801,7 @@ impl CommandVerifier {
         };
         if let Some(progress) = &self.progress {
             progress
-                .line(format!("[验证] 改动前基准 $ {baseline_cmd}"), false)
+                .line(crate::trf!("safety.baseline_command"), false)
                 .await;
         }
         let started = Instant::now();
@@ -1825,11 +1844,7 @@ impl CommandVerifier {
         if !slot.environment_complete() {
             if let Some(progress) = &self.progress {
                 progress
-                    .line(
-                        "[验证] 改动前基准：检查槽装不下全部被忽略的文件（数量或大小超限），不作比较"
-                            .to_owned(),
-                        false,
-                    )
+                    .line(crate::tr!("safety.baseline_size").to_owned(), false)
                     .await;
             }
             return Ok(None);
@@ -1842,14 +1857,11 @@ impl CommandVerifier {
         if let Some(progress) = &self.progress {
             let seconds = started.elapsed().as_secs_f64();
             let result = match &failing {
-                Some(failing) => format!("{} 个用例失败（{seconds:.0}s）", failing.len()),
-                None => format!("超时，不作比较（{seconds:.0}s）"),
+                Some(failing) => crate::trf!("safety.baseline_failed", failing.len()),
+                None => crate::trf!("safety.baseline_timeout"),
             };
             progress
-                .line(
-                    format!("[验证] 改动前基准 {baseline_cmd} → {result}"),
-                    false,
-                )
+                .line(crate::trf!("safety.baseline_result"), false)
                 .await;
         }
         Ok(failing.map(|failing| failing.into_iter().collect()))
@@ -2062,11 +2074,14 @@ impl Verifier for CommandVerifier {
             .iter()
             .rev()
             .filter_map(|check| {
-                let status = check.failure_status()?;
-                Some(format!("{}（{status}）", check.safe_command()))
+                if !check.failed() {
+                    return None;
+                }
+                let status = crate::safety::gates::check_status(&check.status);
+                Some(crate::trf!("safety.failed_check", check.safe_command()))
             })
             .collect::<Vec<_>>()
-            .join("、");
+            .join(crate::tr!("safety.comma"));
         crate::text::short(&crate::text::visible_row(&details), 512)
     }
 
@@ -2078,7 +2093,7 @@ impl Verifier for CommandVerifier {
             let verified = || {
                 self.verified
                     .lock()
-                    .map_err(|_| Error::Tool("verification lock poisoned".into()))
+                    .map_err(|_| Error::Tool(crate::tr!("safety.verify_lock").into()))
             };
             let stamp = || -> Result<_> {
                 Ok((
@@ -2096,7 +2111,7 @@ impl Verifier for CommandVerifier {
                     evidence.set_outcome("not_run");
                     return Ok(Some(Verification {
                         outcome: Outcome::NotRun,
-                        summary: "可能修改文件的后台命令尚未结束，无法确认最终内容".into(),
+                        summary: crate::tr!("safety.pending_write").into(),
                         detail: String::new(),
                     }));
                 }
@@ -2152,7 +2167,7 @@ impl Verifier for CommandVerifier {
                         continue;
                     }
                     verification.outcome = Outcome::NotRun;
-                    verification.summary = "验证期间工作区持续变化，结果已失效".into();
+                    verification.summary = crate::tr!("safety.content_changed").into();
                     verification.detail.clear();
                 } else if verification.outcome == Outcome::Passed {
                     *verified()? = Some(start);
@@ -3022,8 +3037,8 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(30));
         assert_eq!(verification.outcome, Outcome::NotRun);
         assert!(
-            verification.summary.contains("卡住，已中止")
-                && verification.summary.contains("没有任何活动"),
+            verification.summary.contains("stalled, stopped")
+                && verification.summary.contains("no activity"),
             "{}",
             verification.summary
         );

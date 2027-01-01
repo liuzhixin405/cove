@@ -836,6 +836,10 @@ fn find_check(args: &[String]) -> Option<String> {
 
 /// Commands that are allowed but deserve a warning: history rewrites and working-tree wipes.
 pub fn risky(command: &str) -> Vec<String> {
+    warnings(command, true)
+}
+
+pub(super) fn warnings(command: &str, for_model: bool) -> Vec<String> {
     let mut out = Vec::new();
     for dialect in Dialect::ALL {
         let line = shell::parse(command, dialect);
@@ -863,11 +867,17 @@ pub fn risky(command: &str) -> Vec<String> {
                                         && a.contains('f'))
                             }) =>
                         {
-                            Some("git push --force rewrites remote history")
+                            Some(if for_model {
+                                "git push --force rewrites remote history"
+                            } else {
+                                crate::tr!("safety.force_push")
+                            })
                         }
-                        "reset" if rest.contains(&"--hard") => {
-                            Some("git reset --hard discards uncommitted changes")
-                        }
+                        "reset" if rest.contains(&"--hard") => Some(if for_model {
+                            "git reset --hard discards uncommitted changes"
+                        } else {
+                            crate::tr!("safety.hard_reset")
+                        }),
                         "clean"
                             if rest.iter().any(|a| {
                                 a.starts_with('-')
@@ -876,10 +886,18 @@ pub fn risky(command: &str) -> Vec<String> {
                                     && (a.contains('d') || a.contains('x'))
                             }) =>
                         {
-                            Some("git clean -fdx deletes untracked files")
+                            Some(if for_model {
+                                "git clean -fdx deletes untracked files"
+                            } else {
+                                crate::tr!("safety.clean_files")
+                            })
                         }
                         "checkout" if rest.contains(&"--") || rest.contains(&".") => {
-                            Some("git checkout -- discards uncommitted changes")
+                            Some(if for_model {
+                                "git checkout -- discards uncommitted changes"
+                            } else {
+                                crate::tr!("safety.checkout")
+                            })
                         }
                         _ => None,
                     }
@@ -894,7 +912,11 @@ pub fn risky(command: &str) -> Vec<String> {
                                 "." | "*" | "./*" | ".\\*" | ".*" | ""
                             )
                         })
-                        .then_some("recursive delete of the working directory contents")
+                        .then_some(if for_model {
+                            "recursive delete of the working directory contents"
+                        } else {
+                            crate::tr!("safety.recursive_delete")
+                        })
                 }
                 _ => None,
             };

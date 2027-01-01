@@ -24,12 +24,12 @@ pub enum Category {
 impl Category {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Safe => "只读",
-            Self::Build => "构建/测试",
-            Self::Git => "git（可能修改仓库）",
-            Self::Install => "安装依赖包",
-            Self::Unknown => "未识别",
-            Self::Dangerous => "危险",
+            Self::Safe => crate::tr!("safety.safe"),
+            Self::Build => crate::tr!("safety.build"),
+            Self::Git => crate::tr!("safety.git"),
+            Self::Install => crate::tr!("safety.install"),
+            Self::Unknown => crate::tr!("safety.unknown"),
+            Self::Dangerous => crate::tr!("safety.dangerous"),
         }
     }
 }
@@ -1841,7 +1841,7 @@ fn classify_fetch(name: &str, args: &[&str]) -> Category {
 /// Routine command groups a remembered approval may cover ("git" covers add/commit/push...).
 pub struct Group {
     pub id: &'static str,
-    pub label: &'static str,
+    pub label: fn() -> &'static str,
     programs: &'static [&'static str],
     subcommands: &'static [&'static str],
     refused: &'static [&'static str],
@@ -1851,7 +1851,7 @@ pub struct Group {
 pub const GROUPS: &[Group] = &[
     Group {
         id: "git",
-        label: "git routine operations (add/commit/push/pull/switch...; not --force, reset, clean or checkout)",
+        label: || crate::tr!("safety.git_rule"),
         programs: &["git"],
         subcommands: &[
             "init",
@@ -1893,7 +1893,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "cargo",
-        label: "cargo routine operations (build/test/check/run/fmt/clippy/add...; not install, publish or clean)",
+        label: || crate::tr!("safety.cargo_rule"),
         programs: &["cargo"],
         subcommands: &[
             "build", "test", "check", "run", "fmt", "clippy", "add", "update", "doc", "bench",
@@ -1904,7 +1904,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "npm",
-        label: "npm/pnpm/yarn routine operations (install/run/test/build...; not publish, global installs or exec)",
+        label: || crate::tr!("safety.npm_rule"),
         programs: &["npm", "pnpm", "yarn"],
         subcommands: &[
             "install",
@@ -1926,7 +1926,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "go",
-        label: "go routine operations (build/test/vet/run/mod/get...; not install, clean or env -w)",
+        label: || crate::tr!("safety.go_rule"),
         programs: &["go"],
         subcommands: &[
             "build", "test", "vet", "run", "fmt", "mod", "get", "generate", "list", "doc",
@@ -1937,7 +1937,7 @@ pub const GROUPS: &[Group] = &[
     },
     Group {
         id: "dotnet",
-        label: "dotnet routine operations (new/sln/add/restore/build/test/run...; not publish, tool or --force)",
+        label: || crate::tr!("safety.dotnet_rule"),
         programs: &["dotnet"],
         subcommands: &[
             "new", "sln", "add", "remove", "restore", "build", "test", "run", "format", "clean",

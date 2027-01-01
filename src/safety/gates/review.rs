@@ -49,9 +49,6 @@ pub const MAX_INSTRUCTIONS: usize = 16 * 1024;
 /// Model calls a built-in review may make.
 pub const MAX_TURNS: u32 = 60;
 
-/// The prefix of the pre-commit review's lines.
-pub const COMMIT_LABEL: &str = "[提交前审查]";
-
 const CRITERIA: &str = "Look for real defects: wrong logic, unhandled errors or edge cases, callers or tests the change breaks, security problems. \
 The project's instruction files (\"Project instructions\" in your system prompt) are this repository's rules: a change that breaks one of them is a finding even when it looks like style; quote the rule it breaks. \
 Do not comment on style or naming that no project rule covers. \
@@ -202,7 +199,7 @@ impl Reviewer {
         .and_then(|agent| agent.with_context_tokens(self.settings.context_tokens));
         let agent = match agent {
             Ok(agent) => agent,
-            Err(err) => return Verdict::Skipped(format!("审查子 Agent 无法启动：{err}")),
+            Err(err) => return Verdict::Skipped(crate::trf!("safety.review_start_error")),
         };
         let agent = agent
             .with_project_context(self.settings.project_context.clone())
@@ -218,13 +215,13 @@ impl Reviewer {
             .run_watched(&agent, task, progress, label, cancel)
             .await;
         if timed_out {
-            return Verdict::Skipped(format!(
-                "审查超过 {}仍没有结论，已停止",
+            return Verdict::Skipped(crate::trf!(
+                "safety.review_timeout",
                 duration_text(self.settings.time_limit)
             ));
         }
         if let Err(err) = result {
-            return Verdict::Skipped(format!("审查子 Agent 没有完成：{err}"));
+            return Verdict::Skipped(crate::trf!("safety.review_error"));
         }
         let text = text.trim_matches(|c: char| c.is_whitespace() || c == '`');
         if no_issues(text) {
@@ -291,9 +288,9 @@ impl Reviewer {
 fn duration_text(duration: Duration) -> String {
     let seconds = duration.as_secs();
     if seconds >= 60 {
-        format!("{} 分钟", seconds / 60)
+        crate::trf!("safety.minutes", seconds / 60)
     } else {
-        format!("{seconds} 秒")
+        crate::trf!("safety.review_seconds")
     }
 }
 
@@ -304,12 +301,12 @@ fn still_reviewing(
     model_calls: u32,
     latest_tool: Option<&str>,
 ) -> String {
-    let mut line = format!(
-        "{label} 仍在审查：已 {}，{model_calls} 次模型调用",
-        duration_text(elapsed)
-    );
+    let mut line = crate::trf!("safety.reviewing", duration_text(elapsed));
     if let Some(tool) = latest_tool {
-        line.push_str(&format!("，最近 {}", crate::text::visible(tool)));
+        line.push_str(&crate::trf!(
+            "safety.latest_tool",
+            crate::text::visible(tool)
+        ));
     }
     line
 }
@@ -338,8 +335,8 @@ impl CommitReview {
     /// For the progress line: what reviews the change.
     pub fn describe(&self) -> &'static str {
         match self {
-            Self::Builtin { .. } => "按项目规则审查暂存的改动",
-            Self::Project(_) => "运行项目的审查命令",
+            Self::Builtin { .. } => crate::tr!("safety.review_staged"),
+            Self::Project(_) => crate::tr!("safety.review_project"),
         }
     }
 
@@ -387,7 +384,12 @@ impl CommitReview {
             Self::Builtin {
                 block, reviewer, ..
             } => match reviewer
-                .review(commit_task(request, diff), progress, COMMIT_LABEL, cancel)
+                .review(
+                    commit_task(request, diff),
+                    progress,
+                    crate::tr!("safety.commit_label"),
+                    cancel,
+                )
                 .await
             {
                 Verdict::Issues(findings) => {
@@ -440,10 +442,7 @@ impl CommitReview {
                         }
                         // An unreadable review does not hold every commit back.
                         Verdict::Unparsed(_) => (
-                            Verdict::Skipped(
-                                "审查命令的输出格式无法识别（JSON、[HIGH] 级别标记或 NO_ISSUES）"
-                                    .into(),
-                            ),
+                            Verdict::Skipped(crate::tr!("safety.unreadable_review").into()),
                             0,
                         ),
                         other => (other, 0),
@@ -670,8 +669,8 @@ impl DoneReview {
 
     fn label(&self) -> &'static str {
         match self.reviewer {
-            DoneReviewer::Builtin { .. } => "[自审]",
-            DoneReviewer::Project(_) => "[审查]",
+            DoneReviewer::Builtin { .. } => crate::tr!("safety.self_label"),
+            DoneReviewer::Project(_) => crate::tr!("safety.review_label"),
         }
     }
 
@@ -701,9 +700,9 @@ impl DoneReview {
             .take(3)
             .map(|finding| crate::text::short(&finding.headline(), 120))
             .collect::<Vec<_>>()
-            .join("；");
+            .join(crate::tr!("safety.semicolon"));
         if findings.len() > 3 {
-            format!("{text} 等")
+            crate::trf!("safety.more_findings")
         } else {
             text
         }
@@ -720,7 +719,7 @@ impl DoneReview {
         if state.done || self.workspace.changed_paths().ok()?.is_empty() {
             return None;
         }
-        let line = format!("{} 未运行：自动验证没有通过", self.label());
+        let line = crate::trf!("safety.unchecked", self.label());
         match self.conclude(&mut state, "not_run", &[], line) {
             ReviewStep::Concluded(line) => Some(line),
             _ => None,
@@ -769,10 +768,10 @@ impl DoneReview {
             // findings; reviewing again would only roll the dice again.
             let blocking = std::mem::take(&mut state.blocking);
             let line = if blocking.is_empty() {
-                format!("{label} 交回模型后没有新的改动；审查输出格式无法识别，不算通过")
+                crate::trf!("safety.unchanged_unparsed")
             } else {
-                format!(
-                    "{label} 第 {} 轮后仍有 {}：{}；交回后模型没有修改，原因见上面的回复",
+                crate::trf!(
+                    "safety.unchanged",
                     state.rounds,
                     review_command::counts(&blocking),
                     Self::headlines(&blocking)
@@ -786,7 +785,7 @@ impl DoneReview {
             return Ok(self.conclude(state, outcome, &blocking, line));
         }
         if near_limit {
-            let line = format!("{label} 未运行：快用完模型调用次数，没有余量修改");
+            let line = crate::trf!("safety.review_limit");
             return Ok(self.conclude(state, "not_run", &[], line));
         }
         let round = state.rounds + 1;
@@ -797,8 +796,8 @@ impl DoneReview {
                 if !wanted(*mode, lines) {
                     return Ok(ReviewStep::Quiet);
                 }
-                self.say(format!(
-                    "{label} 审查本任务的改动（{} 个文件，{lines} 行）…",
+                self.say(crate::trf!(
+                    "safety.reviewing_task",
                     self.workspace.changed_paths()?.len()
                 ))
                 .await;
@@ -847,10 +846,10 @@ impl DoneReview {
             if let DoneReviewer::Project(review) = &self.reviewer {
                 review.note_passed(fingerprint);
             }
-            let mut line = format!("{label} 第 {round} 轮通过");
+            let mut line = crate::trf!("safety.review_passed");
             if !rest.is_empty() {
-                line.push_str(&format!(
-                    "（另有 {}，未要求处理：{}）",
+                line.push_str(&crate::trf!(
+                    "safety.advisory",
                     review_command::counts(rest),
                     Self::headlines(rest)
                 ));
@@ -859,7 +858,7 @@ impl DoneReview {
         };
         Ok(match verdict {
             Verdict::Skipped(reason) => {
-                let line = format!("{label} 未运行：{reason}");
+                let line = crate::trf!("safety.not_run");
                 self.conclude(state, "not_run", &[], line)
             }
             Verdict::Passed => passed(state, &[]),
@@ -880,7 +879,7 @@ impl DoneReview {
                         open: blocking.iter().map(Finding::headline).collect(),
                         note: String::new(),
                     });
-                    self.say(format!("{label} 发现问题，已交回模型处理")).await;
+                    self.say(crate::trf!("safety.issues")).await;
                     return Ok(ReviewStep::HandBack {
                         message: feedback(&findings_text(&blocking)),
                         digest: format!("builtin:{:?}", review_command::identity(&blocking)),
@@ -888,23 +887,23 @@ impl DoneReview {
                 }
                 let identity = review_command::identity(&blocking);
                 if round >= max_rounds {
-                    let line = format!(
-                        "{label} {round} 轮后仍有 {}：{}；没修的原因见上面的回复",
+                    let line = crate::trf!(
+                        "safety.remaining",
                         review_command::counts(&blocking),
                         Self::headlines(&blocking)
                     );
                     return Ok(self.conclude(state, "failed", &blocking, line));
                 }
                 if state.identity.as_ref() == Some(&identity) {
-                    let line = format!(
-                        "{label} 第 {round} 轮的阻断问题和上一轮相同（{}：{}），不再重审；原因见上面的回复",
+                    let line = crate::trf!(
+                        "safety.repeated",
                         review_command::counts(&blocking),
                         Self::headlines(&blocking)
                     );
                     return Ok(self.conclude(state, "failed", &blocking, line));
                 }
-                self.say(format!(
-                    "{label} 第 {round} 轮发现 {}，交回模型修改（最多 {max_rounds} 轮）",
+                self.say(crate::trf!(
+                    "safety.fix_issues",
                     review_command::counts(&blocking)
                 ))
                 .await;
@@ -918,16 +917,13 @@ impl DoneReview {
                 if round == 1 && !state.unparsed_sent {
                     state.unparsed_sent = true;
                     state.blocking.clear();
-                    self.say(format!("{label} 输出格式无法识别，把输出交给模型判断一次"))
-                        .await;
+                    self.say(crate::trf!("safety.unparsed_retry")).await;
                     ReviewStep::HandBack {
                         message: unparsed_feedback(&output, &protected),
                         digest: format!("unparsed:{}", crate::text::short(&output, 200)),
                     }
                 } else {
-                    let line = format!(
-                        "{label} 输出格式无法识别，不算通过；请按约定调整审查命令的输出（JSON、[HIGH] 级别标记或首行 NO_ISSUES）"
-                    );
+                    let line = crate::trf!("safety.unparsed_failed");
                     self.conclude(state, "unparsed", &[], line)
                 }
             }
@@ -1028,7 +1024,7 @@ mod tests {
     fn a_running_review_says_how_long_and_what_it_did_last() {
         assert_eq!(
             still_reviewing(
-                COMMIT_LABEL,
+                crate::tr!("safety.commit_label"),
                 Duration::from_secs(185),
                 7,
                 Some("read js/world.js")

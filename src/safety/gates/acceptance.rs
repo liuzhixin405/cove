@@ -78,8 +78,8 @@ pub fn load(data_dir: &Path, session_id: &str) -> Option<Report> {
 }
 
 pub fn summary(report: &Report) -> String {
-    let mut out = format!(
-        "Acceptance report (session {}):\nrequest: {}\ntask: {}\nverification: {}\n",
+    let mut out = crate::trf!(
+        "safety.report",
         report.session_id,
         report
             .request
@@ -90,14 +90,18 @@ pub fn summary(report: &Report) -> String {
             .take(200)
             .collect::<String>(),
         if report.completed {
-            "ended normally"
+            crate::tr!("safety.ended")
         } else {
-            "stopped (error, limit or cancellation)"
+            crate::tr!("safety.stopped")
         },
-        report.verification.as_deref().unwrap_or("none applied")
+        report
+            .verification
+            .as_deref()
+            .map(super::check_status)
+            .unwrap_or(crate::tr!("safety.none_applied"))
     );
     if report.checks.is_empty() {
-        out.push_str("checks: none ran\n");
+        out.push_str(crate::tr!("safety.no_checks"));
     }
     if let Some(citations) = &report.citations {
         out.push_str(&citations.summary());
@@ -111,40 +115,43 @@ pub fn summary(report: &Report) -> String {
         out.push_str(&impact.summary());
         out.push('\n');
         for caller in impact.untested.iter().take(5) {
-            out.push_str(&format!(
-                "  没有测试引用：{}:{} 使用 {}\n",
-                caller.file, caller.line, caller.symbol
+            out.push_str(&crate::trf!(
+                "safety.untested",
+                caller.file,
+                caller.line,
+                caller.symbol
             ));
         }
     }
     if !report.checks_touched.is_empty() {
-        out.push_str(&format!(
-            "改了测试或检查配置：{}\n",
-            report.checks_touched.join("、")
+        out.push_str(&crate::trf!(
+            "safety.checks_touched",
+            report.checks_touched.join(crate::tr!("safety.comma"))
         ));
     }
     for check in &report.checks {
+        let status = super::check_status(&check.status);
         out.push_str(&format!(
-            "  {:<9} {}{}\n",
-            check.status,
+            "  {status}{} {}{}\n",
+            " ".repeat(9usize.saturating_sub(crate::text::width(status))),
             check.command,
             check
                 .exit_code
-                .map(|code| format!(" (exit {code})"))
+                .map(|code| crate::trf!("safety.exit"))
                 .unwrap_or_default()
         ));
     }
     let git = &report.git;
     match &git.head {
-        None => out.push_str("git: not a repository or git unavailable\n"),
+        None => out.push_str(crate::tr!("safety.no_repo")),
         Some(head) => {
-            out.push_str(&format!(
-                "git: HEAD {} | uncommitted files: {} | unpushed commits: {}\n",
-                &head[..head.len().min(12)],
+            out.push_str(&crate::trf!(
+                "safety.git_report",
+                crate::text::head(head, 12),
                 git.uncommitted_files.map_or("?".into(), |n| n.to_string()),
                 match (&git.upstream, git.unpushed_commits) {
-                    (Some(upstream), Some(n)) => format!("{n} (vs {upstream})"),
-                    _ => "no upstream".into(),
+                    (Some(upstream), Some(n)) => crate::trf!("safety.upstream"),
+                    _ => crate::tr!("safety.no_upstream").into(),
                 }
             ));
         }
@@ -154,9 +161,9 @@ pub fn summary(report: &Report) -> String {
             "  {} {}: {}\n",
             event.action,
             if event.succeeded {
-                "succeeded"
+                crate::tr!("safety.succeeded")
             } else {
-                "FAILED"
+                crate::tr!("safety.git_failed")
             },
             event.command
         ));
@@ -167,28 +174,28 @@ pub fn summary(report: &Report) -> String {
 /// One line on the end-of-task review: `审查（项目审查命令）：通过，2 轮`.
 pub fn review_summary(review: &ReviewRecord) -> String {
     let who = if review.reviewer == "project" {
-        "项目审查命令"
+        crate::tr!("safety.project_reviewer")
     } else {
-        "自审"
+        crate::tr!("safety.self_reviewer")
     };
     let outcome = match review.outcome.as_str() {
-        "passed" => "通过",
-        "failed" => "未通过",
-        "not_run" => "未运行",
-        "unparsed" => "无法判定",
-        "handed_back" => "发现问题，已交回模型一次",
+        "passed" => crate::tr!("safety.passed"),
+        "failed" => crate::tr!("safety.not_passed"),
+        "not_run" => crate::tr!("safety.review_not_run"),
+        "unparsed" => crate::tr!("safety.inconclusive"),
+        "handed_back" => crate::tr!("safety.issues_returned"),
         other => other,
     };
-    let mut text = format!("审查（{who}）：{outcome}，{} 轮", review.rounds);
+    let mut text = crate::trf!("safety.review_summary", review.rounds);
     if !review.open.is_empty() {
         let label = if review.outcome == "passed" {
-            "未要求处理"
+            crate::tr!("safety.no_action")
         } else {
-            "未处理"
+            crate::tr!("safety.unresolved")
         };
-        text.push_str(&format!(
-            "；{label}：{}",
-            crate::text::short(&review.open.join("；"), 300)
+        text.push_str(&crate::trf!(
+            "safety.open",
+            crate::text::short(&review.open.join(crate::tr!("safety.semicolon")), 300)
         ));
     }
     text
@@ -294,7 +301,7 @@ impl Acceptance {
             failed_checks: report
                 .checks
                 .iter()
-                .filter(|check| check.failure_status().is_some())
+                .filter(|check| check.failed())
                 .map(CheckRecord::safe_command)
                 .collect(),
             failures: session.task_failures,
@@ -462,6 +469,7 @@ mod tests {
         assert_eq!(report.verification.as_deref(), Some("passed"));
         assert_eq!(report.build.as_deref(), Some(crate::build_id::BUILD));
         let text = summary(&report);
+        assert!(text.contains("验证：通过"), "{text}");
         assert!(
             text.contains("cargo test") && text.contains("fix the bug"),
             "{text}"

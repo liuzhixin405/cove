@@ -133,10 +133,10 @@ pub fn counts(findings: &[Finding]) -> String {
     ] {
         let n = findings.iter().filter(|f| f.severity == severity).count();
         if n > 0 {
-            parts.push(format!("{n} 条 {}", severity.name()));
+            parts.push(crate::trf!("safety.finding_count", severity.name()));
         }
     }
-    parts.join("、")
+    parts.join(crate::tr!("safety.comma"))
 }
 
 // ---------------------------------------------------------------- parsing
@@ -741,9 +741,9 @@ impl CommandReview {
     ) -> Result<Run> {
         let tampered = self.tampered();
         if !tampered.is_empty() {
-            let reason = format!(
-                "审查依赖的文件在 cove 启动后被改动或删除：{}；本次审查作废。确认改动无误后重启 cove",
-                tampered.join("、")
+            let reason = crate::trf!(
+                "safety.review_tampered",
+                tampered.join(crate::tr!("safety.comma"))
             );
             for command in &self.config.commands {
                 self.record(command, point, round, "tampered", &[], None, 0);
@@ -774,7 +774,7 @@ impl CommandReview {
         let mut findings = Vec::new();
         let mut output = String::new();
         for command in &self.config.commands {
-            self.say(format!("[审查] 第 {round} 轮：$ {command}")).await;
+            self.say(crate::trf!("safety.review_round")).await;
             let started = Instant::now();
             // Review commands are often test suites: they run while they keep working.
             let result = crate::process::shell_with_env(
@@ -793,7 +793,7 @@ impl CommandReview {
                 Err(err) => {
                     self.record(command, point, round, "not_run", &[], None, duration_ms);
                     return Ok(Run {
-                        verdict: Verdict::Skipped(format!("{command} 无法运行：{err}")),
+                        verdict: Verdict::Skipped(crate::trf!("safety.run_error")),
                         output,
                     });
                 }
@@ -801,15 +801,15 @@ impl CommandReview {
             if let Some(reason) = &ran.stalled {
                 self.record(command, point, round, "stalled", &[], None, duration_ms);
                 return Ok(Run {
-                    verdict: Verdict::Skipped(format!("{command} 卡住，已中止：{reason}")),
+                    verdict: Verdict::Skipped(crate::trf!("safety.command_stalled")),
                     output,
                 });
             }
             if ran.timed_out {
                 self.record(command, point, round, "timed_out", &[], None, duration_ms);
                 return Ok(Run {
-                    verdict: Verdict::Skipped(format!(
-                        "{command} 超过 {} 秒没有结束",
+                    verdict: Verdict::Skipped(crate::trf!(
+                        "safety.command_timeout",
                         self.config.timeout.as_secs()
                     )),
                     output,
@@ -821,13 +821,14 @@ impl CommandReview {
                     crate::process::tail_bytes(ran.stderr.trim(), 300),
                     300,
                 ));
-                let code = ran
-                    .code
-                    .map_or_else(|| "被终止".to_owned(), |code| format!("退出码 {code}"));
+                let code = ran.code.map_or_else(
+                    || crate::tr!("safety.terminated").to_owned(),
+                    |code| crate::trf!("safety.exit_code"),
+                );
                 let reason = if tail.is_empty() {
                     format!("{command} {code}")
                 } else {
-                    format!("{command} {code}：{tail}")
+                    crate::trf!("safety.command_tail")
                 };
                 return Ok(Run {
                     verdict: Verdict::Skipped(reason),
@@ -842,10 +843,10 @@ impl CommandReview {
                 Some(found) => {
                     let status = if found.is_empty() { "passed" } else { "issues" };
                     self.record(command, point, round, status, &found, Some(0), duration_ms);
-                    self.say(format!(
-                        "[审查] {command} → {}（{seconds:.0}s）",
+                    self.say(crate::trf!(
+                        "safety.review_result",
                         if found.is_empty() {
-                            "无问题".to_owned()
+                            crate::tr!("safety.no_issues").to_owned()
                         } else {
                             counts(&found)
                         }
@@ -855,10 +856,7 @@ impl CommandReview {
                 }
                 None => {
                     self.record(command, point, round, "unparsed", &[], Some(0), duration_ms);
-                    self.say(format!(
-                        "[审查] {command} → 输出格式无法识别（{seconds:.0}s）"
-                    ))
-                    .await;
+                    self.say(crate::trf!("safety.unrecognized")).await;
                     return Ok(Run {
                         verdict: Verdict::Unparsed(ran.stdout),
                         output,

@@ -3,7 +3,7 @@
 //! code whose content cannot be read before it runs. Everything else (reading,
 //! building, running project scripts, unknown tools with ordinary arguments) runs
 //! without asking; an empty list means the line may run. Code written out on the line
-//! (`python -c`, a quoted here-document) is its own reason, [`INLINE_CODE`], which
+//! (`python -c`, a quoted here-document) is its own reason, `Reason::Inline`, which
 //! `auto` lets run like a script.
 
 use super::{
@@ -16,19 +16,36 @@ const MAX_DEPTH: usize = 6;
 
 /// Why `command` needs approval when run in `dialect`; empty when it does not.
 pub fn reasons(command: &str, dialect: Dialect) -> Vec<String> {
+    let mut reasons: Vec<String> = analyze(command, dialect)
+        .into_iter()
+        .map(|reason| match reason {
+            Reason::Inline(text) | Reason::Stdin(text) | Reason::Other(text) => text,
+        })
+        .collect();
+    reasons.dedup();
+    reasons
+}
+
+// Permission decisions and here-document analysis must not depend on translated text.
+enum Reason {
+    Inline(String),
+    Stdin(String),
+    Other(String),
+}
+
+fn analyze(command: &str, dialect: Dialect) -> Vec<Reason> {
     let mut out = Vec::new();
     collect(command, dialect, 0, &mut out);
-    out.dedup();
     out
 }
 
-/// How every reason for code whose whole text is on the line starts.
-pub const INLINE_CODE: &str = "执行内联代码（";
-
 /// `command` asks only because it runs code written out on the line.
 pub fn inline_only(command: &str, dialect: Dialect) -> bool {
-    let reasons = reasons(command, dialect);
-    !reasons.is_empty() && reasons.iter().all(|reason| reason.starts_with(INLINE_CODE))
+    let reasons = analyze(command, dialect);
+    !reasons.is_empty()
+        && reasons
+            .iter()
+            .all(|reason| matches!(reason, Reason::Inline(_)))
 }
 
 const SHELLS: &[&str] = &[
@@ -71,7 +88,7 @@ fn code_on_the_line(
     words: &[Word],
     depth: usize,
     start: usize,
-    out: &mut Vec<String>,
+    out: &mut Vec<Reason>,
 ) {
     let Some(exe) = words.first() else {
         return;
@@ -101,7 +118,7 @@ fn code_on_the_line(
     let literal = !input.is_empty() && input.iter().all(|(_, literal)| *literal);
     let mut index = start;
     while index < out.len() {
-        if !input.is_empty() && out[index].starts_with("从标准输入执行代码（") {
+        if !input.is_empty() && matches!(out[index], Reason::Stdin(_)) {
             if shell && literal {
                 out.remove(index);
                 let inner = match name.as_str() {
@@ -120,53 +137,69 @@ fn code_on_the_line(
             }
             if !shell {
                 out[index] = if literal {
-                    format!("{INLINE_CODE}{name}，here-document）")
+                    Reason::Inline(crate::trf!("safety.inline_doc"))
                 } else {
-                    format!("执行含变量展开的代码（{name}）")
+                    Reason::Other(crate::trf!("safety.dynamic_code"))
                 };
             }
-        } else if out[index].starts_with(INLINE_CODE) && !shell {
+        } else if matches!(out[index], Reason::Inline(_)) && !shell {
             let flags = code_flags(&name);
             let code = words[1..]
                 .iter()
                 .position(|word| flags.contains(&word.text.as_str()))
                 .and_then(|at| words.get(at + 2));
             if code.is_some_and(|word| word.dynamic) {
-                out[index] = format!("执行含变量展开的代码（{name}）");
+                out[index] = Reason::Other(crate::trf!("safety.dynamic_code"));
             }
         }
         index += 1;
     }
 }
 
-fn collect(command: &str, dialect: Dialect, depth: usize, out: &mut Vec<String>) {
+fn collect(command: &str, dialect: Dialect, depth: usize, out: &mut Vec<Reason>) {
     if depth > MAX_DEPTH {
-        out.push("命令嵌套过深，无法分析".into());
+        out.push(Reason::Other(crate::tr!("safety.too_deep").into()));
         return;
     }
     let line = shell::parse(command, dialect);
     for reason in &line.opaque {
-        if !matches!(
-            *reason,
+        let reason = match *reason {
             "parameter expansion with operators"
-                | "PowerShell hashtable"
-                | "PowerShell input redirection"
-        ) {
-            out.push(format!("包含无法静态分析的结构（{reason}）"));
-        }
+            | "PowerShell hashtable"
+            | "PowerShell input redirection" => continue,
+            "nesting too deep" => crate::tr!("safety.nesting"),
+            "hidden or control characters" => crate::tr!("safety.hidden_chars"),
+            "carriage return inside the line" => crate::tr!("safety.carriage_return"),
+            "redirect without a target" => crate::tr!("safety.redirect_target"),
+            "unterminated here-document" => crate::tr!("safety.open_doc"),
+            "unbalanced parentheses" => crate::tr!("safety.parens"),
+            "unterminated quote" => crate::tr!("safety.quote"),
+            "background job" => crate::tr!("safety.background"),
+            "function definition" => crate::tr!("safety.function"),
+            "unterminated substitution" => crate::tr!("safety.substitution"),
+            "unbalanced braces" => crate::tr!("safety.braces"),
+            "PowerShell method call" => crate::tr!("safety.ps_method"),
+            "PowerShell call operator" => crate::tr!("safety.ps_operator"),
+            "cmd block" => crate::tr!("safety.cmd_block"),
+            other => other,
+        };
+        out.push(Reason::Other(crate::trf!("safety.opaque")));
     }
     for simple in line.commands() {
         simple_reasons(simple, dialect, depth, out);
     }
 }
 
-fn simple_reasons(simple: &Simple, dialect: Dialect, depth: usize, out: &mut Vec<String>) {
+fn simple_reasons(simple: &Simple, dialect: Dialect, depth: usize, out: &mut Vec<Reason>) {
     for redirect in &simple.redirects {
         if !redirect.op.starts_with('<')
             && !classify::discards(&redirect.target)
             && !scratch(&redirect.target)
         {
-            out.push(format!("写入文件（重定向到 {}）", redirect.target));
+            out.push(Reason::Other(crate::trf!(
+                "safety.redirect",
+                redirect.target
+            )));
         }
     }
     // An unquoted delimiter: the shell runs `$(...)` and backquotes in the body first.
@@ -176,10 +209,10 @@ fn simple_reasons(simple: &Simple, dialect: Dialect, depth: usize, out: &mut Vec
         .zip(&simple.heredoc_literal)
         .any(|(body, quoted)| !quoted && (body.contains("$(") || body.contains('`')))
     {
-        out.push("包含无法静态分析的结构（here-document 里的命令替换）".into());
+        out.push(Reason::Other(crate::tr!("safety.heredoc").into()));
     }
     let Some(words) = classify::command_words(&simple.words, dialect) else {
-        out.push("包含无法静态分析的结构（case/function/cmd if、for、call）".into());
+        out.push(Reason::Other(crate::tr!("safety.construct").into()));
         return;
     };
     let Some(first) = words.first() else {
@@ -201,15 +234,21 @@ fn simple_reasons(simple: &Simple, dialect: Dialect, depth: usize, out: &mut Vec
             name.as_str(),
             "sudo" | "doas" | "runas" | "gsudo" | "su" | "pkexec"
         ) {
-            out.push(format!("提权运行（{name}）"));
+            out.push(Reason::Other(crate::trf!("safety.elevate")));
         } else if shell::is_assignment(runner) && !classify::harmless_variable(runner, true) {
-            out.push(format!("修改影响子进程的环境变量（{}）", variable(runner)));
+            out.push(Reason::Other(crate::trf!(
+                "safety.child_env",
+                variable(runner)
+            )));
         }
     }
     if rest.is_empty() {
         for word in &argv {
             if shell::is_assignment(word) && !classify::harmless_variable(word, false) {
-                out.push(format!("修改 shell 控制变量（{}）", variable(word)));
+                out.push(Reason::Other(crate::trf!(
+                    "safety.shell_env",
+                    variable(word)
+                )));
             }
         }
         return;
@@ -261,13 +300,13 @@ fn scratch(target: &str) -> bool {
 }
 
 /// A PowerShell statement starting with a variable: a value, an assignment, or a call.
-fn dynamic_statement(words: &[Word], dialect: Dialect, depth: usize, out: &mut Vec<String>) {
+fn dynamic_statement(words: &[Word], dialect: Dialect, depth: usize, out: &mut Vec<Reason>) {
     if dialect == Dialect::PowerShell && words[0].text.starts_with('$') {
         if words.get(1).is_some_and(|w| w.text == "=") {
             if let Some(name) = words[0].text.strip_prefix("$env:")
                 && !classify::harmless_variable(name, true)
             {
-                out.push(format!("修改影响子进程的环境变量（{name}）"));
+                out.push(Reason::Other(crate::trf!("safety.named_env")));
             }
             // `$x = Remove-Item a`: the right side may be a command.
             if words.get(2).is_some_and(|w| !w.dynamic && !w.quoted) {
@@ -280,7 +319,7 @@ fn dynamic_statement(words: &[Word], dialect: Dialect, depth: usize, out: &mut V
             return;
         }
     }
-    out.push("程序名来自变量，无法预知运行什么".into());
+    out.push(Reason::Other(crate::tr!("safety.variable_program").into()));
 }
 
 fn positional<'a>(args: &[&'a str]) -> Vec<&'a str> {
@@ -526,7 +565,7 @@ fn rewrites_sources(name: &str, args: &[&str]) -> bool {
     }
 }
 
-fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Vec<String>) {
+fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Vec<Reason>) {
     let Some(exe) = words.first() else {
         return;
     };
@@ -550,10 +589,10 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                 | "xargs"
         )
     {
-        out.push(format!("参数含变量，无法确认不会写文件（{n}）"));
+        out.push(Reason::Other(crate::trf!("safety.dynamic_args")));
     }
     if DELETE.contains(&n) {
-        out.push(format!("删除文件（{n}）"));
+        out.push(Reason::Other(crate::trf!("safety.delete")));
         return;
     }
     if MODIFY.contains(&n) {
@@ -562,56 +601,60 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
             && !dynamic_args
             && pos.last().is_some_and(|dest| scratch(dest));
         if !into_scratch {
-            out.push(format!("修改文件（{n}）"));
+            out.push(Reason::Other(crate::trf!("safety.modify")));
         }
         return;
     }
     if KILL.contains(&n) {
-        out.push(format!("结束进程（{n}）"));
+        out.push(Reason::Other(crate::trf!("safety.terminate")));
         return;
     }
     if POWER.contains(&n) {
-        out.push(format!("关机或重启（{n}）"));
+        out.push(Reason::Other(crate::trf!("safety.shutdown")));
         return;
     }
     if LAUNCH.contains(&n) {
-        out.push(format!("启动外部程序或打开文件（{n}）"));
+        out.push(Reason::Other(crate::trf!("safety.launch")));
         return;
     }
     if SYSTEM.contains(&n) {
-        out.push(format!("修改系统设置或服务（{n}）"));
+        out.push(Reason::Other(crate::trf!("safety.settings")));
         return;
     }
     if CODE.contains(&n) {
-        out.push(format!("执行动态代码（{n}）"));
+        out.push(Reason::Other(crate::trf!("safety.dynamic")));
         return;
     }
     if rewrites_sources(n, &args) {
-        out.push(format!("原地改写源码（{n}）"));
+        out.push(Reason::Other(crate::trf!("safety.source_edit")));
         return;
     }
     match n {
-        "tee" if !pos.is_empty() => out.push("写入文件（tee）".into()),
+        "tee" if !pos.is_empty() => out.push(Reason::Other(crate::tr!("safety.tee").into())),
         "export" | "declare" | "typeset" | "readonly" | "local" => {
             let exported = n == "export" || has_prefix(&args, &["-x", "-gx"]);
             for arg in args.iter().filter(|a| !a.starts_with('-')) {
                 if shell::is_assignment(arg) && !classify::harmless_variable(arg, exported) {
-                    out.push(if exported {
-                        format!("修改影响子进程的环境变量（{}）", variable(arg))
+                    out.push(Reason::Other(if exported {
+                        crate::trf!("safety.child_env", variable(arg))
                     } else {
-                        format!("修改 shell 控制变量（{}）", variable(arg))
-                    });
+                        crate::trf!("safety.shell_env", variable(arg))
+                    }));
                 }
             }
         }
         "cargo" | "dotnet" | "go" | "mvn" | "gradle" | "make" | "npm" | "pnpm" | "yarn"
             if pos.first() == Some(&"clean") =>
         {
-            out.push(format!("删除构建产物（{n} clean）"));
+            out.push(Reason::Other(crate::trf!("safety.clean")));
             return;
         }
-        "dd" if has_prefix(&args, &["of="]) => out.push("写入文件（dd）".into()),
-        "attrib" if has_prefix(&args, &["+", "-"]) => out.push("修改文件属性（attrib）".into()),
+        "dd" if has_prefix(&args, &["of="]) => {
+            out.push(Reason::Other(crate::tr!("safety.dd").into()))
+        }
+        "attrib" if has_prefix(&args, &["+", "-"]) => {
+            out.push(Reason::Other(crate::tr!("safety.attrib").into()))
+        }
         "icacls" | "cacls" | "takeown"
             if n == "takeown"
                 || has_any(
@@ -626,20 +669,20 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                     ],
                 ) =>
         {
-            out.push(format!("修改文件权限（{n}）"));
+            out.push(Reason::Other(crate::trf!("safety.permissions")));
         }
         "sc" => {
             if !pos.first().is_some_and(|s| {
                 s.to_ascii_lowercase().starts_with("query") || s.eq_ignore_ascii_case("qc")
             }) {
-                out.push("修改服务或文件（sc）".into());
+                out.push(Reason::Other(crate::tr!("safety.sc").into()));
             }
         }
         "net" if !pos.first().is_some_and(|s| s.eq_ignore_ascii_case("view")) => {
-            out.push("修改网络、服务或账户设置（net）".into());
+            out.push(Reason::Other(crate::tr!("safety.net").into()));
         }
         "reg" if !pos.first().is_some_and(|s| s.eq_ignore_ascii_case("query")) => {
-            out.push("修改注册表（reg）".into());
+            out.push(Reason::Other(crate::tr!("safety.registry").into()));
         }
         "systemctl" | "service" | "launchctl" => {
             let read = pos.iter().all(|s| {
@@ -674,30 +717,32 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                     )
             });
             if !read {
-                out.push(format!("修改系统服务（{n}）"));
+                out.push(Reason::Other(crate::trf!("safety.service")));
             }
         }
-        "crontab" if !has_any(&args, &["-l"]) => out.push("修改定时任务（crontab）".into()),
+        "crontab" if !has_any(&args, &["-l"]) => {
+            out.push(Reason::Other(crate::tr!("safety.cron").into()))
+        }
         "schtasks" if has_any(&args, &["/create", "/delete", "/change", "/run", "/end"]) => {
-            out.push("修改计划任务（schtasks）".into());
+            out.push(Reason::Other(crate::tr!("safety.tasks").into()));
         }
         "netsh" | "iptables" | "ufw" | "firewall-cmd"
             if !has_any(&args, &["show", "-L", "--list", "status", "--list-all"]) =>
         {
-            out.push(format!("修改防火墙或网络设置（{n}）"));
+            out.push(Reason::Other(crate::trf!("safety.firewall")));
         }
         "defaults"
             if pos
                 .first()
                 .is_some_and(|s| matches!(*s, "write" | "delete")) =>
         {
-            out.push("修改系统偏好（defaults）".into());
+            out.push(Reason::Other(crate::tr!("safety.defaults").into()));
         }
         "sed" => {
             if has_any(&args, &["-i", "--in-place"]) || has_prefix(&args, &["-i", "--in-place="]) {
-                out.push("原地修改文件（sed -i）".into());
+                out.push(Reason::Other(crate::tr!("safety.sed").into()));
             } else if !classify::sed_prints_only(&args) {
-                out.push("sed 脚本可能写文件或执行命令".into());
+                out.push(Reason::Other(crate::tr!("safety.sed_script").into()));
             }
         }
         "awk" | "gawk" | "nawk" | "mawk" => {
@@ -709,23 +754,25 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                 .iter()
                 .any(|sign| program.contains(sign))
             {
-                out.push("awk 程序可能写文件或执行命令".into());
+                out.push(Reason::Other(crate::tr!("safety.awk_script").into()));
             }
         }
         "sort" if classify::sort_writes(&args) => {
-            out.push("写入文件或运行程序（sort -o / --compress-program）".into());
+            out.push(Reason::Other(crate::tr!("safety.sort").into()));
         }
-        "uniq" if pos.len() > 1 => out.push("写入文件（uniq 输出文件）".into()),
+        "uniq" if pos.len() > 1 => out.push(Reason::Other(crate::tr!("safety.uniq").into())),
         "tree" if classify::tree_writes(&args) => {
-            out.push("写入文件（tree -o / -H / -R）".into());
+            out.push(Reason::Other(crate::tr!("safety.tree").into()));
         }
-        "rg" if has_prefix(&args, &["--pre"]) => out.push("rg --pre 会执行外部程序".into()),
+        "rg" if has_prefix(&args, &["--pre"]) => {
+            out.push(Reason::Other(crate::tr!("safety.rg_pre").into()))
+        }
         "find" => {
             if has_any(&args, &["-delete"]) {
-                out.push("删除文件（find -delete）".into());
+                out.push(Reason::Other(crate::tr!("safety.find_delete").into()));
             }
             if has_prefix(&args, &["-fprint", "-fls"]) {
-                out.push("写入文件（find -fprint）".into());
+                out.push(Reason::Other(crate::tr!("safety.find_write").into()));
             }
             let mut index = 0;
             while index < args.len() {
@@ -761,24 +808,24 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                     &["--extract", "--create", "--append", "--delete", "--get"],
                 )
             {
-                out.push("解压或打包写文件（tar）".into());
+                out.push(Reason::Other(crate::tr!("safety.tar").into()));
             }
         }
         "unzip" if !has_any(&args, &["-l", "-t", "-v", "-Z", "-p"]) => {
-            out.push("解压写文件（unzip）".into())
+            out.push(Reason::Other(crate::tr!("safety.unzip").into()))
         }
-        "zip" => out.push("打包写文件（zip）".into()),
+        "zip" => out.push(Reason::Other(crate::tr!("safety.zip").into())),
         "7z" | "7za" | "7zr"
             if pos
                 .first()
                 .is_some_and(|s| !matches!(*s, "l" | "t" | "i" | "h")) =>
         {
-            out.push(format!("解压或打包写文件（{n}）"));
+            out.push(Reason::Other(crate::trf!("safety.archive")));
         }
         "gzip" | "gunzip" | "bzip2" | "bunzip2" | "xz" | "unxz" | "zstd" | "unzstd"
             if !has_any(&args, &["-c", "--stdout", "-l", "--list", "-t", "--test"]) =>
         {
-            out.push(format!("原地压缩或解压文件（{n}）"));
+            out.push(Reason::Other(crate::trf!("safety.compress")));
         }
         "curl" => curl_reasons(&args, out),
         "wget" => {
@@ -791,14 +838,14 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                 &args,
                 &["--post-data", "--post-file", "--method", "--body-data"],
             ) {
-                out.push("向远端发送修改请求（wget POST）".into());
+                out.push(Reason::Other(crate::tr!("safety.wget_post").into()));
             } else if !to_stdout {
-                out.push("下载文件到本地（wget）".into());
+                out.push(Reason::Other(crate::tr!("safety.wget").into()));
             }
         }
         "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" | "wget.exe" | "curl.exe" => {
             if has_any(&args, &["-outfile"]) {
-                out.push(format!("下载文件到本地（{n}）"));
+                out.push(Reason::Other(crate::trf!("safety.download")));
             }
             let method = args
                 .windows(2)
@@ -809,7 +856,7 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                 .is_some_and(|m| !matches!(m, "get" | "head" | "options"))
                 || has_any(&args, &["-body", "-infile", "-form"])
             {
-                out.push(format!("向远端发送修改请求（{n}）"));
+                out.push(Reason::Other(crate::trf!("safety.remote_write")));
             }
         }
         "git" => git_reasons(&args, out),
@@ -847,7 +894,7 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                     | "rename"
                     | "attach"
             ) {
-                out.push(format!("修改容器或镜像（{n} {sub}）"));
+                out.push(Reason::Other(crate::trf!("safety.container")));
             }
         }
         "kubectl" | "oc" => {
@@ -878,7 +925,7 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                         | "debug"
                 )
             }) {
-                out.push(format!("修改集群资源（{n} {}）", pos[0]));
+                out.push(Reason::Other(crate::trf!("safety.cluster", pos[0])));
             }
         }
         "terraform" | "tofu" | "pulumi" => {
@@ -896,7 +943,7 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                         | "workspace"
                 )
             }) {
-                out.push(format!("修改基础设施（{n} {}）", pos[0]));
+                out.push(Reason::Other(crate::trf!("safety.infra", pos[0])));
             }
         }
         "aws" => {
@@ -907,7 +954,7 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                 || matches!(op, "ls" | "help" | "wait")
                 || pos.is_empty();
             if !read {
-                out.push(format!("修改云资源（aws {}）", pos.join(" ")));
+                out.push(Reason::Other(crate::trf!("safety.aws", pos.join(" "))));
             }
         }
         "az" | "gcloud" => {
@@ -929,17 +976,19 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
                         | "upload"
                 )
             }) {
-                out.push(format!("修改云资源（{n}）"));
+                out.push(Reason::Other(crate::trf!("safety.cloud")));
             }
         }
-        "ssh" | "plink" => out.push(format!("在远程主机执行命令（{n}）")),
-        "scp" | "sftp" | "rsync" | "ftp" => out.push(format!("复制文件（{n}）")),
-        "twine" if pos.first() == Some(&"upload") => out.push("发布到远端（twine upload）".into()),
+        "ssh" | "plink" => out.push(Reason::Other(crate::trf!("safety.remote"))),
+        "scp" | "sftp" | "rsync" | "ftp" => out.push(Reason::Other(crate::trf!("safety.copy"))),
+        "twine" if pos.first() == Some(&"upload") => {
+            out.push(Reason::Other(crate::tr!("safety.twine").into()))
+        }
         "npx" | "bunx" | "uvx" | "pnpx"
             if has_any(&args, &["-y", "--yes", "-p", "--package"])
                 || matches!(n, "uvx" | "bunx") =>
         {
-            out.push(format!("下载并运行外部包（{n}）"));
+            out.push(Reason::Other(crate::trf!("safety.external_package")));
         }
         "sh" | "bash" | "zsh" | "dash" | "ksh" | "ash" | "fish" | "cmd" | "pwsh" | "powershell" => {
             nested_shell(words, n, &args, depth, out);
@@ -949,7 +998,7 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
             interpreter_reasons(n, &args, &pos, out);
         }
         "source" | "." if pos.first().is_some_and(|p| p.contains('$')) => {
-            out.push("执行未知文件（source）".into());
+            out.push(Reason::Other(crate::tr!("safety.source_unknown").into()));
         }
         _ => {}
     }
@@ -958,7 +1007,7 @@ fn argv_reasons(words: &[String], dynamic_args: bool, depth: usize, out: &mut Ve
     }
 }
 
-fn curl_reasons(args: &[&str], out: &mut Vec<String>) {
+fn curl_reasons(args: &[&str], out: &mut Vec<Reason>) {
     let mut index = 0;
     let mut remote = false;
     let mut post = false;
@@ -1012,10 +1061,10 @@ fn curl_reasons(args: &[&str], out: &mut Vec<String>) {
     let local =
         args.iter().any(|a| loopback(a)) && !args.iter().any(|a| a.contains("://") && !loopback(a));
     if remote || (post && !get && !local) {
-        out.push("向远端发送修改请求（curl）".into());
+        out.push(Reason::Other(crate::tr!("safety.curl").into()));
     }
     if writes {
-        out.push("下载文件到本地（curl -o）".into());
+        out.push(Reason::Other(crate::tr!("safety.curl_file").into()));
     }
 }
 
@@ -1032,12 +1081,12 @@ fn loopback(arg: &str) -> bool {
         })
 }
 
-fn git_reasons(args: &[&str], out: &mut Vec<String>) {
+fn git_reasons(args: &[&str], out: &mut Vec<Reason>) {
     if classify::classify_git(args) == classify::Category::Safe {
         return;
     }
     let Some((sub, rest)) = classify::git_subcommand(args) else {
-        out.push("git 参数无法分析".into());
+        out.push(Reason::Other(crate::tr!("safety.git_args").into()));
         return;
     };
     let flagged = |flags: &[&str]| {
@@ -1046,35 +1095,41 @@ fn git_reasons(args: &[&str], out: &mut Vec<String>) {
     };
     let first = rest.first().copied().unwrap_or_default();
     match sub {
-        "push" => out.push("推送到远端（git push）".into()),
-        "tag" if flagged(&["-f", "-d", "--delete"]) => out.push("删除或覆盖标签（git tag）".into()),
+        "push" => out.push(Reason::Other(crate::tr!("safety.push").into())),
+        "tag" if flagged(&["-f", "-d", "--delete"]) => {
+            out.push(Reason::Other(crate::tr!("safety.tag").into()))
+        }
         "branch"
             if flagged(&[
                 "-f", "-d", "-D", "--delete", "-m", "-M", "--move", "-c", "-C",
             ]) =>
         {
-            out.push("删除、重命名或覆盖分支（git branch）".into());
+            out.push(Reason::Other(crate::tr!("safety.branch").into()));
         }
-        "config" => out.push("修改 git 配置（git config）".into()),
+        "config" => out.push(Reason::Other(crate::tr!("safety.git_config").into())),
         "archive" | "format-patch" | "bundle"
             if flagged(&["-o"]) || rest.iter().any(|a| a.starts_with("--output")) =>
         {
-            out.push(format!("写入文件（git {sub}）"));
+            out.push(Reason::Other(crate::trf!("safety.git_write")));
         }
-        "bundle" if first == "create" => out.push("写入文件（git bundle）".into()),
+        "bundle" if first == "create" => {
+            out.push(Reason::Other(crate::tr!("safety.bundle").into()))
+        }
         "reset"
             if flagged(&["--hard", "--soft", "--mixed", "--merge", "--keep"])
                 || (rest.iter().any(|a| !a.starts_with('-')) && !rest.contains(&"--")) =>
         {
-            out.push("移动分支指针或丢弃改动（git reset）".into());
+            out.push(Reason::Other(crate::tr!("safety.reset").into()));
         }
         "checkout" | "switch" | "restore" | "clean" | "rm" | "mv" | "rebase" | "merge" | "pull"
         | "cherry-pick" | "revert" | "am" | "apply" | "filter-branch" | "filter-repo"
         | "update-ref" | "replace" | "gc" | "prune" | "repack" | "symbolic-ref"
         | "update-index" | "read-tree" => {
-            out.push(format!("修改工作区或仓库历史（git {sub}）"));
+            out.push(Reason::Other(crate::trf!("safety.history")));
         }
-        "stash" if !matches!(first, "list" | "show") => out.push("修改工作区（git stash）".into()),
+        "stash" if !matches!(first, "list" | "show") => {
+            out.push(Reason::Other(crate::tr!("safety.stash").into()))
+        }
         "remote"
             if matches!(
                 first,
@@ -1088,16 +1143,16 @@ fn git_reasons(args: &[&str], out: &mut Vec<String>) {
                     | "prune"
             ) =>
         {
-            out.push("修改远端配置（git remote）".into());
+            out.push(Reason::Other(crate::tr!("safety.git_remote").into()));
         }
         "worktree" if matches!(first, "remove" | "prune" | "move") => {
-            out.push("删除或移动工作树（git worktree）".into())
+            out.push(Reason::Other(crate::tr!("safety.worktree").into()))
         }
         "submodule" if matches!(first, "update" | "deinit" | "sync" | "set-url") => {
-            out.push("修改子模块（git submodule）".into());
+            out.push(Reason::Other(crate::tr!("safety.submodule").into()));
         }
         "reflog" if matches!(first, "expire" | "delete") => {
-            out.push("删除 reflog（git reflog）".into())
+            out.push(Reason::Other(crate::tr!("safety.reflog").into()))
         }
         "notes"
             if matches!(
@@ -1105,7 +1160,7 @@ fn git_reasons(args: &[&str], out: &mut Vec<String>) {
                 "remove" | "prune" | "edit" | "add" | "append" | "copy"
             ) =>
         {
-            out.push("修改 git notes".into());
+            out.push(Reason::Other(crate::tr!("safety.notes").into()));
         }
         // ls-remote, archive to stdout, add, commit, fetch, clone, init, tag/branch
         // creation and other subcommands only add or read.
@@ -1113,7 +1168,7 @@ fn git_reasons(args: &[&str], out: &mut Vec<String>) {
     }
 }
 
-fn gh_reasons(args: &[&str], out: &mut Vec<String>) {
+fn gh_reasons(args: &[&str], out: &mut Vec<Reason>) {
     let pos = positional(args);
     if pos.first() == Some(&"api") {
         let method = args
@@ -1122,7 +1177,7 @@ fn gh_reasons(args: &[&str], out: &mut Vec<String>) {
             .map(|w| w[1].to_ascii_uppercase());
         let fields = has_prefix(args, &["-f", "-F", "--field", "--raw-field", "--input"]);
         if method.as_deref().is_some_and(|m| m != "GET") || (fields && method.is_none()) {
-            out.push("向 GitHub 发送修改请求（gh api）".into());
+            out.push(Reason::Other(crate::tr!("safety.gh_api").into()));
         }
         return;
     }
@@ -1166,14 +1221,14 @@ fn gh_reasons(args: &[&str], out: &mut Vec<String>) {
             | "develop"
     ) || (pos.first() == Some(&"workflow") && verb == "run")
     {
-        out.push(format!("修改 GitHub 上的内容（gh {} {verb}）", pos[0]));
+        out.push(Reason::Other(crate::trf!("safety.gh", pos[0])));
     }
 }
 
-fn package_reasons(name: &str, args: &[&str], pos: &[&str], out: &mut Vec<String>) {
+fn package_reasons(name: &str, args: &[&str], pos: &[&str], out: &mut Vec<Reason>) {
     let lead = &pos[..pos.len().min(2)];
     if let Some(verb) = lead.iter().find(|v| REMOTE_VERBS.contains(v)) {
-        out.push(format!("发布或修改远端（{name} {verb}）"));
+        out.push(Reason::Other(crate::trf!("safety.publish")));
         return;
     }
     // `npm run x`, `yarn build`: project scripts run without asking.
@@ -1186,16 +1241,16 @@ fn package_reasons(name: &str, args: &[&str], pos: &[&str], out: &mut Vec<String
         })
     {
         if matches!(lead.first(), Some(&("exec" | "x"))) && has_any(args, &["-y", "--yes"]) {
-            out.push(format!("下载并运行外部包（{name} {}）", lead[0]));
+            out.push(Reason::Other(crate::trf!("safety.package_run", lead[0])));
         }
         return;
     }
     if matches!(name, "pnpm" | "yarn") && lead.first() == Some(&"dlx") {
-        out.push(format!("下载并运行外部包（{name} dlx）"));
+        out.push(Reason::Other(crate::trf!("safety.dlx")));
         return;
     }
     if name == "yarn" && pos.is_empty() && !has_any(args, &["--version", "-v", "--help", "-h"]) {
-        out.push("安装依赖（yarn）".into());
+        out.push(Reason::Other(crate::tr!("safety.yarn").into()));
         return;
     }
     // Build tools whose first word is a build step, not a package verb.
@@ -1213,21 +1268,21 @@ fn package_reasons(name: &str, args: &[&str], pos: &[&str], out: &mut Vec<String
         return;
     }
     if let Some(verb) = lead.iter().find(|v| INSTALL_VERBS.contains(v)) {
-        out.push(format!("安装、卸载或更新依赖（{name} {verb}）"));
+        out.push(Reason::Other(crate::trf!("safety.dependencies")));
     }
 }
 
-fn nested_shell(words: &[String], name: &str, args: &[&str], depth: usize, out: &mut Vec<String>) {
+fn nested_shell(words: &[String], name: &str, args: &[&str], depth: usize, out: &mut Vec<Reason>) {
     let inner_dialect = match name {
         "cmd" => Dialect::Cmd,
         "pwsh" | "powershell" => Dialect::PowerShell,
         _ => Dialect::Posix,
     };
     match safety::unwrap_shell(words) {
-        Some(Nested::Encoded) => out.push(format!("执行编码过的命令（{name} -EncodedCommand）")),
+        Some(Nested::Encoded) => out.push(Reason::Other(crate::trf!("safety.encoded"))),
         Some(Nested::Text(text)) => {
             if text.contains("$(...)") || text.trim().is_empty() {
-                out.push(format!("执行无法预知的命令文本（{name}）"));
+                out.push(Reason::Other(crate::trf!("safety.unknown_text")));
             } else {
                 collect(&text, inner_dialect, depth + 1, out);
             }
@@ -1236,18 +1291,18 @@ fn nested_shell(words: &[String], name: &str, args: &[&str], depth: usize, out: 
         None if positional(args).is_empty()
             && !has_any(args, &["--version", "-v", "--help", "/?"]) =>
         {
-            out.push(format!("从标准输入执行代码（{name}）"));
+            out.push(Reason::Stdin(crate::trf!("safety.stdin")));
         }
         None => {}
     }
 }
 
-fn python_reasons(args: &[&str], out: &mut Vec<String>) {
+fn python_reasons(args: &[&str], out: &mut Vec<Reason>) {
     let mut index = 0;
     while let Some(arg) = args.get(index) {
         match *arg {
             "-c" => {
-                out.push("执行内联代码（python -c）".into());
+                out.push(Reason::Inline(crate::tr!("safety.python_inline").into()));
                 return;
             }
             "-m" => {
@@ -1259,7 +1314,7 @@ fn python_reasons(args: &[&str], out: &mut Vec<String>) {
                 return;
             }
             "-" => {
-                out.push("从标准输入执行代码（python）".into());
+                out.push(Reason::Stdin(crate::tr!("safety.python_stdin").into()));
                 return;
             }
             a if a.starts_with('-') => index += 1,
@@ -1270,34 +1325,34 @@ fn python_reasons(args: &[&str], out: &mut Vec<String>) {
         .iter()
         .any(|a| matches!(*a, "--version" | "-V" | "--help" | "-h"))
     {
-        out.push("从标准输入执行代码（python）".into());
+        out.push(Reason::Stdin(crate::tr!("safety.python_stdin").into()));
     }
 }
 
-fn interpreter_reasons(name: &str, args: &[&str], pos: &[&str], out: &mut Vec<String>) {
+fn interpreter_reasons(name: &str, args: &[&str], pos: &[&str], out: &mut Vec<Reason>) {
     if name == "perl" && (has_prefix(args, &["-i"]) || has_any(args, &["-pi", "-ni"])) {
-        out.push("原地修改文件（perl -i）".into());
+        out.push(Reason::Other(crate::tr!("safety.perl").into()));
         return;
     }
     // AppleScript drives other applications and the system, not project code.
     if name == "osascript" && has_any(args, &["-e"]) {
-        out.push("执行 AppleScript（osascript）".into());
+        out.push(Reason::Other(crate::tr!("safety.apple").into()));
         return;
     }
     if name != "deno" && has_any(args, code_flags(name)) {
-        out.push(format!("{INLINE_CODE}{name}）"));
+        out.push(Reason::Inline(crate::trf!("safety.inline")));
         return;
     }
     if name == "deno" {
         if pos.first() == Some(&"eval") {
-            out.push("执行内联代码（deno eval）".into());
+            out.push(Reason::Inline(crate::tr!("safety.deno_eval").into()));
         } else if pos.iter().any(|p| p.contains("://")) {
-            out.push("运行网络上的脚本（deno）".into());
+            out.push(Reason::Other(crate::tr!("safety.deno_remote").into()));
         }
         return;
     }
     if pos.is_empty() && !has_any(args, &["--version", "-v", "-V", "--help", "-h"]) {
-        out.push(format!("从标准输入执行代码（{name}）"));
+        out.push(Reason::Stdin(crate::trf!("safety.stdin")));
     }
 }
 
@@ -1384,6 +1439,17 @@ mod tests {
 
     fn posix(command: &str) -> Vec<String> {
         reasons(command, Dialect::Posix)
+    }
+
+    #[test]
+    fn inline_only_distinguishes_literal_code_from_other_effects() {
+        let inline = |line| inline_only(line, Dialect::Posix);
+        assert!(inline("python -c 'print(1)'"));
+        assert!(inline("python <<'PY'\nprint(1)\nPY"));
+        assert!(!inline("python -c \"$code\""));
+        assert!(!inline("python -c 'print(1)' && rm demo"));
+        assert!(!inline("cat file.py | python"));
+        assert!(!inline("echo ok"));
     }
 
     #[test]

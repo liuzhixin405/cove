@@ -68,6 +68,21 @@ pub struct PolicyRule {
     pub scope: String,
 }
 
+fn upload_tools(allow: bool) -> &'static [&'static str] {
+    if allow {
+        &["browser_upload"]
+    } else {
+        &[
+            "browser_upload",
+            "browser",
+            "web_fetch",
+            "web_search",
+            "webfetch",
+            "network",
+        ]
+    }
+}
+
 /// Tool names an effect is checked as.
 fn tools(effect: &Effect, allow: bool) -> &'static [&'static str] {
     match effect {
@@ -75,20 +90,8 @@ fn tools(effect: &Effect, allow: bool) -> &'static [&'static str] {
         Effect::Write(_) => &["write", "edit"],
         // Allow rules only grant what they name; deny/ask rules written for the web tools
         // keep covering every browser effect.
-        Effect::Network(request) if request.starts_with("browser_upload") => {
-            if allow {
-                &["browser_upload"]
-            } else {
-                &[
-                    "browser_upload",
-                    "browser",
-                    "web_fetch",
-                    "web_search",
-                    "webfetch",
-                    "network",
-                ]
-            }
-        }
+        Effect::BrowserUpload { .. } => upload_tools(allow),
+        Effect::Network(request) if request.starts_with("browser_upload") => upload_tools(allow),
         Effect::Network(request) if request.starts_with("browser_local") => {
             if allow {
                 &["browser_local"]
@@ -127,6 +130,10 @@ fn field(effect: &Effect, name: &str) -> Option<String> {
             "path" | "file_path" | "filePath" | "file",
         ) => Some(crate::paths::display(path)),
         (Effect::Network(request), "url" | "query" | "request") => Some(request.clone()),
+        // Preserve the exact input matched by existing policies, independent of UI language.
+        (Effect::BrowserUpload { files, destination }, "url" | "query" | "request") => {
+            Some(format!("browser_upload 上传 {files} 到 {destination}"))
+        }
         (Effect::Process(process), "command" | "process") => Some(process.clone()),
         _ => None,
     }
@@ -224,14 +231,17 @@ impl PolicyRule {
         let allow = self.action() == Action::Allow;
         // Reaching loopback and sending local files need a rule that names them: a glob
         // such as `browser*` or `*` does not grant them.
-        if allow
-            && let Effect::Network(request) = effect
-            && let Some(name) = ["browser_upload", "browser_local"]
-                .into_iter()
-                .find(|name| request.starts_with(name))
-            && !self.tool_pattern().eq_ignore_ascii_case(name)
-        {
-            return false;
+        if allow {
+            let exact = match effect {
+                Effect::BrowserUpload { .. } => Some("browser_upload"),
+                Effect::Network(request) => ["browser_upload", "browser_local"]
+                    .into_iter()
+                    .find(|name| request.starts_with(name)),
+                _ => None,
+            };
+            if exact.is_some_and(|name| !self.tool_pattern().eq_ignore_ascii_case(name)) {
+                return false;
+            }
         }
         self.enabled
             && (self.scope.is_empty() || same_project(Path::new(&self.scope), project))
@@ -496,7 +506,7 @@ pub fn remember_rule(effect: &Effect, project: &Path, dialect: Dialect) -> Optio
             if let Some(group) = classify::line_group(command, dialect) {
                 rule.command_group = group.id.into();
                 rule.id = format!("allow-shell-group-{}", group.id);
-                rule.description = group.label.into();
+                rule.description = (group.label)().into();
                 return Some(rule);
             }
             if let Some((endpoint, output)) = local_completion(command, dialect) {
@@ -506,7 +516,7 @@ pub fn remember_rule(effect: &Effect, project: &Path, dialect: Dialect) -> Optio
                 rule.command_endpoint = endpoint;
                 rule.command_output = output;
                 rule.id = format!("allow-shell-local-completion-{suffix}");
-                rule.description = "local model completion request".into();
+                rule.description = crate::tr!("safety.local_rule").into();
                 return Some(rule);
             }
             if let Some(directory) = external_help_directory(command, dialect) {
@@ -515,7 +525,7 @@ pub fn remember_rule(effect: &Effect, project: &Path, dialect: Dialect) -> Optio
                 let suffix: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
                 rule.command_directory = directory;
                 rule.id = format!("allow-shell-help-directory-{suffix}");
-                rule.description = "read-only help and version queries in one directory".into();
+                rule.description = crate::tr!("safety.help_rule").into();
                 return Some(rule);
             }
             if let Some(executable) = external_executable(command, dialect, project) {
@@ -524,7 +534,7 @@ pub fn remember_rule(effect: &Effect, project: &Path, dialect: Dialect) -> Optio
                 let suffix: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
                 rule.command_executable = executable;
                 rule.id = format!("allow-shell-executable-{suffix}");
-                rule.description = "one external executable".into();
+                rule.description = crate::tr!("safety.external_rule").into();
                 return Some(rule);
             }
             let line = shell::parse(command, dialect);
@@ -576,7 +586,7 @@ pub fn remember_rule(effect: &Effect, project: &Path, dialect: Dialect) -> Optio
         Effect::Write(_) => {
             rule.tool_pattern = "write".into();
             rule.id = "allow-write".into();
-            rule.description = "file writes in this project".into();
+            rule.description = crate::tr!("safety.project_writes").into();
             Some(rule)
         }
         // Sending local files to a web page is confirmed every time.
@@ -584,19 +594,19 @@ pub fn remember_rule(effect: &Effect, project: &Path, dialect: Dialect) -> Optio
         Effect::Network(request) if request.starts_with("browser_local") => {
             rule.tool_pattern = "browser_local".into();
             rule.id = "allow-browser-local".into();
-            rule.description = "浏览器访问本机回环地址（localhost / 127.0.0.1）".into();
+            rule.description = crate::tr!("safety.browser_local").into();
             Some(rule)
         }
         Effect::Network(request) if request.starts_with("browser") => {
             rule.tool_pattern = "browser".into();
             rule.id = "allow-browser".into();
-            rule.description = "浏览器操作与公网页面访问".into();
+            rule.description = crate::tr!("safety.browser").into();
             Some(rule)
         }
         Effect::Network(_) => {
             rule.tool_pattern = "web_*".into();
             rule.id = "allow-web".into();
-            rule.description = "network access from web tools".into();
+            rule.description = crate::tr!("safety.web").into();
             Some(rule)
         }
         Effect::ReadOutside(path) => {
@@ -619,10 +629,12 @@ pub fn remember_rule(effect: &Effect, project: &Path, dialect: Dialect) -> Optio
             rule.param_match
                 .insert("path".into(), format!("{dir_key}/*"));
             rule.id = format!("allow-read-outside-{suffix}");
-            rule.description = format!("只读访问目录 {}", crate::paths::display(dir));
+            rule.description = crate::trf!("safety.read_dir", crate::paths::display(dir));
             Some(rule)
         }
-        Effect::Process(_) | Effect::Read | Effect::ReadPath(_) => None,
+        Effect::BrowserUpload { .. } | Effect::Process(_) | Effect::Read | Effect::ReadPath(_) => {
+            None
+        }
     }
 }
 
@@ -637,7 +649,7 @@ fn exact_shell_rule(rule: &mut PolicyRule, command: &str) -> Option<PolicyRule> 
     let suffix: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
     rule.command_exact = command.to_owned();
     rule.id = format!("allow-shell-exact-{suffix}");
-    rule.description = "exact shell command".into();
+    rule.description = crate::tr!("safety.exact").into();
     Some(rule.clone())
 }
 
@@ -958,8 +970,12 @@ pub fn load(path: &Path) -> Result<Vec<PolicyRule>> {
     }
     let data = std::fs::read(path)?;
     let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data);
-    serde_json::from_slice(data)
-        .map_err(|err| Error::Session(format!("invalid {}: {err}", crate::paths::display(path))))
+    serde_json::from_slice(data).map_err(|err| {
+        Error::Session(crate::trf!(
+            "safety.invalid_policy",
+            crate::paths::display(path)
+        ))
+    })
 }
 
 /// Remembered exact command lines kept in a policy file: almost all of them are
@@ -1293,6 +1309,56 @@ mod tests {
             project,
             Dialect::Posix,
         ));
+    }
+
+    #[test]
+    fn browser_upload_preserves_policy_fields_across_languages() {
+        let project = Path::new("/p");
+        let upload = Effect::BrowserUpload {
+            files: "a to b.txt".into(),
+            destination: "https://example.com".into(),
+        };
+        let mut rule = PolicyRule {
+            action: Some(Action::Deny),
+            enabled: true,
+            tool_pattern: "web_*".into(),
+            ..PolicyRule::default()
+        };
+        rule.input_equals.insert(
+            "request".into(),
+            "browser_upload 上传 a to b.txt 到 https://example.com".into(),
+        );
+        rule.param_match.insert(
+            "url".into(),
+            "browser_upload 上传 * 到 https://example.com".into(),
+        );
+        assert!(deny(
+            std::slice::from_ref(&rule),
+            &upload,
+            project,
+            Dialect::Posix
+        ));
+        rule.action = Some(Action::Allow);
+        rule.tool_pattern = "browser*".into();
+        assert_eq!(
+            allow_or_ask(
+                std::slice::from_ref(&rule),
+                &upload,
+                project,
+                Dialect::Posix
+            ),
+            RuleDecision::None
+        );
+        rule.tool_pattern = "browser_upload".into();
+        assert_eq!(
+            allow_or_ask(&[rule], &upload, project, Dialect::Posix),
+            RuleDecision::Allow
+        );
+        assert!(remember_rule(&upload, project, Dialect::Posix).is_none());
+        assert_eq!(
+            upload.describe_for_model(),
+            "Access the network: browser_upload a to b.txt to https://example.com"
+        );
     }
 
     #[test]

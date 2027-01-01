@@ -113,11 +113,8 @@ impl WithCommitGate {
             }
         };
         if over_limit {
-            self.say(&format!(
-                "[提交前审查] 本任务已达审查轮数上限（{} 轮），不再拦截提交",
-                self.max_review_rounds
-            ))
-            .await;
+            self.say(&crate::trf!("safety.commit_limit", self.max_review_rounds))
+                .await;
             return (Verdict::Passed, true);
         }
         let Ok(diff) = git(
@@ -135,29 +132,28 @@ impl WithCommitGate {
         )
         .await
         else {
-            self.say("[提交前审查] 读不到暂存的改动，已跳过").await;
-            return (Verdict::Skipped("读不到暂存的改动".into()), false);
+            self.say(crate::tr!("safety.commit_unreadable")).await;
+            return (
+                Verdict::Skipped(crate::tr!("safety.unreadable").into()),
+                false,
+            );
         };
         if !review.wanted(&diff) {
             return (Verdict::Passed, false);
         }
-        self.say(&format!("[提交前审查] 正在{}…", review.describe()))
+        self.say(&crate::trf!("safety.commit_running", review.describe()))
             .await;
         let (verdict, advisory) = review
             .review_detailed(&request, &diff, self.progress.as_deref(), cancel)
             .await;
         match &verdict {
             Verdict::Skipped(reason) => {
-                self.say(&format!("[提交前审查] 没有完成，已跳过：{reason}"))
-                    .await;
+                self.say(&crate::trf!("safety.commit_skipped")).await;
             }
             Verdict::Passed if advisory > 0 => {
-                self.say(&format!(
-                    "[提交前审查] 通过（另有 {advisory} 条低优先级建议，不阻断提交）"
-                ))
-                .await;
+                self.say(&crate::trf!("safety.commit_advisory")).await;
             }
-            Verdict::Passed => self.say("[提交前审查] 通过").await,
+            Verdict::Passed => self.say(crate::tr!("safety.commit_passed")).await,
             Verdict::Issues(_) => {
                 if let Ok(mut state) = self.review_rounds.lock() {
                     state.1 = state.1.saturating_add(1);

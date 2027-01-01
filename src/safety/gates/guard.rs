@@ -470,7 +470,7 @@ impl TurnHook for PolicyGuard {
                 self.permissions.note_refusal();
                 Some(format!(
                     "[permission] {} was refused: {reason}. Do not retry it or wrap it in a script; choose a safer approach or ask the user.",
-                    effect.describe()
+                    effect.describe_for_model()
                 ))
             }
             _ => None,

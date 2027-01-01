@@ -71,9 +71,9 @@ pub enum Change {
 impl Change {
     fn label(self) -> &'static str {
         match self {
-            Self::Removed => "删除",
-            Self::Signature => "签名变化",
-            Self::Body => "函数体变化",
+            Self::Removed => crate::tr!("safety.removed"),
+            Self::Signature => crate::tr!("safety.signature"),
+            Self::Body => crate::tr!("safety.body"),
         }
     }
 
@@ -793,7 +793,7 @@ pub async fn run(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
-    result.map_err(|err| Error::Tool(format!("改动影响计算失败：{err}")))?
+    result.map_err(|err| Error::Tool(crate::trf!("safety.impact_error")))?
 }
 
 fn function_like(kind: &str) -> bool {
@@ -842,12 +842,12 @@ impl Caller {
 
     fn tests_label(&self) -> String {
         let mut text = match &self.tests {
-            Tested::Named(file) => format!("有测试引用（{file}）"),
-            Tested::Package => "仅同包有测试".into(),
-            Tested::None => "没有测试引用".into(),
+            Tested::Named(file) => crate::trf!("safety.test_ref"),
+            Tested::Package => crate::tr!("safety.package_tests").into(),
+            Tested::None => crate::tr!("safety.no_tests").into(),
         };
         if self.changed {
-            text.push_str("；本次也改了");
+            text.push_str(crate::tr!("safety.also_changed"));
         }
         text
     }
@@ -871,29 +871,29 @@ impl Impact {
         let skipped = &self.skipped;
         let mut notes = Vec::new();
         if skipped.callers_cut > 0 {
-            notes.push(format!("另有 {} 处使用未列出", skipped.callers_cut));
+            notes.push(crate::trf!("safety.callers_cut", skipped.callers_cut));
         }
         if skipped.symbols_cut > 0 {
-            notes.push(format!("另有 {} 个改动符号未查", skipped.symbols_cut));
+            notes.push(crate::trf!("safety.symbols_cut", skipped.symbols_cut));
         }
         if skipped.generic > 0 {
-            notes.push(format!("{} 个名字太通用未查", skipped.generic));
+            notes.push(crate::trf!("safety.generic", skipped.generic));
         }
         if skipped.unsupported > 0 {
-            notes.push(format!(
-                "{} 个改动文件的语言不支持（只认 {}）",
+            notes.push(crate::trf!(
+                "safety.unsupported",
                 skipped.unsupported,
                 repomap::LANGUAGES.split(" (").next().unwrap_or_default()
             ));
         }
         if skipped.shell {
-            notes.push("shell 改动的文件未计入".into());
+            notes.push(crate::tr!("safety.shell_changes").into());
         }
         if skipped.timed_out {
-            notes.push("时间用完，只查了一部分".into());
+            notes.push(crate::tr!("safety.timed_out_partial").into());
         }
         if skipped.scan_limit {
-            notes.push("源文件太多，只扫描了一部分".into());
+            notes.push(crate::tr!("safety.too_many_files").into());
         }
         notes
     }
@@ -902,13 +902,10 @@ impl Impact {
     pub fn render(&self, max_lines: usize) -> String {
         let mut lines = Vec::new();
         let header = if self.callers.is_empty() {
-            format!(
-                "[影响] 改了 {} 个符号，其他文件里没有找到使用（按名字匹配，可能漏报）",
-                self.symbols.len()
-            )
+            crate::trf!("safety.no_callers", self.symbols.len())
         } else {
-            format!(
-                "[影响] 改了 {} 个符号，其他文件里有 {} 处使用（按名字匹配，可能有误报或漏报）",
+            crate::trf!(
+                "safety.callers",
                 self.symbols.len(),
                 self.callers.len() + self.skipped.callers_cut
             )
@@ -939,7 +936,10 @@ impl Impact {
                 symbol.title()
             );
             if !symbol.tests.is_empty() {
-                head.push_str(&format!("（测试直接引用：{}）", symbol.tests.join("、")));
+                head.push_str(&crate::trf!(
+                    "safety.direct_tests",
+                    symbol.tests.join(crate::tr!("safety.comma"))
+                ));
             }
             body.push(head);
             let rows: Vec<(String, String, String)> = callers
@@ -974,13 +974,10 @@ impl Impact {
         lines.extend(body);
         let mut notes = notes;
         if hidden > 0 {
-            notes.insert(
-                0,
-                format!("另有 {hidden} 处使用未显示（/changes impact 查看）"),
-            );
+            notes.insert(0, crate::trf!("safety.hidden"));
         }
         if !notes.is_empty() {
-            lines.push(format!("  {}", notes.join("；")));
+            lines.push(format!("  {}", notes.join(crate::tr!("safety.semicolon"))));
         }
         lines
             .iter()
@@ -1103,8 +1100,8 @@ pub struct ImpactRecord {
 impl ImpactRecord {
     /// `影响：改了 3 个符号，其他文件 7 处使用，2 处没有测试引用（已交给模型核对）`.
     pub fn summary(&self) -> String {
-        let mut text = format!(
-            "影响：改了 {} 个符号（删除 {}、签名变化 {}、函数体变化 {}），其他文件 {} 处使用，{} 处没有测试引用",
+        let mut text = crate::trf!(
+            "safety.impact_summary",
             self.symbols,
             self.removed,
             self.signature,
@@ -1113,10 +1110,10 @@ impl ImpactRecord {
             self.untested.len()
         );
         if self.partial {
-            text.push_str("，只查了一部分");
+            text.push_str(crate::tr!("safety.partial"));
         }
         if self.handed_back {
-            text.push_str("（已交给模型核对）");
+            text.push_str(crate::tr!("safety.handed_back"));
         }
         text
     }
@@ -1132,7 +1129,7 @@ pub async fn git_changes(
     use crate::workflows::changes::git;
     let range = range.trim();
     if range.is_empty() || range.starts_with('-') || range.contains(char::is_whitespace) {
-        return Err(Error::Tool(format!("无效的 git 区间：{range}")));
+        return Err(Error::Tool(crate::trf!("safety.git_range")));
     }
     let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).trim().to_owned();
     let commit = |rev: String| async move {
@@ -1148,14 +1145,14 @@ pub async fn git_changes(
         )
         .await
         .map(text)
-        .map_err(|_| Error::Tool(format!("找不到提交：{rev}")))
+        .map_err(|_| Error::Tool(crate::trf!("safety.not_found")))
     };
     let (base, tip) = if let Some((a, b)) = range.split_once("...") {
         let (a, b) = (commit(or_head(a)).await?, commit(or_head(b)).await?);
         let base = git(root, &["merge-base", &a, &b], cancel)
             .await
             .map(text)
-            .map_err(|_| Error::Tool(format!("{range} 没有共同祖先")))?;
+            .map_err(|_| Error::Tool(crate::trf!("safety.no_ancestor")))?;
         (base, b)
     } else if let Some((a, b)) = range.split_once("..") {
         (commit(or_head(a)).await?, commit(or_head(b)).await?)
@@ -1163,7 +1160,7 @@ pub async fn git_changes(
         let tip = commit(range.to_owned()).await?;
         let base = commit(format!("{tip}^"))
             .await
-            .map_err(|_| Error::Tool(format!("{range} 是第一个提交，没有可比较的父提交")))?;
+            .map_err(|_| Error::Tool(crate::trf!("safety.first_commit")))?;
         (base, tip)
     };
     // Paths in git output are relative to the repository top; the workspace may be a

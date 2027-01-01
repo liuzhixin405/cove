@@ -233,12 +233,12 @@ impl Workflow {
                 )
             }
         };
-        let question = format!(
-            "\n[待批准的计划]\n{}\n{}{}{}批准并退出计划模式？输入反馈可让它修改 [y/N, or type feedback] ",
+        let question = crate::trf!(
+            "safety.plan_prompt",
             args.summary.trim(),
-            list("文件", &args.files),
-            list("决策", &args.decisions),
-            list("检查", &args.checks)
+            list(crate::tr!("safety.files"), &args.files),
+            list(crate::tr!("safety.decisions"), &args.decisions),
+            list(crate::tr!("safety.checks"), &args.checks)
         );
         // A plan the model chose to make waits for the user only while someone is
         // there: unattended (auto/bypass), nobody answering approves it. A workflow's
@@ -247,7 +247,7 @@ impl Workflow {
             input
                 .ask_or_fallback(
                     crate::domain::Prompt::line(question),
-                    "按批准处理，退出计划模式继续".into(),
+                    crate::tr!("safety.approve_plan").into(),
                     cancel,
                 )
                 .await?

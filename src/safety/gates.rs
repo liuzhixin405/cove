@@ -207,19 +207,29 @@ pub struct CheckRecord {
 impl CheckRecord {
     pub(crate) fn safe_command(&self) -> &str {
         if crate::safety::secrets::contains_secret(&self.command) {
-            "（含敏感信息的命令已隐藏）"
+            crate::tr!("safety.redacted")
         } else {
             &self.command
         }
     }
 
-    pub(crate) fn failure_status(&self) -> Option<&'static str> {
-        match self.status.as_str() {
-            "failed" => Some("失败"),
-            "timed_out" => Some("超时"),
-            "stalled" => Some("卡住"),
-            _ => None,
-        }
+    pub(crate) fn failed(&self) -> bool {
+        matches!(self.status.as_str(), "failed" | "timed_out" | "stalled")
+    }
+}
+
+pub(crate) fn check_status(status: &str) -> &str {
+    match status {
+        "passed" => crate::tr!("safety.passed"),
+        "failed" => crate::tr!("safety.failed"),
+        "timed_out" => crate::tr!("safety.timed_out"),
+        "stalled" => crate::tr!("safety.stall_status"),
+        "not_run" => crate::tr!("safety.review_not_run"),
+        "reused" => crate::tr!("safety.reused"),
+        "cancelled" => crate::tr!("safety.cancelled"),
+        "preexisting" => crate::tr!("safety.preexisting_status"),
+        "invalidated" => crate::tr!("safety.invalidated"),
+        other => other,
     }
 }
 

@@ -1206,26 +1206,22 @@ fn recheck_notice(analysis: &Analysis) -> String {
         .iter()
         .filter(|(citation, _)| !citation.bound)
         .filter_map(|(citation, verdict)| match verdict {
-            Verdict::Missing => Some(format!("{}（文件不存在）", citation.label())),
+            Verdict::Missing => Some(crate::trf!("safety.missing_file", citation.label())),
             Verdict::OutOfRange { lines } => {
-                Some(format!("{}（文件共 {lines} 行）", citation.label()))
+                Some(crate::trf!("safety.file_length", citation.label()))
             }
-            Verdict::Elided { .. } => Some(format!("{}（路径被省略，无法定位）", citation.label())),
+            Verdict::Elided { .. } => Some(crate::trf!("safety.elided", citation.label())),
             Verdict::Expanded { file, inner } => match **inner {
-                Verdict::OutOfRange { lines } => Some(format!(
-                    "{}（即 {file}，文件共 {lines} 行）",
-                    citation.label()
-                )),
+                Verdict::OutOfRange { lines } => {
+                    Some(crate::trf!("safety.expanded", citation.label()))
+                }
                 _ => None,
             },
             _ => None,
         })
         .take(3)
         .collect();
-    format!(
-        "[引用核实] 回复中引用的文件或行号有误：{}；正在核实修正",
-        items.join("、")
-    )
+    crate::trf!("safety.recheck", items.join(crate::tr!("safety.comma")))
 }
 
 /// The user-facing notice for line offsets and elided paths that check out (no model call
@@ -1235,18 +1231,14 @@ pub fn offset_notice(analysis: &Analysis) -> Option<String> {
         .results
         .iter()
         .filter_map(|(citation, verdict)| match verdict {
-            Verdict::Offset { line, .. } => Some(format!(
-                "[引用核实] {} → 实际在第 {line} 行",
-                citation.label()
-            )),
+            Verdict::Offset { line, .. } => Some(crate::trf!("safety.offset", citation.label())),
             Verdict::Expanded { file, inner } => match **inner {
-                Verdict::Offset { line, .. } => Some(format!(
-                    "[引用核实] {} 指 {file}，实际在第 {line} 行",
-                    citation.label()
-                )),
+                Verdict::Offset { line, .. } => {
+                    Some(crate::trf!("safety.expanded_offset", citation.label()))
+                }
                 Verdict::OutOfRange { .. } => None,
-                _ => Some(format!(
-                    "[引用核实] {} 指 {}",
+                _ => Some(crate::trf!(
+                    "safety.expanded_label",
                     citation.label(),
                     at_lines(file, citation)
                 )),
@@ -1265,26 +1257,26 @@ pub fn failure_notice(analysis: &Analysis) -> String {
         .iter()
         .filter_map(|(citation, verdict)| {
             let label = citation.label();
-            let elided_note = |file: &str, what: String| format!("{label}（即 {file}，{what}）");
+            let elided_note = |file: &str, what: String| crate::trf!("safety.resolved");
             match verdict {
-                Verdict::Missing => Some(format!("{label}（文件不存在）")),
-                Verdict::OutOfRange { lines } => Some(format!("{label}（文件只有 {lines} 行）")),
-                Verdict::Mismatch { anchor } => Some(format!(
-                    "{label}（文件里没有 `{}`）",
+                Verdict::Missing => Some(crate::trf!("safety.missing_label")),
+                Verdict::OutOfRange { lines } => Some(crate::trf!("safety.out_of_range")),
+                Verdict::Mismatch { anchor } => Some(crate::trf!(
+                    "safety.absent",
                     crate::text::clip_chars(anchor, 60)
                 )),
-                Verdict::Offset { line, .. } => Some(format!("{label}（实际在第 {line} 行）")),
-                Verdict::Elided { .. } => Some(format!("{label}（路径被省略，无法定位）")),
+                Verdict::Offset { line, .. } => Some(crate::trf!("safety.offset_label")),
+                Verdict::Elided { .. } => Some(crate::trf!("safety.elided_label")),
                 Verdict::Expanded { file, inner } => match &**inner {
                     Verdict::OutOfRange { lines } => {
-                        Some(elided_note(file, format!("文件只有 {lines} 行")))
+                        Some(elided_note(file, crate::trf!("safety.file_only")))
                     }
                     Verdict::Mismatch { anchor } => Some(elided_note(
                         file,
-                        format!("文件里没有 `{}`", crate::text::clip_chars(anchor, 60)),
+                        crate::trf!("safety.not_in_file", crate::text::clip_chars(anchor, 60)),
                     )),
                     Verdict::Offset { line, .. } => {
-                        Some(elided_note(file, format!("实际在第 {line} 行")))
+                        Some(elided_note(file, crate::trf!("safety.actual_line")))
                     }
                     _ => None,
                 },
@@ -1298,12 +1290,18 @@ pub fn failure_notice(analysis: &Analysis) -> String {
             .iter()
             .map(|name| format!("`{}`", crate::text::clip_chars(name, 60)))
             .collect();
-        items.push(format!("{}（仓库里搜不到）", names.join("、")));
+        items.push(crate::trf!(
+            "safety.not_in_repo",
+            names.join(crate::tr!("safety.comma"))
+        ));
     }
     if analysis.unread {
-        items.push("回答讲了仓库代码，但本轮没有读过代码".into());
+        items.push(crate::tr!("safety.unread").into());
     }
-    format!("[引用核实] 以下引用没能核实：{}", items.join("；"))
+    crate::trf!(
+        "safety.unverified",
+        items.join(crate::tr!("safety.semicolon"))
+    )
 }
 
 // ---------------------------------------------------------------- the gate
@@ -1329,21 +1327,23 @@ fn is_zero(n: &usize) -> bool {
 impl CitationStats {
     /// One line for `/status acceptance`.
     pub fn summary(&self) -> String {
-        let mut out = format!(
-            "引用：{} 条，{} 条核实，{} 条行号偏移",
-            self.checked, self.passed, self.offset
+        let mut out = crate::trf!(
+            "safety.citation_summary",
+            self.checked,
+            self.passed,
+            self.offset
         );
         if self.failed > 0 {
-            out.push_str(&format!("，{} 条没能核实", self.failed));
+            out.push_str(&crate::trf!("safety.unverified_count", self.failed));
         }
         if self.missing_symbols > 0 {
-            out.push_str(&format!("，{} 个符号仓库里搜不到", self.missing_symbols));
+            out.push_str(&crate::trf!("safety.missing_symbols", self.missing_symbols));
         }
         if self.unread {
-            out.push_str("，没读代码就作答");
+            out.push_str(crate::tr!("safety.unread_note"));
         }
         if self.nudged {
-            out.push_str("（已催模型更正一次）");
+            out.push_str(crate::tr!("safety.corrected"));
         }
         out
     }

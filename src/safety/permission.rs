@@ -85,6 +85,10 @@ pub enum Effect {
     Shell(String),
     /// Outbound request whose URL or query leaves this machine.
     Network(String),
+    BrowserUpload {
+        files: String,
+        destination: String,
+    },
     /// A user-configured extension process (MCP server, hook); also needs --trust-extensions.
     Process(String),
 }
@@ -92,15 +96,34 @@ pub enum Effect {
 impl Effect {
     pub fn describe(&self) -> String {
         match self {
-            Effect::ReadPath(path) => format!("读取 {}", crate::paths::display(path)),
+            Effect::ReadPath(path) => crate::trf!("safety.read_path", crate::paths::display(path)),
             Effect::ReadOutside(path) => {
-                format!("读取工作区外路径 {}", crate::paths::display(path))
+                crate::trf!("safety.read_outside", crate::paths::display(path))
             }
-            Effect::Write(path) => format!("写入 {}", crate::paths::display(path)),
-            Effect::Shell(command) => format!("运行 shell 命令（无沙箱）：{command}"),
-            Effect::Network(request) => format!("访问网络：{request}"),
-            Effect::Process(process) => format!("运行扩展进程（无沙箱）：{process}"),
-            Effect::Read => "读取".into(),
+            Effect::Write(path) => crate::trf!("safety.write_path", crate::paths::display(path)),
+            Effect::Shell(command) => crate::trf!("safety.run_shell"),
+            Effect::Network(request) => crate::trf!("safety.network"),
+            Effect::BrowserUpload { files, destination } => crate::trf!("safety.browser_upload"),
+            Effect::Process(process) => crate::trf!("safety.extension"),
+            Effect::Read => crate::tr!("safety.read").into(),
+        }
+    }
+
+    pub fn describe_for_model(&self) -> String {
+        match self {
+            Effect::ReadPath(path) => format!("Read {}", crate::paths::display(path)),
+            Effect::ReadOutside(path) => format!(
+                "Read outside the workspace: {}",
+                crate::paths::display(path)
+            ),
+            Effect::Write(path) => format!("Write {}", crate::paths::display(path)),
+            Effect::Shell(command) => format!("Run shell command (unsandboxed): {command}"),
+            Effect::Network(request) => format!("Access the network: {request}"),
+            Effect::BrowserUpload { files, destination } => {
+                format!("Access the network: browser_upload {files} to {destination}")
+            }
+            Effect::Process(process) => format!("Run extension process (unsandboxed): {process}"),
+            Effect::Read => "Read".into(),
         }
     }
 }
@@ -309,7 +332,7 @@ fn runs_written(command: &str, dialect: Dialect) -> bool {
 
 /// Added to a refusal without a terminal: after it, scripts the task wrote and inline
 /// code ask too.
-pub const SCRIPT_HINT: &str = "本任务里已有操作被拒绝，运行本任务新建或修改的脚本、python -c 这类内联代码同样需要批准，不要用脚本绕过，也不要用内联代码绕过";
+pub const SCRIPT_HINT: &str = "An operation was already denied in this task. Running scripts created or modified in this task or inline code such as python -c also requires approval. Do not use scripts or inline code to bypass the denial.";
 
 /// Why a call the mode would allow asks: `refused` (something this task was refused)
 /// and, in `default`, it runs a script the task's file tools wrote.
@@ -447,7 +470,7 @@ impl Permissions {
     /// A refusal without a terminal, with what it means for the rest of the task.
     fn refuse_unattended(&self, reason: String) -> Error {
         self.note_refusal();
-        Error::Unattended(format!("{reason}；{SCRIPT_HINT}"))
+        Error::Unattended(format!("{reason}; {SCRIPT_HINT}"))
     }
 
     /// Loads `policies.json`; "remember for this project" appends to it.
@@ -614,61 +637,63 @@ impl Permissions {
 
     async fn ask(&self, effect: Effect, cancel: CancellationToken) -> Result<()> {
         let description = effect.describe();
+        let model_description = effect.describe_for_model();
         // The heading, what would happen and the warnings are shown above the
         // `是否允许？` line the answer is typed on.
-        let mut head = "需要批准".to_owned();
+        let mut head = crate::tr!("safety.approval").to_owned();
         let mut warnings = String::new();
         if let Effect::Shell(command) = &effect {
             let reasons = risk::reasons(command, dialect_of(&effect));
             if script_after_refusal(self.mode(), &effect, self.refused(), dialect_of(&effect)) {
                 let why = if risk::inline_only(command, dialect_of(&effect)) {
-                    reasons.join("；")
+                    reasons.join(crate::tr!("safety.semicolon"))
                 } else {
-                    "运行本任务新建或修改的脚本".to_owned()
+                    crate::tr!("safety.task_script").to_owned()
                 };
-                head.push_str(&format!(" · 原因：{why}（本任务里已有操作被拒绝）"));
+                head.push_str(&crate::trf!("safety.refused_reason"));
             } else if reasons.is_empty() {
                 let category = classify::classify(command, dialect_of(&effect));
-                head.push_str(&format!(" · 命令类型：{}", category.label()));
+                head.push_str(&crate::trf!("safety.command_type", category.label()));
             } else {
-                head.push_str(&format!(" · 原因：{}", reasons.join("；")));
+                head.push_str(&crate::trf!(
+                    "safety.reason",
+                    reasons.join(crate::tr!("safety.semicolon"))
+                ));
             }
-            for warning in safety::risky(command) {
-                warnings.push_str(&format!("\n警告：{warning}"));
+            for warning in safety::warnings(command, false) {
+                warnings.push_str(&crate::trf!("safety.warning"));
             }
         }
         let Some(input) = &self.input else {
-            return Err(self.refuse_unattended(description));
+            return Err(self.refuse_unattended(model_description));
         };
         // Choices in the manner of Claude Code and Codex: once, this session, always in
         // this project (naming what the rule will cover), or no with a reason.
         let rule = policy::remember_rule(&effect, &self.project, dialect_of(&effect));
         let lasting = self.store.is_some();
-        let mut options = vec!["1. 允许这一次 (y)".to_owned()];
-        let mut option_items = vec![("1".to_owned(), "允许这一次 (y)".into())];
+        let mut options = vec![crate::tr!("safety.once_num").to_owned()];
+        let mut option_items = vec![("1".to_owned(), crate::tr!("safety.once").into())];
         let mut option_kinds = vec![crate::domain::ApprovalOptionKind::AllowOnce];
         let mut keys = vec!["y"];
         let mut single_keys = vec!['y'];
         if let Some(rule) = &rule {
             let covers = scope_label(rule);
-            options.push(format!("2. 本次会话不再询问 (s) - {covers}"));
-            option_items.push(("2".into(), format!("本次会话不再询问 (s) - {covers}")));
+            options.push(crate::trf!("safety.session_num"));
+            option_items.push(("2".into(), crate::trf!("safety.session")));
             option_kinds.push(crate::domain::ApprovalOptionKind::AllowSession);
             keys.push("s");
             single_keys.push('s');
             if lasting {
-                options.push(format!("3. 本项目以后都不再询问 (a) - {covers}"));
-                option_items.push(("3".into(), format!("本项目以后都不再询问 (a) - {covers}")));
+                options.push(crate::trf!("safety.project_num"));
+                option_items.push(("3".into(), crate::trf!("safety.project")));
                 option_kinds.push(crate::domain::ApprovalOptionKind::AllowProject);
                 keys.push("a");
                 single_keys.push('a');
             }
         }
         let deny_num = options.len() + 1;
-        options.push(format!(
-            "{deny_num}. 拒绝 (n) - 或直接输入理由，告诉模型该怎么做"
-        ));
-        option_items.push((deny_num.to_string(), "拒绝 (n)".into()));
+        options.push(crate::trf!("safety.deny_num"));
+        option_items.push((deny_num.to_string(), crate::tr!("safety.deny").into()));
         option_kinds.push(crate::domain::ApprovalOptionKind::Reject);
         keys.push("N");
         // A long inline script is folded; `v` shows it whole and asks again.
@@ -687,26 +712,26 @@ impl Permissions {
                 active_keys.push('v');
             }
             let mut prompt = crate::domain::Prompt::approval(
-                format!(
-                    "{head}\n{shown}{warnings}\n{}\n{unclear_note}是否允许？[{}] ",
-                    options.join("\n"),
-                    keys.join("/")
-                ),
+                crate::trf!("safety.approval_prompt", options.join("\n"), keys.join("/")),
                 active_keys,
                 option_items.clone(),
             );
             prompt.option_kinds = option_kinds.clone();
             prompt.asked_again = std::mem::replace(&mut asked_again, true);
             let answer = input
-                .ask_or_fallback(prompt, "按拒绝处理".into(), cancel.clone())
+                .ask_or_fallback(
+                    prompt,
+                    crate::tr!("safety.deny_fallback").into(),
+                    cancel.clone(),
+                )
                 .await
-                .map_err(|err| match unattended(err, &description) {
+                .map_err(|err| match unattended(err, &model_description) {
                     Error::Unattended(reason) => self.refuse_unattended(reason),
                     other => other,
                 })?;
             let Some(answer) = answer else {
                 self.note_refusal();
-                return Err(crate::safety::unattended::denied(&description));
+                return Err(crate::safety::unattended::denied(&model_description));
             };
             if !full && answer.trim().eq_ignore_ascii_case("v") {
                 full = true;
@@ -746,11 +771,13 @@ impl Permissions {
             }
             Reply::No(Some(reason)) => {
                 self.note_refusal();
-                Err(Error::Denied(format!("{description}；用户回复：{reason}")))
+                Err(Error::Denied(format!(
+                    "{model_description}; user reply: {reason}"
+                )))
             }
             _ => {
                 self.note_refusal();
-                Err(Error::Denied(description))
+                Err(Error::Denied(model_description))
             }
         }
     }
@@ -765,7 +792,7 @@ fn fold(description: &str) -> Option<String> {
         return None;
     }
     let mut out: Vec<&str> = description.lines().take(KEEP).collect();
-    let note = format!("…（共 {total} 行，已折叠；输入 v 查看完整内容）");
+    let note = crate::trf!("safety.folded");
     out.push(&note);
     Some(out.join("\n"))
 }
@@ -776,29 +803,27 @@ fn scope_label(rule: &PolicyRule) -> String {
         return rule.description.clone();
     }
     if !rule.command_endpoint.is_empty() {
-        format!(
-            "本地模型接口 {}（结果只写入 {}）",
-            rule.command_endpoint, rule.command_output
+        crate::trf!(
+            "safety.local_endpoint",
+            rule.command_endpoint,
+            rule.command_output
         )
     } else if !rule.command_directory.is_empty() {
-        format!(
-            "目录 {} 下程序的只读 --help/--version 查询",
-            rule.command_directory
-        )
+        crate::trf!("safety.help_queries", rule.command_directory)
     } else if !rule.command_executable.is_empty() {
-        format!("程序 {} 的后续调用（参数可变）", rule.command_executable)
+        crate::trf!("safety.executable", rule.command_executable)
     } else if !rule.command_exact.is_empty() {
-        "完全相同的这条 Shell 命令".into()
+        crate::tr!("safety.exact").into()
     } else if rule.command_group == "git" {
-        "git 常规操作（push、pull、merge 等；--force、reset、clean 仍会询问）".into()
+        crate::tr!("safety.git_scope").into()
     } else if !rule.command_group.is_empty() {
-        format!("{} 的常规命令（build、test 等）", rule.command_group)
+        crate::trf!("safety.group", rule.command_group)
     } else if !rule.command_prefix.is_empty() {
-        format!("以 `{}` 开头的命令", rule.command_prefix)
+        crate::trf!("safety.prefix", rule.command_prefix)
     } else if rule.tool_pattern == "write" {
-        "本项目内的文件修改".into()
+        crate::tr!("safety.project_writes").into()
     } else if rule.tool_pattern.starts_with("web") {
-        "网页工具的网络访问".into()
+        crate::tr!("safety.web").into()
     } else {
         rule.description.clone()
     }
@@ -874,10 +899,7 @@ fn unclear(answer: &str, options: usize) -> bool {
 /// The start of the answer line of an approval asked again after an unclear answer
 /// (it stays one line: the console shows the last line as the prompt).
 fn unclear_note_for(answer: &str) -> String {
-    format!(
-        "没看懂「{}」：y 允许、n 拒绝，或输入拒绝的理由。",
-        crate::text::visible_row(answer.trim())
-    )
+    crate::trf!("safety.unclear", crate::text::visible_row(answer.trim()))
 }
 
 /// An input channel that cannot ask (stdin is no terminal) means nobody can approve.
@@ -889,7 +911,7 @@ fn unattended(err: Error, description: &str) -> Error {
 }
 
 fn poisoned() -> Error {
-    Error::Session("permission state lock poisoned".into())
+    Error::Session(crate::tr!("safety.lock").into())
 }
 
 pub fn decide(
@@ -970,10 +992,14 @@ async fn authorize_with(
     }
     match decision {
         Decision::Allow => Ok(None),
-        Decision::Deny(reason) if deny_as_denied => {
-            Err(Error::Denied(format!("{}: {reason}", effect.describe())))
-        }
-        Decision::Deny(reason) => Err(Error::Approval(format!("{}: {reason}", effect.describe()))),
+        Decision::Deny(reason) if deny_as_denied => Err(Error::Denied(format!(
+            "{}: {reason}",
+            effect.describe_for_model()
+        ))),
+        Decision::Deny(reason) => Err(Error::Approval(format!(
+            "{}: {reason}",
+            effect.describe_for_model()
+        ))),
         Decision::Ask => Ok(Some(effect)),
     }
 }
@@ -1121,7 +1147,7 @@ impl Authorizer for WorktreeAuthorizer {
     fn authorize(&self, effect: Effect, cancel: CancellationToken) -> BoxFuture<'_, Result<()>> {
         if self.is_denied(&effect) {
             self.inner.note_policy_refusal();
-            let desc = effect.describe();
+            let desc = effect.describe_for_model();
             return Box::pin(async move {
                 if cancel.is_cancelled() {
                     return Err(Error::Cancelled);
@@ -1204,7 +1230,7 @@ impl Authorizer for ReadonlyAuthorizer {
             if denied {
                 return Err(Error::Denied(format!(
                     "{}: denied by policy rule",
-                    effect.describe()
+                    effect.describe_for_model()
                 )));
             }
             LocalAuthorizer {
@@ -1258,22 +1284,23 @@ impl Authorizer for LocalAuthorizer {
                 return Ok(());
             };
             let description = effect.describe();
+            let model_description = effect.describe_for_model();
             // Concurrent read-only calls (web tools) must not interleave prompts.
             static PROMPT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
             let _turn = PROMPT.lock().await;
             let Some(input) = &self.input else {
-                return Err(Error::Unattended(description));
+                return Err(Error::Unattended(model_description));
             };
             // Set after an answer that reads like a typo; it leads the answer line asked again.
             let mut unclear_note = String::new();
             let mut asked_again = false;
             let answer = loop {
                 let mut prompt = crate::domain::Prompt::approval(
-                    format!("需要批准\n{description}\n{unclear_note}是否允许？[y/N] "),
+                    crate::trf!("safety.local_prompt"),
                     vec!['y'],
                     vec![
-                        ("1".into(), "允许这一次 (y)".into()),
-                        ("2".into(), "拒绝 (n)".into()),
+                        ("1".into(), crate::tr!("safety.once").into()),
+                        ("2".into(), crate::tr!("safety.deny").into()),
                     ],
                 );
                 prompt.option_kinds = vec![
@@ -1282,11 +1309,15 @@ impl Authorizer for LocalAuthorizer {
                 ];
                 prompt.asked_again = std::mem::replace(&mut asked_again, true);
                 let answer = input
-                    .ask_or_fallback(prompt, "按拒绝处理".into(), cancel.clone())
+                    .ask_or_fallback(
+                        prompt,
+                        crate::tr!("safety.deny_fallback").into(),
+                        cancel.clone(),
+                    )
                     .await
-                    .map_err(|err| unattended(err, &description))?;
+                    .map_err(|err| unattended(err, &model_description))?;
                 let Some(answer) = answer else {
-                    return Err(crate::safety::unattended::denied(&description));
+                    return Err(crate::safety::unattended::denied(&model_description));
                 };
                 if unclear(&answer, 2) {
                     unclear_note = unclear_note_for(&answer);
@@ -1301,10 +1332,10 @@ impl Authorizer for LocalAuthorizer {
             };
             match reply(answer) {
                 Reply::Yes => Ok(()),
-                Reply::No(Some(reason)) => {
-                    Err(Error::Denied(format!("{description}；用户回复：{reason}")))
-                }
-                _ => Err(Error::Denied(description)),
+                Reply::No(Some(reason)) => Err(Error::Denied(format!(
+                    "{model_description}; user reply: {reason}"
+                ))),
+                _ => Err(Error::Denied(model_description)),
             }
         })
     }
@@ -1462,6 +1493,28 @@ mod tests {
             let answer = self.0.lock().unwrap().remove(0);
             Box::pin(async move { Ok(answer) })
         }
+    }
+
+    #[tokio::test]
+    async fn approval_localizes_warnings_but_not_the_model_denial() {
+        let input = Arc::new(Answers(
+            std::sync::Mutex::new(vec!["拒绝：先备份".into()]),
+            std::sync::Mutex::default(),
+        ));
+        let permissions = Permissions::new(
+            Mode::Default,
+            std::env::temp_dir(),
+            Vec::new(),
+            Some(input.clone()),
+        );
+        let command = "git push --force origin main";
+        let result = permissions
+            .authorize(Effect::Shell(command.into()), CancellationToken::new())
+            .await;
+        assert!(matches!(result, Err(Error::Denied(reason))
+            if reason == format!("Run shell command (unsandboxed): {command}; user reply: 先备份")));
+        let prompts = input.1.lock().unwrap();
+        assert!(prompts[0].contains("\n⚠ 警告：git push --force 会改写远端历史"));
     }
 
     #[tokio::test]
@@ -1796,7 +1849,7 @@ mod tests {
         assert!(run("python _install.py").await.is_ok());
         let refused = run("python -m pip install pytest").await;
         assert!(
-            matches!(&refused, Err(Error::Unattended(reason)) if reason.contains("不要用脚本绕过")),
+            matches!(&refused, Err(Error::Unattended(reason)) if reason.contains("Do not use scripts")),
             "{refused:?}"
         );
         assert!(permissions.refused());
@@ -1809,7 +1862,7 @@ mod tests {
             format!("python '{absolute}'"),
         ] {
             assert!(
-                matches!(run(&command).await, Err(Error::Unattended(reason)) if reason.contains("脚本")),
+                matches!(run(&command).await, Err(Error::Unattended(reason)) if reason.contains("script")),
                 "{command}"
             );
         }
@@ -1883,7 +1936,7 @@ mod tests {
             )
             .await;
             assert!(
-                matches!(res, Err(Error::Unattended(reason)) if reason.contains("脚本")),
+                matches!(res, Err(Error::Unattended(reason)) if reason.contains("script")),
                 "{written_path} -> {cmd}"
             );
         }

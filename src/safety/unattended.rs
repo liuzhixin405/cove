@@ -97,9 +97,9 @@ impl TurnHook for AutoNote {
 /// The words for `timeout` in the notes: "10 分钟", or seconds below a minute.
 pub fn wait_words(timeout: Duration) -> String {
     if timeout.as_secs() >= 60 {
-        format!("{} 分钟", timeout.as_secs() / 60)
+        crate::trf!("safety.minutes", timeout.as_secs() / 60)
     } else {
-        format!("{} 秒", timeout.as_secs())
+        crate::trf!("safety.seconds", timeout.as_secs())
     }
 }
 
@@ -107,15 +107,15 @@ pub fn wait_words(timeout: Duration) -> String {
 /// and goes on another way.
 pub fn denied(description: &str) -> Error {
     Error::Denied(format!(
-        "{description}；{}没有人回应，按拒绝处理。换一种不需要批准的做法继续；做不到的，在最后的总结里写明需要用户做什么",
-        wait_words(APPROVAL_TIMEOUT)
+        "{description}; no response after {} minutes, so approval was denied. Continue another way that needs no approval. If you cannot, explain in the final summary what the user needs to do.",
+        APPROVAL_TIMEOUT.as_secs() / 60
     ))
 }
 
 /// The question with what happens if nobody answers, on the line above the one the
 /// answer is typed on (inside an approval's frame).
 fn with_fallback(text: &str, fallback: &str, timeout: Duration) -> String {
-    let note = format!("（{}内没有回答将{fallback}）", wait_words(timeout));
+    let note = crate::trf!("safety.fallback", wait_words(timeout));
     match text.rsplit_once('\n') {
         Some((head, last)) => format!("{head}\n{note}\n{last}"),
         None => format!("{note}\n{text}"),
@@ -222,7 +222,7 @@ impl UserInput for Unattended {
                     since: Instant::now(),
                     wait: timeout,
                     auto_fallback: match kind {
-                        PromptKind::Approval => "按允许处理".to_owned(),
+                        PromptKind::Approval => crate::tr!("safety.allow_fallback").to_owned(),
                         PromptKind::Line | PromptKind::Confirm => fallback.clone(),
                     },
                     fallback,
@@ -331,7 +331,9 @@ mod tests {
         assert_eq!(timeout_for(PromptKind::Confirm), Duration::from_secs(600));
         assert_eq!(timeout_for(PromptKind::Line), Duration::from_secs(600));
         match denied("write x") {
-            Error::Denied(message) => assert!(message.contains("3 分钟没有人回应"), "{message}"),
+            Error::Denied(message) => {
+                assert!(message.contains("no response after 3 minutes"), "{message}")
+            }
             other => panic!("{other:?}"),
         }
     }
