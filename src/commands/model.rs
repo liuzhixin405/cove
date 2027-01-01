@@ -62,7 +62,7 @@ pub(crate) fn configure_process(
     diagnostics: &crate::app::diagnostics::Diagnostics,
     settings: &Settings,
 ) {
-    diagnostics.trace.set_echo(settings.debug);
+    diagnostics.set_debug(settings.debug);
     crate::app::blocks::VERBOSE.store(settings.verbose, std::sync::atomic::Ordering::Relaxed);
     crate::process::secrets::protect_key_source(&settings.key_source);
     crate::app::ui::set_show_reasoning(settings.show_reasoning);

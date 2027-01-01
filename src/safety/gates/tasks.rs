@@ -11,7 +11,7 @@ use std::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::app::diagnostics::JsonLog;
+use crate::diagnostics::JsonLog;
 
 pub const FILE: &str = "tasks.jsonl";
 const LIMIT: u64 = 4 * 1024 * 1024;

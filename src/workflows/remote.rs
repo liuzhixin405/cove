@@ -341,6 +341,7 @@ impl Hub {
 pub struct RemoteAuthorizer {
     pub inner: Arc<Permissions>,
     pub hub: Arc<Hub>,
+    pub progress: Arc<crate::domain::Progress>,
 }
 
 impl Authorizer for RemoteAuthorizer {
@@ -383,16 +384,14 @@ impl Authorizer for RemoteAuthorizer {
                         Some(approved) => {
                             // Stop the console prompt; it restores the terminal itself.
                             local_cancel.cancel();
-                            crate::app::ui::print_text(
-                                &format!("\n[远程] {}：{summary}\n", if approved { "已批准" } else { "已拒绝" }),
-                                true,
-                            )?;
-                            if approved {
+                            let decision = if approved {
                                 Ok(())
                             } else {
                                 self.inner.note_refusal();
                                 Err(Error::Denied(summary.clone()))
-                            }
+                            };
+                            let action = if approved { "已批准" } else { "已拒绝" };
+                            self.progress.warn(format!("[远程] {action}：{summary}")).await.and(decision)
                         }
                         // Expired or withdrawn: keep waiting for the local answer.
                         None => local.await,
@@ -853,6 +852,7 @@ mod tests {
         let hub = Arc::new(Hub::default());
         hub.set_active(true);
         let authorizer = Arc::new(RemoteAuthorizer {
+            progress: Arc::default(),
             inner: Arc::new(Permissions::new(
                 crate::safety::permission::Mode::Ask,
                 std::path::PathBuf::from("."),

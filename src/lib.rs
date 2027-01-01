@@ -3,6 +3,7 @@ pub mod app;
 pub mod build_id;
 mod commands;
 pub mod config;
+pub mod diagnostics;
 pub mod domain;
 pub mod engine;
 pub mod extensions;

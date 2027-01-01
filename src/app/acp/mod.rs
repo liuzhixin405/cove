@@ -101,6 +101,7 @@ impl Controller {
         let app = crate::app::assemble(
             settings,
             Frontend {
+                controls: super::Controls::Acp,
                 input: Some(input.clone()),
                 workspace_lease: Some(workspace_lease),
                 mcp_servers: servers,

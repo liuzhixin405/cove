@@ -289,7 +289,7 @@ impl Acceptance {
             task_id: report.task_id.as_deref(),
             cwd: crate::paths::key(&self.root),
             completed: report.completed,
-            error_kind: reason.map(|reason| crate::app::diagnostics::classify(reason)),
+            error_kind: reason.map(|reason| crate::diagnostics::classify(reason)),
             verification: report.verification.as_deref(),
             failed_checks: report
                 .checks

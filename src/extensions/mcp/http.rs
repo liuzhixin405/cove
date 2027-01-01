@@ -189,6 +189,7 @@ impl HttpTransport {
         raw: &str,
         timeout: Duration,
         auth: Auth,
+        diagnostic: crate::diagnostics::Diagnostic,
     ) -> Result<Self, HttpError> {
         let url = Url::parse(raw).map_err(err)?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -223,8 +224,7 @@ impl HttpTransport {
             let (tx, base, stop) = (sender.clone(), url.clone(), stop.clone());
             tokio::spawn(async move {
                 if let Err(error) = pump(response, tx, Some((base, announce)), stop).await {
-                    let _ =
-                        crate::app::ui::print_text(&format!("[MCP] SSE 流已结束：{error}\n"), true);
+                    let _ = diagnostic(&format!("[MCP] SSE 流已结束：{error}"));
                 }
             });
         } else {

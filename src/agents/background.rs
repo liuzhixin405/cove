@@ -850,10 +850,10 @@ impl AgentHub {
                     .map(String::as_str)
                     .or_else(|| payload.downcast_ref::<&str>().copied())
                     .unwrap_or("unknown panic");
-                let _ = crate::app::ui::print_text(
-                    &format!("[background agent {id} panicked: {message}]\n"),
-                    true,
-                );
+                let _ = hub
+                    .progress
+                    .warn(format!("[后台代理 {id}] 异常退出：{message}"))
+                    .await;
             }
             if let Ok(mut running) = hub.background.running.lock() {
                 running.remove(&id);

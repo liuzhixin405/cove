@@ -59,6 +59,7 @@ pub enum McpArgs {
 }
 
 struct Connection {
+    diagnostic: crate::diagnostics::Diagnostic,
     client: RunningService<RoleClient, ()>,
     process: Option<ManagedChild>,
 }
@@ -80,7 +81,7 @@ impl Connection {
             )));
         }
         if !stderr.trim().is_empty() {
-            crate::app::ui::print_text(&format!("[MCP 错误输出] {stderr}\n"), true)?;
+            (self.diagnostic)(&format!("[MCP 错误输出] {stderr}"))?;
         }
         Ok(())
     }
@@ -94,6 +95,7 @@ struct Server {
 }
 
 pub struct Mcp {
+    diagnostic: crate::diagnostics::Diagnostic,
     servers: BTreeMap<String, Server>,
     /// Sign-ins of HTTP servers that require OAuth.
     oauth: Arc<oauth::OAuth>,
@@ -176,6 +178,7 @@ impl Mcp {
         oauth_dir: PathBuf,
     ) -> Self {
         Self {
+            diagnostic: |_| Ok(()),
             oauth: Arc::new(oauth::OAuth::new(oauth_dir)),
             servers: configs
                 .into_iter()
@@ -197,6 +200,11 @@ impl Mcp {
             authorizer,
             workspace,
         }
+    }
+
+    pub fn with_diagnostic(mut self, diagnostic: crate::diagnostics::Diagnostic) -> Self {
+        self.diagnostic = diagnostic;
+        self
     }
 
     /// Signs in to the HTTP server `id` through the browser (`say` reports progress)
@@ -298,6 +306,7 @@ impl Mcp {
                 &url,
                 Duration::from_secs(config.value.timeout_seconds),
                 auth,
+                self.diagnostic,
             )
             .await
             .map_err(|err| Error::Tool(format!("MCP connect {}: {err}", config.id)))?;
@@ -308,6 +317,7 @@ impl Mcp {
                     .map_err(|err| Error::Tool(format!("MCP initialize {}: {err}", config.id)))?,
             };
             return Ok(Connection {
+                diagnostic: self.diagnostic,
                 client,
                 process: None,
             });
@@ -351,6 +361,7 @@ impl Mcp {
             }
         };
         Ok(Connection {
+            diagnostic: self.diagnostic,
             client,
             process: Some(process),
         })

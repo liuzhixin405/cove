@@ -710,9 +710,25 @@ pub enum Event {
 #[derive(Default)]
 pub struct Progress {
     sender: std::sync::Mutex<Option<mpsc::Sender<Event>>>,
+    diagnostic: Option<crate::diagnostics::Diagnostic>,
 }
 
 impl Progress {
+    pub fn with_diagnostic(diagnostic: crate::diagnostics::Diagnostic) -> Self {
+        Self {
+            diagnostic: Some(diagnostic),
+            ..Self::default()
+        }
+    }
+
+    /// Detached tasks must not send diagnostics into a later task's event stream.
+    pub fn diagnostic(&self, text: &str) -> Result<()> {
+        if let Some(diagnostic) = self.diagnostic {
+            diagnostic(text)?;
+        }
+        Ok(())
+    }
+
     /// Attach for the duration of a task; detach before awaiting the consumer, or it never ends.
     pub fn attach(&self, sender: Option<mpsc::Sender<Event>>) {
         if let Ok(mut current) = self.sender.lock() {
@@ -738,10 +754,25 @@ impl Progress {
 
     /// A notice for the user (shown even when live tool output is off).
     pub async fn notice(&self, text: String) {
+        let _ = self.send_notice(text, false).await;
+    }
+
+    /// A user-facing warning that must also be reported outside an active task.
+    pub async fn warn(&self, text: String) -> Result<()> {
+        self.send_notice(text, true).await
+    }
+
+    async fn send_notice(&self, text: String, outside_task: bool) -> Result<()> {
         let sender = self.sender.lock().ok().and_then(|current| current.clone());
         if let Some(sender) = sender {
-            let _ = sender.send(Event::Notice(text)).await;
+            sender
+                .send(Event::Notice(text))
+                .await
+                .map_err(|_| Error::ConsumerClosed)?;
+        } else if outside_task {
+            self.diagnostic(&text)?;
         }
+        Ok(())
     }
 }
 
@@ -760,6 +791,27 @@ pub async fn emit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn warnings_follow_the_task_and_propagate_output_failures() {
+        let progress = Progress::with_diagnostic(|_| Err(std::io::ErrorKind::BrokenPipe.into()));
+        let (tx, mut rx) = mpsc::channel(1);
+        progress.attach(Some(tx));
+        assert!(matches!(progress.diagnostic("异步输出"), Err(Error::Io(_))));
+        assert!(rx.is_empty());
+        progress.warn("提示".into()).await.unwrap();
+        assert!(matches!(rx.recv().await, Some(Event::Notice(s)) if s == "提示"));
+        drop(rx);
+        assert!(matches!(
+            progress.warn("提示".into()).await,
+            Err(Error::ConsumerClosed)
+        ));
+        progress.attach(None);
+        assert!(matches!(
+            progress.warn("提示".into()).await,
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::BrokenPipe
+        ));
+    }
 
     fn input(tokens: u64) -> Usage {
         Usage {

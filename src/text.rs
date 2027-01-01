@@ -11,6 +11,16 @@ use std::borrow::Cow;
 
 use unicode_width::UnicodeWidthChar;
 
+/// Chinese cost labels show cents except for nonzero amounts below one cent.
+/// English `cost=` lines (`/model`, exports) keep four places.
+pub fn usd(cost: f64) -> String {
+    if cost == 0.0 || cost.abs() >= 0.01 {
+        format!("${cost:.2}")
+    } else {
+        format!("${cost:.4}")
+    }
+}
+
 /// The marker of text cut for the model or a file.
 pub const TRUNCATED: &str = "\n[truncated]";
 

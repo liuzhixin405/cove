@@ -57,19 +57,44 @@ pub async fn run(settings: Settings) -> anyhow::Result<()> {
 }
 
 pub(crate) struct Frontend {
+    controls: Controls,
     pub(crate) input: Option<Arc<dyn UserInput>>,
     pub(crate) workspace_lease: Option<Arc<Lease>>,
     pub(crate) mcp_servers: Vec<crate::extensions::Sourced<crate::extensions::ServerConfig>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Controls {
+    Terminal,
+    Acp,
+}
+
+impl Controls {
+    fn install(self, agent: Agent) -> Agent {
+        match self {
+            Self::Terminal => agent
+                .with_skip_checks(Some(console::skip_checks_signal()))
+                .with_turn_hook(Arc::new(console::SteerHook))
+                .with_steer(Arc::new(console::ConsoleSteer))
+                .with_turn_hook(Arc::new(console::GoalHook)),
+            Self::Acp => agent,
+        }
+    }
+}
+
 impl Frontend {
     fn terminal(input: Option<Arc<dyn UserInput>>) -> Self {
         Self {
+            controls: Controls::Terminal,
             input,
             workspace_lease: None,
             mcp_servers: Vec::new(),
         }
     }
+}
+
+fn diagnostic(message: &str) -> std::io::Result<()> {
+    print_text(&format!("{message}\n"), true)
 }
 
 pub(crate) async fn assemble(
@@ -143,7 +168,9 @@ pub(crate) async fn assemble(
         .with_policies(store.root().join("policies.json"))?,
     );
     let _ = session_permissions.set(Arc::downgrade(&permissions));
+    let progress = Arc::new(Progress::with_diagnostic(diagnostic));
     let authorizer: Arc<dyn Authorizer> = Arc::new(crate::workflows::remote::RemoteAuthorizer {
+        progress: progress.clone(),
         inner: permissions.clone(),
         hub: remote.clone(),
     });
@@ -188,7 +215,6 @@ pub(crate) async fn assemble(
         traced(router.background(), Purpose::Background),
         "background",
     );
-    let progress = Arc::new(Progress::default());
     let local = Arc::new(
         LocalTools::new(settings.cwd.clone(), authorizer.clone())?
             .with_user_input(input.clone())
@@ -197,11 +223,13 @@ pub(crate) async fn assemble(
             .with_job_dir(store.root().join("tool-outputs").join("shell")),
     );
     // The status row counts the session's background shell commands.
-    local.background_jobs().on_count(Arc::new(|running: usize| {
-        if let Some(console) = crate::app::console::active() {
-            console.set_background(running);
-        }
-    }));
+    if frontend.controls == Controls::Terminal {
+        local.background_jobs().on_count(Arc::new(|running: usize| {
+            if let Some(console) = console::active() {
+                console.set_background(running);
+            }
+        }));
+    }
     let registry = Arc::new(Registry::open(store.root())?);
     let extensions = crate::commands::extensions::assemble(&settings, store.root())?;
     let catalog = Catalog::load(extensions.config, &settings.extension_base, &registry)?;
@@ -233,7 +261,7 @@ pub(crate) async fn assemble(
         mcp_servers.retain(|configured| configured.id != server.id);
         mcp_servers.push(server);
     }
-    let mcp = Arc::new(Mcp::new(
+    let mcp = Mcp::new(
         mcp_servers,
         &settings.cwd,
         std::env::current_exe()?,
@@ -242,15 +270,17 @@ pub(crate) async fn assemble(
         authorizer.clone(),
         workspace.clone(),
         store.root().join("mcp-oauth"),
-    ));
-    let hooks = Arc::new(Hooks::new(
+    );
+    let mcp = Arc::new(mcp.with_diagnostic(diagnostic));
+    let hooks = Hooks::new(
         catalog.hooks.clone(),
         registry.clone(),
         authorizer.clone(),
         workspace.clone(),
         settings.cwd.clone(),
         settings.trust_extensions,
-    ));
+    );
+    let hooks = Arc::new(hooks.with_progress(progress.clone()));
     let tools = Arc::new(ExtensionTools {
         local: local.clone(),
         skills: skills.clone(),
@@ -373,7 +403,7 @@ pub(crate) async fn assemble(
         hub: agents.clone(),
     });
     let agent_tools = sessions.wrap_tools(agent_tools, settings.permission);
-    let mut agent = Agent::new(
+    let agent = Agent::new(
         provider.clone(),
         agent_tools,
         crate::commands::model::main_limits(&settings),
@@ -397,7 +427,6 @@ pub(crate) async fn assemble(
             .map(|verifier| -> Arc<dyn Verifier> { verifier }),
     )
     .with_review(gates.review.clone())
-    .with_skip_checks(Some(crate::app::console::skip_checks_signal()))
     .with_ledger(ledger)
     .with_project_context(Some(project_context))
     .with_turn_note(Some(Arc::new(crate::engine::prompt::GitNote::new(
@@ -415,32 +444,32 @@ pub(crate) async fn assemble(
     .with_turn_hook(Arc::new(crate::workflows::remote::SteerHook(
         remote.clone(),
     )))
-    .with_turn_hook(Arc::new(crate::app::console::SteerHook))
-    .with_steer(remote.clone())
-    .with_steer(Arc::new(crate::app::console::ConsoleSteer))
-    .with_turn_hook(Arc::new(crate::app::console::GoalHook))
-    .with_turn_hook(Arc::new(crate::safety::unattended::AutoNote::new(
-        permissions.source(),
-    )))
-    .with_retry_mode(permissions.source())
-    .with_turn_hook(Arc::new(crate::agents::background::NoticeHook::new(
-        agents.clone(),
-    )))
-    .with_turn_hook(Arc::new(crate::agents::overlay_plan::OverlayCleanup {
-        hub: agents.clone(),
-    }))
-    .with_turn_hook(Arc::new(crate::agents::explore::ExploreHint::new(models)))
-    .with_turn_hook(Arc::new(crate::engine::estimate::Estimates::new(
-        settings.data_dir.clone(),
-        settings.cwd.clone(),
-        settings
-            .file
-            .get("split_suggest_minutes")
-            .and_then(serde_json::Value::as_u64)
-            .map_or(crate::engine::estimate::SPLIT_SUGGEST_MINUTES, |minutes| {
-                u32::try_from(minutes).unwrap_or(u32::MAX)
-            }),
-    )));
+    .with_steer(remote.clone());
+    let mut agent = frontend
+        .controls
+        .install(agent)
+        .with_turn_hook(Arc::new(crate::safety::unattended::AutoNote::new(
+            permissions.source(),
+        )))
+        .with_retry_mode(permissions.source())
+        .with_turn_hook(Arc::new(crate::agents::background::NoticeHook::new(
+            agents.clone(),
+        )))
+        .with_turn_hook(Arc::new(crate::agents::overlay_plan::OverlayCleanup {
+            hub: agents.clone(),
+        }))
+        .with_turn_hook(Arc::new(crate::agents::explore::ExploreHint::new(models)))
+        .with_turn_hook(Arc::new(crate::engine::estimate::Estimates::new(
+            settings.data_dir.clone(),
+            settings.cwd.clone(),
+            settings
+                .file
+                .get("split_suggest_minutes")
+                .and_then(serde_json::Value::as_u64)
+                .map_or(crate::engine::estimate::SPLIT_SUGGEST_MINUTES, |minutes| {
+                    u32::try_from(minutes).unwrap_or(u32::MAX)
+                }),
+        )));
     let policy = crate::commands::model::configure_task(&mut agent, &settings, store.root())?;
     let data_dir = store.root().to_path_buf();
     tokio::task::spawn_blocking(move || {
@@ -474,10 +503,11 @@ pub(crate) async fn assemble(
     store.save(&session)?;
     workspace.activate(session.current_checkpoint.as_deref())?;
     // The interactive console names the session in its banner instead.
-    if !settings.cli.acp && (settings.one_shot || !crate::app::console::supported()) {
+    if frontend.controls == Controls::Terminal && (settings.one_shot || !console::supported()) {
         print_text(&format!("[session] {}\n", session.id), true)?;
     }
     let app = Application {
+        controls: frontend.controls,
         tools,
         registry,
         catalog,
@@ -1071,6 +1101,7 @@ pub(crate) fn adopt(session: &mut Session, settings: &Settings) -> Result<()> {
 }
 
 pub(crate) struct Application {
+    controls: Controls,
     pub(crate) tools: Arc<ExtensionTools>,
     pub(crate) registry: Arc<Registry>,
     pub(crate) catalog: Catalog,
@@ -1826,7 +1857,10 @@ impl Application {
         attachments: Vec<Block>,
         event_sink: Option<(mpsc::Sender<crate::domain::Event>, CancellationToken)>,
     ) -> Result<()> {
-        let acp_frontend = event_sink.is_some();
+        let acp_frontend = self.controls == Controls::Acp;
+        if acp_frontend && event_sink.is_none() {
+            return Err(Error::Session("ACP 缺少任务事件通道".into()));
+        }
         crate::process::set_lock_wait(Arc::new(crate::app::locks::ToolLocks {
             input: self.input.clone(),
         }));
@@ -1896,6 +1930,7 @@ impl Application {
         self.remote.task_started(&cancel);
         self.progress.attach(Some(events.clone()));
         let result = drive(
+            self.controls,
             self.agent.run_with(
                 &mut self.session,
                 prompt,
@@ -2003,6 +2038,7 @@ impl Application {
         let (events, receiver) = mpsc::channel(64);
         let consumer = tokio::spawn(consume_events(receiver, cancel.clone()));
         let result = drive(
+            self.controls,
             self.agent.write_handoff(
                 &mut self.session,
                 model,
@@ -2227,6 +2263,7 @@ impl Application {
                 let (events, receiver) = mpsc::channel(64);
                 let consumer = tokio::spawn(consume_events(receiver, cancel.clone()));
                 let result = drive(
+                    self.controls,
                     self.agent
                         .compact(&mut self.session, &self.store, events, cancel.clone()),
                     cancel,
@@ -2344,6 +2381,7 @@ impl Application {
 }
 
 async fn drive<T>(
+    controls: Controls,
     future: impl Future<Output = Result<T>>,
     cancel: CancellationToken,
     timeout: Option<Duration>,
@@ -2359,7 +2397,9 @@ async fn drive<T>(
     };
     let reason = tokio::select! {
         result = &mut future => return result,
-        signal = crate::app::console::interrupted() => { signal?; Error::Cancelled },
+        signal = console::interrupted(), if controls == Controls::Terminal => {
+            signal.map_or_else(Error::Io, |()| Error::Cancelled)
+        },
         () = deadline => Error::Limit(format!(
             "任务超过时限（{}）；输入 /continue，或调高 --timeout / max_turn_minutes",
             crate::app::diagnostics::duration(
@@ -2447,7 +2487,9 @@ mod tests {
             Ok::<_, Error>(7)
         };
         assert_eq!(
-            drive(slow, CancellationToken::new(), None).await.unwrap(),
+            drive(Controls::Terminal, slow, CancellationToken::new(), None)
+                .await
+                .unwrap(),
             7
         );
         // A set deadline still stops it, and the task is cancelled.
@@ -2457,9 +2499,14 @@ mod tests {
             token.cancelled().await;
             Err::<(), _>(Error::Cancelled)
         };
-        let error = drive(stuck, cancel.clone(), Some(Duration::from_millis(20)))
-            .await
-            .unwrap_err();
+        let error = drive(
+            Controls::Acp,
+            stuck,
+            cancel.clone(),
+            Some(Duration::from_millis(20)),
+        )
+        .await
+        .unwrap_err();
         assert!(error.to_string().contains("任务超过时限"), "{error}");
         assert!(cancel.is_cancelled());
     }

@@ -66,6 +66,7 @@ pub trait Lifecycle: Send + Sync {
 }
 
 pub struct Hooks {
+    progress: Arc<crate::domain::Progress>,
     pub configs: Vec<Sourced<HookConfig>>,
     registry: Arc<Registry>,
     authorizer: Arc<dyn Authorizer>,
@@ -85,6 +86,7 @@ impl Hooks {
         trusted: bool,
     ) -> Self {
         Self {
+            progress: Arc::default(),
             configs,
             registry,
             authorizer,
@@ -93,6 +95,11 @@ impl Hooks {
             trusted,
             started: Mutex::new(HashSet::new()),
         }
+    }
+
+    pub fn with_progress(mut self, progress: Arc<crate::domain::Progress>) -> Self {
+        self.progress = progress;
+        self
     }
 }
 
@@ -370,6 +377,7 @@ impl Hooks {
         if config.value.run_async {
             let root = self.root.clone();
             let id = config.id.clone();
+            let progress = self.progress.clone();
             tokio::spawn(async move {
                 let result = process::shell_configured(
                     &root,
@@ -382,14 +390,11 @@ impl Hooks {
                 if let Ok(output) = &result
                     && output.code != Some(0)
                 {
-                    let _ = crate::app::ui::print_text(
-                        &format!(
-                            "[hook {id}] 异步 hook 退出码={:?}：{}\n",
-                            output.code,
-                            output.stderr.trim()
-                        ),
-                        true,
-                    );
+                    let _ = progress.diagnostic(&format!(
+                        "[hook {id}] 异步 hook 退出码={:?}：{}",
+                        output.code,
+                        output.stderr.trim()
+                    ));
                 }
             });
             return Ok(ClaudeResult::Done(
@@ -538,10 +543,9 @@ impl Lifecycle for Hooks {
                             run.state = HookState::Completed;
                             run.outcome = bounded(message.clone());
                             if message.starts_with("failed (ignored)") {
-                                crate::app::ui::print_text(
-                                    &format!("[hook {}] {message}\n", config.id),
-                                    true,
-                                )?;
+                                self.progress
+                                    .warn(format!("[hook {}] {message}", config.id))
+                                    .await?;
                             }
                         }
                         Ok(ClaudeResult::Block(reason)) => {

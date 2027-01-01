@@ -2,6 +2,7 @@
 //! with a short result under it, and model text with its markdown styled. Plain
 //! (`-p`, piped) output keeps the machine-readable lines in `ui`.
 
+pub use crate::text::usd;
 use serde_json::Value;
 use std::path::Path;
 
@@ -697,18 +698,6 @@ pub fn report(
             "\n{GREEN}✓{RESET} {DIM}完成 · {}{RESET}\n",
             parts.join(" · ")
         ),
-    }
-}
-
-/// A cost in the Chinese text shown to the user (status row, `/status`, the end
-/// report, session lists): cents from $0.01 up (`$1.23`), four places below that
-/// so a small cost is not shown as `$0.00` (`$0.0040`). The English `cost=` lines
-/// (`/model`, exports) keep four places.
-pub fn usd(cost: f64) -> String {
-    if cost == 0.0 || cost.abs() >= 0.01 {
-        format!("${cost:.2}")
-    } else {
-        format!("${cost:.4}")
     }
 }
 
