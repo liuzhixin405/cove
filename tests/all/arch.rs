@@ -12,7 +12,8 @@ use cove::{
 
 fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let entries = std::fs::read_dir(dir).expect("read src dir");
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.expect("read source entry");
         let path = entry.path();
         if path.is_dir() {
             collect_rs_files(&path, out);
@@ -22,11 +23,27 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Returns the production portion of a `.rs` file before `#[cfg(test)]`.
-fn production_code(source: &str) -> &str {
-    source
-        .find("\n#[cfg(test)]")
-        .map_or(source, |idx| &source[..idx])
+/// Skip top-level test items without hiding subsequent production code or shifting lines.
+fn production_code(source: &str) -> String {
+    static TEST_ITEM: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r"(?ms)^#\[cfg\(test\)\]\s*(?:(?:pub(?:\(crate\))? )?static [^\n]+;|[^\n]*\{.*?^})",
+        )
+        .unwrap()
+    });
+    TEST_ITEM
+        .replace_all(source, |caps: &regex::Captures<'_>| {
+            "\n".repeat(caps[0].matches('\n').count())
+        })
+        .into_owned()
+}
+
+#[test]
+fn production_after_test_items_remains_visible() {
+    let source = "#[cfg(test)]\npub(crate) static COUNT: u8 = 0;\n#[cfg(test)]\nmod tests {\n    fn test() {}\n}\n#[cfg(windows)]\nmod windows {\n    use crate::app::ui;\n}";
+    let prod = production_code(source);
+    assert!(!prod.contains("COUNT") && !prod.contains("fn test"));
+    assert_eq!(prod.lines().nth(8), Some("    use crate::app::ui;"));
 }
 
 #[test]
@@ -61,6 +78,11 @@ fn production_source_obeys_agents_md_and_0074_invariants() {
     ];
 
     let mut violations = Vec::new();
+    let app_reference =
+        regex::Regex::new(r"\bcrate::app\b|^\s*(?:use\s+)?app::|\bcrate::\{\s*app\b").unwrap();
+    let copied_policy = regex::Regex::new(
+        r#"(?s)matches!\s*\(\s*name\s*,\s*"(?:read|grep|glob|repo_map)"(?:\s*\|\s*"(?:read|grep|glob|repo_map)"){3}\s*\)"#,
+    ).unwrap();
     for file in &files {
         let rel = file
             .strip_prefix(&root)
@@ -69,11 +91,25 @@ fn production_source_obeys_agents_md_and_0074_invariants() {
             .replace('\\', "/");
         let full = std::fs::read_to_string(file).expect("read source file");
         let prod = production_code(&full);
+        if matches!(rel.as_str(), "tools/mod.rs" | "engine/tool_output.rs")
+            && copied_policy.is_match(&prod)
+        {
+            violations.push(format!(
+                "{rel}: use ToolMeta for concurrency and output policy"
+            ));
+        }
 
         for (line_no, line) in prod.lines().enumerate() {
             let trimmed = line.trim();
             if trimmed.starts_with("//") {
                 continue;
+            }
+            if !rel.starts_with("app/")
+                && !rel.starts_with("commands/")
+                && rel != "main.rs"
+                && app_reference.is_match(line)
+            {
+                violations.push(format!("{rel}:{}: lower layer depends on app", line_no + 1));
             }
             if line.contains(".display()") {
                 violations.push(format!(
@@ -195,12 +231,12 @@ fn every_local_and_registered_tool_has_complete_tool_meta() {
     for file in files {
         let source = std::fs::read_to_string(&file).unwrap();
         let prod = production_code(&source);
-        for caps in re.captures_iter(prod) {
+        for caps in re.captures_iter(&prod) {
             let name = &caps[1];
             assert!(
                 cove::tools::meta::of(name).is_some(),
                 "ToolDefinition `{name}` in {} is missing from cove::tools::meta::ALL",
-                file.display()
+                cove::paths::display(&file)
             );
         }
     }
