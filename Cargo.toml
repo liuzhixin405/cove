@@ -1,6 +1,6 @@
 [package]
 name = "cove"
-version = "0.10.3"
+version = "1.0.0"
 edition = "2024"
 publish = false
 description = "A small, permission-aware coding agent"
