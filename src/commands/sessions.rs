@@ -345,16 +345,7 @@ fn row(label: &str, value: &str) -> String {
 
 /// The provider as a person would name it, and where its key came from.
 fn auth_method(provider: &str, key_source: &str) -> String {
-    let name = match provider {
-        "bedrock" => "Amazon Bedrock",
-        "anthropic" | "claude" => "Anthropic API",
-        "openai" => "OpenAI API",
-        "openai-responses" => "OpenAI Responses",
-        "deepseek" => "DeepSeek",
-        "openrouter" => "OpenRouter",
-        "openai-compatible" => "OpenAI 兼容端点",
-        other => other,
-    };
+    let name = crate::config::provider_label(provider);
     match key_source {
         "config" => format!("{name}（密钥来自配置文件）"),
         "" => name.to_owned(),

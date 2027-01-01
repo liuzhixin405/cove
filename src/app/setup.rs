@@ -12,21 +12,6 @@ use crate::{
     model::provider::HttpProvider,
 };
 
-/// Offered in the wizard; any catalog name or alias can still be written to the config.
-const CHOICES: &[(&str, &str)] = &[
-    ("deepseek", "DeepSeek"),
-    ("openai", "OpenAI"),
-    ("anthropic", "Anthropic Claude"),
-    ("glm", "智谱 GLM"),
-    ("kimi", "月之暗面 Kimi"),
-    ("qwen", "阿里云通义千问 Qwen (DashScope)"),
-    ("doubao", "火山引擎豆包 Doubao (Ark)"),
-    ("openrouter", "OpenRouter"),
-    ("siliconflow", "硅基流动 SiliconFlow"),
-    ("openai-compatible", "其他 OpenAI 兼容接口（本地或网关）"),
-    ("openai-responses", "OpenAI Responses（需指定模型）"),
-];
-
 /// True when this process owns its console window, i.e. it was started by
 /// double-clicking rather than from an existing terminal.
 #[cfg(windows)]
@@ -88,14 +73,15 @@ struct Choice {
 }
 
 fn choose() -> anyhow::Result<Choice> {
-    for (index, (_, label)) in CHOICES.iter().enumerate() {
+    let choices: Vec<_> = crate::config::setup_choices().collect();
+    for (index, (_, label)) in choices.iter().enumerate() {
         eprintln!("  {:>2}. {label}", index + 1);
     }
     let choice = loop {
         let answer = ask("选择供应商编号", Some("1"))?;
         match answer.parse::<usize>() {
-            Ok(number) if (1..=CHOICES.len()).contains(&number) => break CHOICES[number - 1].0,
-            _ => eprintln!("请输入 1 到 {} 之间的编号", CHOICES.len()),
+            Ok(number) if (1..=choices.len()).contains(&number) => break choices[number - 1].0,
+            _ => eprintln!("请输入 1 到 {} 之间的编号", choices.len()),
         }
     };
     let (name, default_url, env) =

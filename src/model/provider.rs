@@ -1488,6 +1488,45 @@ struct Collector {
     done: bool,
 }
 
+fn stream_error(error: &Value) -> Error {
+    let detail = error["message"]
+        .as_str()
+        .or_else(|| error["type"].as_str())
+        .or_else(|| error.as_str())
+        .unwrap_or_default();
+    let kind = format!(
+        "{} {}",
+        error["type"].as_str().unwrap_or_default(),
+        error["code"]
+    );
+    // Overload, rate limits and server faults pass; the reply is asked for again.
+    let transient = [
+        "overload",
+        "rate_limit",
+        "server",
+        "internal",
+        "timeout",
+        "unavailable",
+        "api_error",
+        "upstream_error",
+        "529",
+        "503",
+        "502",
+        "500",
+    ]
+    .iter()
+    .any(|sign| {
+        kind.to_ascii_lowercase().contains(sign) || detail.to_ascii_lowercase().contains(sign)
+    });
+    let prefix = if transient {
+        "stream interrupted by a server error"
+    } else {
+        "server reported a streaming error"
+    };
+    let detail: String = detail.chars().take(300).collect();
+    Error::Provider(format!("{prefix}: {detail}"))
+}
+
 impl Collector {
     fn new(protocol: Protocol) -> Self {
         Self {
@@ -1513,52 +1552,11 @@ impl Collector {
         }
         let value: Value = serde_json::from_str(data)
             .map_err(|err| Error::Provider(format!("stream frame was not valid JSON ({err})")))?;
-        let failed =
-            matches!(self.protocol, Protocol::Responses) && value["type"] == "response.failed";
-        if failed || value.get("error").is_some() || value["type"] == "error" {
-            let error = if failed {
-                self.responses_usage(&value["response"])?;
-                &value["response"]["error"]
-            } else {
-                value.get("error").unwrap_or(&value)
-            };
-            let detail = error["message"]
-                .as_str()
-                .or_else(|| error["type"].as_str())
-                .or_else(|| error.as_str())
-                .unwrap_or_default();
-            let kind = format!(
-                "{} {}",
-                error["type"].as_str().unwrap_or_default(),
-                error["code"]
-            );
-            // Overload, rate limits and server faults pass; the reply is asked for again.
-            let transient = [
-                "overload",
-                "rate_limit",
-                "server",
-                "internal",
-                "timeout",
-                "unavailable",
-                "api_error",
-                "upstream_error",
-                "529",
-                "503",
-                "502",
-                "500",
-            ]
-            .iter()
-            .any(|sign| {
-                kind.to_ascii_lowercase().contains(sign)
-                    || detail.to_ascii_lowercase().contains(sign)
-            });
-            let prefix = if transient {
-                "stream interrupted by a server error"
-            } else {
-                "server reported a streaming error"
-            };
-            let detail: String = detail.chars().take(300).collect();
-            return Err(Error::Provider(format!("{prefix}: {detail}")));
+        if matches!(self.protocol, Protocol::Responses) {
+            self.check_responses_error(&value)?;
+        }
+        if value.get("error").is_some() || value["type"] == "error" {
+            return Err(stream_error(value.get("error").unwrap_or(&value)));
         }
         let mut events = Vec::new();
         match self.protocol {
@@ -1752,7 +1750,7 @@ impl Collector {
     fn finish(self) -> Result<ModelResponse> {
         let mut malformed_stop = false;
         let complete = match (self.protocol, self.stop.as_deref()) {
-            (Protocol::Responses, Some("completed")) => true,
+            (Protocol::Responses, _) => self.responses_complete()?,
             (Protocol::Openai, Some("stop" | "tool_calls" | "function_call")) => true,
             (Protocol::Openai, Some("malformed_function_call" | "tool_error")) => {
                 malformed_stop = true;
@@ -1875,7 +1873,7 @@ impl Collector {
                 });
             }
         }
-        if blocks.is_empty() && (complete || !matches!(self.protocol, Protocol::Responses)) {
+        if blocks.is_empty() && !matches!(self.protocol, Protocol::Responses) {
             return Err(Error::Provider("empty model response".into()));
         }
         Ok(ModelResponse {

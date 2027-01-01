@@ -132,6 +132,9 @@ pub struct Cli {
 
 struct ProviderInfo {
     name: &'static str,
+    display: &'static str,
+    setup: Option<&'static str>,
+    default_model: Option<&'static str>,
     protocol: Protocol,
     base_url: &'static str,
     env: &'static [&'static str],
@@ -140,103 +143,154 @@ struct ProviderInfo {
 /// Provider names, default API roots and their key environment variables.
 const PROVIDERS: &[ProviderInfo] = &[
     p(
-        "anthropic",
-        Protocol::Anthropic,
-        "https://api.anthropic.com/v1",
-        &["ANTHROPIC_API_KEY"],
-    ),
-    p(
-        "bedrock",
-        Protocol::Anthropic,
-        "",
-        &["AWS_BEARER_TOKEN_BEDROCK"],
-    ),
-    p(
         "deepseek",
+        "DeepSeek",
+        Some("DeepSeek"),
+        Some("deepseek-v4-pro"),
         Protocol::Openai,
         "https://api.deepseek.com/v1",
         &["DEEPSEEK_API_KEY"],
     ),
     p(
         "openai",
+        "OpenAI API",
+        Some("OpenAI"),
+        Some("gpt-4o"),
         Protocol::Openai,
         "https://api.openai.com/v1",
         &["OPENAI_API_KEY"],
     ),
     p(
-        "openai-responses",
-        Protocol::Responses,
-        "https://api.openai.com/v1",
-        &["OPENAI_API_KEY"],
-    ),
-    p(
-        "openai-compatible",
-        Protocol::Openai,
-        "https://api.openai.com/v1",
-        &["OPENAI_API_KEY"],
+        "anthropic",
+        "Anthropic API",
+        Some("Anthropic Claude"),
+        Some("claude-sonnet-5-6"),
+        Protocol::Anthropic,
+        "https://api.anthropic.com/v1",
+        &["ANTHROPIC_API_KEY"],
     ),
     p(
         "glm",
+        "glm",
+        Some("智谱 GLM"),
+        None,
         Protocol::Openai,
         "https://open.bigmodel.cn/api/paas/v4",
         &["GLM_API_KEY", "ZHIPU_API_KEY", "BIGMODEL_API_KEY"],
     ),
     p(
         "kimi",
+        "kimi",
+        Some("月之暗面 Kimi"),
+        None,
         Protocol::Openai,
         "https://api.moonshot.cn/v1",
         &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
     ),
     p(
         "qwen",
+        "qwen",
+        Some("阿里云通义千问 Qwen (DashScope)"),
+        None,
         Protocol::Openai,
         "https://dashscope.aliyuncs.com/compatible-mode/v1",
         &["QWEN_API_KEY", "DASHSCOPE_API_KEY"],
     ),
     p(
         "doubao",
+        "doubao",
+        Some("火山引擎豆包 Doubao (Ark)"),
+        None,
         Protocol::Openai,
         "https://ark.cn-beijing.volces.com/api/v3",
         &["DOUBAO_API_KEY", "ARK_API_KEY", "VOLCENGINE_API_KEY"],
     ),
     p(
         "openrouter",
+        "OpenRouter",
+        Some("OpenRouter"),
+        None,
         Protocol::Openai,
         "https://openrouter.ai/api/v1",
         &["OPENROUTER_API_KEY"],
     ),
     p(
         "siliconflow",
+        "siliconflow",
+        Some("硅基流动 SiliconFlow"),
+        None,
         Protocol::Openai,
         "https://api.siliconflow.cn/v1",
         &["SILICONFLOW_API_KEY"],
     ),
     p(
+        "openai-compatible",
+        "OpenAI 兼容端点",
+        Some("其他 OpenAI 兼容接口（本地或网关）"),
+        Some("gpt-4o"),
+        Protocol::Openai,
+        "https://api.openai.com/v1",
+        &["OPENAI_API_KEY"],
+    ),
+    p(
+        "openai-responses",
+        "OpenAI Responses",
+        Some("OpenAI Responses（需指定模型）"),
+        None,
+        Protocol::Responses,
+        "https://api.openai.com/v1",
+        &["OPENAI_API_KEY"],
+    ),
+    p(
+        "bedrock",
+        "Amazon Bedrock",
+        None,
+        Some("anthropic.claude-sonnet-5"),
+        Protocol::Anthropic,
+        "",
+        &["AWS_BEARER_TOKEN_BEDROCK"],
+    ),
+    p(
         "groq",
+        "groq",
+        None,
+        None,
         Protocol::Openai,
         "https://api.groq.com/openai/v1",
         &["GROQ_API_KEY"],
     ),
     p(
         "together",
+        "together",
+        None,
+        None,
         Protocol::Openai,
         "https://api.together.xyz/v1",
         &["TOGETHER_API_KEY"],
     ),
     p(
         "fireworks",
+        "fireworks",
+        None,
+        None,
         Protocol::Openai,
         "https://api.fireworks.ai/inference/v1",
         &["FIREWORKS_API_KEY"],
     ),
     p(
         "xai",
+        "xai",
+        None,
+        None,
         Protocol::Openai,
         "https://api.x.ai/v1",
         &["XAI_API_KEY", "GROK_API_KEY"],
     ),
     p(
         "mistral",
+        "mistral",
+        None,
+        None,
         Protocol::Openai,
         "https://api.mistral.ai/v1",
         &["MISTRAL_API_KEY"],
@@ -245,12 +299,18 @@ const PROVIDERS: &[ProviderInfo] = &[
 
 const fn p(
     name: &'static str,
+    display: &'static str,
+    setup: Option<&'static str>,
+    default_model: Option<&'static str>,
     protocol: Protocol,
     base_url: &'static str,
     env: &'static [&'static str],
 ) -> ProviderInfo {
     ProviderInfo {
         name,
+        display,
+        setup,
+        default_model,
         protocol,
         base_url,
         env,
@@ -280,13 +340,17 @@ pub struct NeedsSetup(pub String);
 
 /// Default models of the providers that have one; other providers need an explicit model.
 pub fn default_model(provider: &str) -> Option<&'static str> {
-    match provider {
-        "deepseek" => Some("deepseek-v4-pro"),
-        "openai" | "openai-compatible" => Some("gpt-4o"),
-        "anthropic" => Some("claude-sonnet-5-6"),
-        "bedrock" => Some("anthropic.claude-sonnet-5"),
-        _ => None,
-    }
+    provider_info(provider).and_then(|p| p.default_model)
+}
+
+pub(crate) fn setup_choices() -> impl Iterator<Item = (&'static str, &'static str)> {
+    PROVIDERS
+        .iter()
+        .filter_map(|p| p.setup.map(|label| (p.name, label)))
+}
+
+pub(crate) fn provider_label(name: &str) -> &str {
+    provider_info(name).map_or(name, |p| p.display)
 }
 
 /// Catalog entry for the setup wizard: canonical name, default API root and key variables.
@@ -1406,6 +1470,9 @@ mod tests {
 
     #[test]
     fn aliases_resolve_to_catalog_entries() {
+        assert_eq!(default_model("claude"), default_model("anthropic"));
+        assert_eq!(provider_label("aws"), "Amazon Bedrock");
+        assert_eq!(provider_label("my-gateway"), "my-gateway");
         assert_eq!(provider_info("Moonshot").unwrap().name, "kimi");
         assert!(matches!(
             provider_info("claude").unwrap().protocol,

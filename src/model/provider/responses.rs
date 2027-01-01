@@ -86,6 +86,25 @@ impl Collector {
         Ok(())
     }
 
+    pub(super) fn responses_complete(&self) -> Result<bool> {
+        match self.stop.as_deref() {
+            Some("completed") if self.output.is_empty() => {
+                Err(Error::Provider("empty model response".into()))
+            }
+            Some("completed") => Ok(true),
+            Some("length") => Ok(false),
+            _ => Err(Error::Provider("missing or unsupported stop reason".into())),
+        }
+    }
+
+    pub(super) fn check_responses_error(&mut self, frame: &Value) -> Result<()> {
+        if frame["type"] == "response.failed" {
+            self.responses_usage(&frame["response"])?;
+            return Err(stream_error(&frame["response"]["error"]));
+        }
+        Ok(())
+    }
+
     pub(super) fn responses_event(&mut self, mut frame: Value) -> Result<Vec<Event>> {
         let complete = match frame["type"].as_str() {
             Some("response.output_text.delta" | "response.reasoning_summary_text.delta") => {
