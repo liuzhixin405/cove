@@ -470,24 +470,12 @@ impl WithCommitGate {
         Ok((JudgedTree::Passed, passed_by_cap))
     }
 
-    /// The check key of a shell call worth tying to the work tree's content when it
-    /// passes: a foreground command that can stand in for one of the checks.
-    fn content_check_key(&self, input: &Value) -> Option<String> {
-        let evidence = self.evidence.as_ref()?;
-        let verifier = self.verifier.as_ref()?;
-        if input.get("run_in_background").and_then(Value::as_bool) == Some(true) {
-            return None;
-        }
-        let command = input.get("command").and_then(Value::as_str)?;
-        let key = evidence.check_key(command);
-        verifier.may_reuse(&key).then_some(key)
-    }
-
     /// Runs shell call `input` and, when it passes on content that did not change while
     /// it ran, records `key` as passed on that content: a later write to an ignored file
     /// clears the task's passes but not this, so the commit reuses it.
     async fn run_recording_content(
         &self,
+        evidence: &super::Evidence,
         key: String,
         input: Value,
         cancel: CancellationToken,
@@ -501,13 +489,9 @@ impl WithCommitGate {
         if passed
             && background.is_none()
             && let Some(before) = before
-            && let Some(evidence) = &self.evidence
-            && crate::safety::verify::work_tree_hash(&self.root, &cancel)
-                .await
-                .as_deref()
-                == Some(before.as_str())
         {
-            evidence.record_content_pass(&before, &key);
+            let after = crate::safety::verify::work_tree_hash(&self.root, &cancel).await;
+            evidence.record_content_pass(&before, after.as_deref(), &key);
         }
         Ok(output)
     }
@@ -550,9 +534,12 @@ impl ToolExecutor for WithCommitGate {
             }
             if name == "shell"
                 && !is_commit(&command)
-                && let Some(key) = self.content_check_key(&input)
+                && let (Some(evidence), Some(verifier)) = (&self.evidence, &self.verifier)
+                && let Some(key) = evidence.content_check_key(&input, |key| verifier.may_reuse(key))
             {
-                return self.run_recording_content(key, input, cancel).await;
+                return self
+                    .run_recording_content(evidence, key, input, cancel)
+                    .await;
             }
             self.inner.execute(name, input, cancel).await
         })

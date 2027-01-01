@@ -300,6 +300,20 @@ pub struct Evidence {
     root: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum ReuseSource {
+    Task,
+    SameContent,
+}
+
+/// A fresh run and a task pass concern the work tree, not necessarily the staged tree.
+#[derive(Clone, Copy, Default)]
+pub(super) struct CheckDecision<'a> {
+    pub reuse: Option<ReuseSource>,
+    pub tree: Option<&'a str>,
+}
+
 /// Trees whose passed checks are kept; the oldest goes first.
 const TREES_KEPT: usize = 16;
 
@@ -401,14 +415,26 @@ impl Evidence {
         normalize_command(without_stderr_merge(command))
     }
 
-    /// `key` passed on content hashing to `tree` (the same before and after the run),
-    /// unless a background command that may change files is still running.
-    pub fn record_content_pass(&self, tree: &str, key: &str) {
-        let quiet = self
-            .with(|state| !state.in_flight.values().any(|job| job.may_write))
-            .unwrap_or(false);
-        if quiet {
-            self.record_tree_pass(tree, key);
+    /// Only foreground runs covering a gate check warrant hashing the work tree.
+    fn content_check_key(
+        &self,
+        input: &Value,
+        covers: impl FnOnce(&str) -> bool,
+    ) -> Option<String> {
+        if input["run_in_background"] == true {
+            return None;
+        }
+        let key = self.check_key(input.get("command")?.as_str()?);
+        covers(&key).then_some(key)
+    }
+
+    fn record_content_pass(&self, before: &str, after: Option<&str>, key: &str) {
+        if after == Some(before)
+            && self
+                .with(|state| !state.in_flight.values().any(|job| job.may_write))
+                .unwrap_or(false)
+        {
+            self.record_tree_pass(before, key);
         }
     }
 
@@ -512,9 +538,51 @@ impl Evidence {
         .unwrap_or(false)
     }
 
-    /// A gate check passed; it stays valid until a later change, like a model-run check.
-    pub fn record_pass(&self, command: &str) {
+    pub(super) fn decide_check<'a>(
+        &self,
+        command: &str,
+        work: Option<&'a str>,
+        judged: Option<&'a str>,
+    ) -> CheckDecision<'a> {
+        if self.passed(command) {
+            if let Some(tree) = work {
+                self.record_tree_pass(tree, command);
+            }
+            return CheckDecision {
+                reuse: Some(ReuseSource::Task),
+                tree: work,
+            };
+        }
+        if let Some(tree) = judged.or(work)
+            && self.passed_at(tree, command)
+        {
+            return CheckDecision {
+                reuse: Some(ReuseSource::SameContent),
+                tree: Some(tree),
+            };
+        }
+        CheckDecision {
+            reuse: None,
+            tree: work,
+        }
+    }
+
+    /// No initial hash permits a task-only pass; losing a known hash invalidates the run.
+    #[must_use]
+    pub(super) fn record_gate_pass(
+        &self,
+        command: &str,
+        before: Option<&str>,
+        after: Option<&str>,
+    ) -> bool {
+        if let Some(tree) = before {
+            if after != Some(tree) {
+                return false;
+            }
+            self.record_tree_pass(tree, command);
+        }
         self.with(|state| state.passed.insert(normalize_command(command)));
+        true
     }
 
     /// Copies the currently valid passes that cover one of `commands` (the checks this
@@ -529,12 +597,7 @@ impl Evidence {
                 state
                     .passed
                     .iter()
-                    .filter(|pass| {
-                        let one = HashSet::from([(*pass).clone()]);
-                        commands
-                            .iter()
-                            .any(|command| command_covered(&one, command))
-                    })
+                    .filter(|pass| covers_any(pass, commands))
                     .cloned()
                     .collect()
             }
@@ -1263,6 +1326,45 @@ mod tests {
             &out(ok, false),
         );
         assert!(evidence.passed("cargo test"));
+    }
+
+    #[test]
+    fn a_missing_initial_hash_only_allows_task_reuse_but_losing_a_hash_rejects_the_pass() {
+        let e = Evidence::default();
+        let check = "cargo test";
+        assert!(!e.record_gate_pass(check, Some("work"), None));
+        assert!(!e.passed_at("work", check));
+        let fresh = e.decide_check(check, None, Some("staged"));
+        assert_eq!((fresh.reuse, fresh.tree), (None, None));
+        assert!(e.record_gate_pass(check, None, None));
+        let task = e.decide_check(check, None, Some("staged"));
+        assert_eq!((task.reuse, task.tree), (Some(ReuseSource::Task), None));
+        assert!(!e.passed_at("staged", check));
+    }
+
+    #[test]
+    fn a_background_writer_blocks_task_and_shell_binding_but_not_known_content() {
+        let e = Evidence::default();
+        let check = "cargo test";
+        e.record_content_pass("staged", Some("staged"), check);
+        e.observe(
+            "shell",
+            &serde_json::json!({"command":"./gen.sh"}),
+            &out("[background #7] Still running", false),
+        );
+        e.observe(
+            "shell",
+            &serde_json::json!({"command":check}),
+            &out("exit_code=Some(0) timed_out=false", false),
+        );
+        e.record_content_pass("work", Some("work"), check);
+        e.snapshot_tree_passes("work", &[check.into()]);
+        let fresh = e.decide_check(check, Some("work"), None);
+        assert_eq!((fresh.reuse, fresh.tree), (None, Some("work")));
+        let cached = e.decide_check(check, Some("work"), Some("staged"));
+        assert_eq!(cached.reuse, Some(ReuseSource::SameContent));
+        assert_eq!(cached.tree, Some("staged"));
+        assert!(!e.passed_at("work", check));
     }
 
     #[test]

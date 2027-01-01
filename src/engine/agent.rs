@@ -828,6 +828,28 @@ struct RequestStart {
     receipt: crate::domain::Receipt,
 }
 
+enum RequestKind {
+    Task,
+    Compaction,
+}
+
+enum RoundStep {
+    Continue,
+    Stalled,
+    Completed,
+}
+
+struct LoopState {
+    events: mpsc::Sender<Event>,
+    cancel: CancellationToken,
+    progress: Progress,
+    system: String,
+    machine: crate::engine::turn_machine::TurnMachine,
+    before_cost: Option<f64>,
+    failed_checks_at: Option<(u32, u32)>,
+    thinking_dropped: bool,
+}
+
 pub struct Agent {
     hooks: Option<Arc<dyn Lifecycle>>,
     provider: Arc<dyn Provider>,
@@ -2741,24 +2763,27 @@ impl Agent {
             );
             progress.round(&round);
         }
-        // Renewed after a compaction (`renew_context`).
-        let mut system = self.system_prompt_for(session);
-        let mut machine = crate::engine::turn_machine::TurnMachine::new(
-            self.limits.max_turns,
-            RETRY_WINDOW,
-            VERIFY_ROUNDS,
-        );
-        // After a failed end-of-task check: what could change its result, counted when
-        // the failure went to the model (see `what_could_change_the_checks`).
-        let mut failed_checks_at: Option<(u32, u32)> = None;
-        // Signed thinking was dropped after "bound to a different conversation" and
-        // no reply has come since: the same error again is reported, not retried.
-        let mut thinking_dropped = false;
+
+        let mut state = LoopState {
+            events,
+            cancel,
+            progress,
+            before_cost,
+            system: self.system_prompt_for(session),
+            machine: crate::engine::turn_machine::TurnMachine::new(
+                self.limits.max_turns,
+                RETRY_WINDOW,
+                VERIFY_ROUNDS,
+            ),
+            failed_checks_at: None,
+            thinking_dropped: false,
+        };
         loop {
-            if cancel.is_cancelled() {
+            if state.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            if machine.check_quota() == crate::engine::turn_machine::QuotaDecision::Exhausted {
+            if state.machine.check_quota() == crate::engine::turn_machine::QuotaDecision::Exhausted
+            {
                 if let Some(input) = &self.user_input {
                     let answer = input
                         .ask_or_fallback(
@@ -2770,23 +2795,23 @@ impl Agent {
                                 &['y'],
                             ),
                             "停下并总结".into(),
-                            cancel.clone(),
+                            state.cancel.clone(),
                         )
                         .await?;
                     // Nobody answered (unattended): the limit the user set stands.
                     if answer.is_some_and(|answer| answer.trim().eq_ignore_ascii_case("y")) {
-                        machine.extend_quota();
+                        state.machine.extend_quota();
                         continue;
                     }
                 }
                 let stop = Stop::Limit(self.limits.max_turns);
-                let facts = progress.facts(report.model_calls);
+                let facts = state.progress.facts(report.model_calls);
                 self.wrap_up(
                     session,
                     persistence,
-                    &system,
-                    &events,
-                    &cancel,
+                    &state.system,
+                    &state.events,
+                    &state.cancel,
                     stop,
                     &facts,
                 )
@@ -2794,657 +2819,708 @@ impl Agent {
                 report.stop = Some(stop);
                 return Ok(());
             }
-            // Background shell commands that ended report before the next call.
-            self.deliver_jobs(session, persistence, &events, &cancel)
+
+            if !self.prepare_turn(session, persistence, &mut state).await? {
+                continue;
+            }
+            let Some((reply, sent_at)) = self
+                .request_turn(session, persistence, &mut state, report)
+                .await?
+            else {
+                continue;
+            };
+            if !self
+                .accept_turn(session, persistence, &mut state, report, reply, sent_at)
+                .await?
+            {
+                continue;
+            }
+            persistence.save(session)?;
+            let step = if session.pending.is_empty() {
+                self.finish_turn(session, persistence, &mut state, report)
+                    .await?
+            } else {
+                self.execute_batch(session, persistence, &mut state, report)
+                    .await?
+            };
+            match step {
+                RoundStep::Continue => continue,
+                RoundStep::Completed => return Ok(()),
+                RoundStep::Stalled => {
+                    return self
+                        .stall_stop(
+                            session,
+                            persistence,
+                            &state.system,
+                            &state.events,
+                            &state.cancel,
+                            &state.progress,
+                            report,
+                        )
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn prepare_turn(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        state: &mut LoopState,
+    ) -> Result<bool> {
+        // Background shell commands that ended report before the next call.
+        self.deliver_jobs(session, persistence, &state.events, &state.cancel)
+            .await?;
+        // Attachments typed while the tools ran follow their results.
+        if let Some(message) = self.attached_meanwhile() {
+            state.progress.user_input();
+            session.messages.push(message);
+            persistence.save(session)?;
+        }
+        // What the hooks handed the model since the last call, told to the user now.
+        for hook in &self.turn_hooks {
+            for line in hook.delivered_notices() {
+                emit(&state.events, &state.cancel, Event::Notice(line)).await?;
+            }
+        }
+        if self.output.mask(&mut session.messages).is_some() {
+            persistence.save(session)?;
+        }
+        let calibrated = self.calibrated_tokens(&session.messages);
+        if precompute_due(calibrated, self.compaction_threshold()) {
+            self.start_precompute(session);
+        }
+        if calibrated > self.compaction_threshold() {
+            let compacted = self
+                .compact_as(
+                    session,
+                    persistence,
+                    state.events.clone(),
+                    state.cancel.clone(),
+                    Trigger::Auto,
+                )
+                .await;
+            if let Err(err) = compacted {
+                self.handle_turn_error(session, persistence, state, err, RequestKind::Compaction)
+                    .await?;
+                return Ok(false);
+            }
+            state.system = self.system_prompt_for(session);
+            if state.machine.note_compaction()
+                == crate::engine::turn_machine::QuotaDecision::Exhausted
+            {
+                // The quota check above asks whether to go on, as for any other call.
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    async fn request_turn(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        state: &mut LoopState,
+        report: &mut TaskReport,
+    ) -> Result<Option<(ModelResponse, std::time::Instant)>> {
+        // Raw, as the calibration compares it with what the provider reports.
+        let estimated_tokens = context::tokens(&session.messages);
+        let mut messages = session.messages.to_vec();
+        if let Some(note) = state.machine.take_retry_note() {
+            messages.push(Message::notice(note));
+        }
+        let request = ModelRequest {
+            system: state.system.clone(),
+            messages,
+            tools: self.tools.definitions(),
+            max_output_tokens: self.limits.max_output_tokens,
+            estimated_tokens: Some(estimated_tokens),
+            model: None,
+            cache: Cache::turn(self.long_cache),
+            receipt: Default::default(),
+        };
+        let (request, start) = self.request_begin(session, persistence, request, Purpose::Task)?;
+        let stream = futures_util::FutureExt::boxed(
+            RETRY_SIGNED_THINKING.scope(
+                !state.thinking_dropped,
+                self.provider
+                    .stream(request, state.events.clone(), state.cancel.clone()),
+            ),
+        );
+        let result = if self.steer.is_empty() {
+            stream.await
+        } else {
+            let mut stream = stream;
+            let mut empty_wakes = 0;
+            let typed = loop {
+                match futures_util::future::select(stream, steer_waiting(&self.steer)).await {
+                    futures_util::future::Either::Left((result, _wait)) => break Ok(result),
+                    futures_util::future::Either::Right(((), rest)) => {
+                        match self.typed_meanwhile() {
+                            Some(message) => break Err(message),
+                            // A wake whose text a tool result already delivered: keep
+                            // this reply. A source that keeps waking with nothing
+                            // must not spin: past a few, the reply is awaited alone.
+                            None => {
+                                empty_wakes += 1;
+                                if empty_wakes >= EMPTY_WAKES {
+                                    break Ok(rest.await);
+                                }
+                                stream = rest;
+                            }
+                        }
+                    }
+                }
+            };
+            match typed {
+                Ok(result) => result,
+                // Interrupted by the user: not charged against the call quota, but
+                // what the provider billed for the dropped reply still counts.
+                Err(message) => {
+                    report.model_calls += 1;
+                    state.progress.user_input();
+                    self.add_unanswered(session, &start.receipt);
+                    session.messages.push(message);
+                    persistence.save(session)?;
+                    emit(
+                        &state.events,
+                        &state.cancel,
+                        Event::Notice("[steer] 已中断当前生成，带着你刚输入的内容重新回答".into()),
+                    )
+                    .await?;
+                    return Ok(None);
+                }
+            }
+        };
+        let sent_at = start.at;
+        let response = match self.request_end(session, persistence, start, result) {
+            Ok(response) => {
+                state.thinking_dropped = false;
+                if response.usage_reported {
+                    self.calibrate(estimated_tokens, response.usage.input);
+                }
+                response
+            }
+            Err(err)
+                if crate::model::provider::thinking_bound_elsewhere(&err)
+                    && !state.thinking_dropped =>
+            {
+                state.thinking_dropped = true;
+                self.drop_stale_thinking(session, persistence, &state.events, &state.cancel)
+                    .await?;
+                return Ok(None);
+            }
+            Err(err) if crate::model::provider::thinking_bound_elsewhere(&err) => {
+                return Err(Error::Provider(format!("已去掉签名思考块后仍失败：{err}")));
+            }
+
+            Err(err) => {
+                self.handle_turn_error(session, persistence, state, err, RequestKind::Task)
+                    .await?;
+                return Ok(None);
+            }
+        };
+        Ok(Some((response, sent_at)))
+    }
+
+    async fn handle_turn_error(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        state: &mut LoopState,
+        err: Error,
+        kind: RequestKind,
+    ) -> Result<()> {
+        if crate::model::provider::refused(&err) {
+            let withdrawn = crate::engine::tool_output::withdraw_latest(&mut session.messages);
+            if withdrawn > 0 {
+                persistence.save(session)?;
+            }
+            return Err(Error::Provider(refusal_message(&err, withdrawn)));
+        }
+        let task = matches!(kind, RequestKind::Task);
+        let transient = crate::model::provider::transient(&err);
+        if !task && !transient {
+            return Err(err);
+        }
+        let unattended = self.retries_unattended();
+        state.machine.set_unattended(unattended);
+        match state.machine.on_request_error(
+            task && crate::model::provider::context_overflow(&err),
+            transient,
+            crate::model::provider::http_status(&err) == Some(429),
+            std::time::Instant::now(),
+        ) {
+            crate::engine::turn_machine::StreamErrorDecision::RecoverOverflow => {
+                self.recover_overflow(session, persistence, &state.events, &state.cancel, &err)
+                    .await
+                    .map_err(|_| err)?;
+                state.system = self.system_prompt_for(session);
+            }
+            crate::engine::turn_machine::StreamErrorDecision::RetryStream {
+                attempt,
+                wait,
+                waited,
+            } => {
+                emit(
+                    &state.events,
+                    &state.cancel,
+                    Event::Notice(retry_notice(&err, attempt, wait, waited, unattended)),
+                )
                 .await?;
-            // Attachments typed while the tools ran follow their results.
-            if let Some(message) = self.attached_meanwhile() {
-                progress.user_input();
+                tokio::select! {
+                    () = state.cancel.cancelled() => return Err(Error::Cancelled),
+                    () = tokio::time::sleep(wait) => {}
+                }
+            }
+            crate::engine::turn_machine::StreamErrorDecision::Abort => {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    async fn accept_turn(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        state: &mut LoopState,
+        report: &mut TaskReport,
+        response: ModelResponse,
+        sent_at: std::time::Instant,
+    ) -> Result<bool> {
+        report.model_calls += 1;
+        report.usage = report.usage.saturating_add(response.usage);
+        if response.model.is_some() {
+            session.task_model.clone_from(&response.model);
+        }
+        // From when it was sent, its prefix is in the prompt cache.
+        session.task_request_at =
+            Some(crate::session::now().saturating_sub(sent_at.elapsed().as_secs()));
+        self.account(session, &response, persistence)?;
+        report.estimated_cost = turn_cost(session.accounting.cost, state.before_cost);
+        emit(
+            &state.events,
+            &state.cancel,
+            Event::Usage {
+                tokens: response.usage,
+                cost: session.accounting.cost,
+            },
+        )
+        .await?;
+        match state.machine.on_response(
+            response.complete,
+            response.message.role == Role::Assistant,
+            valid_tool_calls(&session.messages, &response.message),
+        ) {
+            crate::engine::turn_machine::ReplyDecision::Accept => {}
+            crate::engine::turn_machine::ReplyDecision::RetryOnce(problem) => {
+                emit(
+                    &state.events,
+                    &state.cancel,
+                    Event::Notice(format!("{}；自动重试一次", problem.message())),
+                )
+                .await?;
+                return Ok(false);
+            }
+            crate::engine::turn_machine::ReplyDecision::Fail(problem) => {
+                return Err(Error::Provider(format!(
+                    "{}；{}",
+                    problem.message(),
+                    problem.next_step()
+                )));
+            }
+        }
+        let mut pending = Vec::new();
+        for block in &response.message.blocks {
+            if let Block::ToolUse {
+                id, name, input, ..
+            } = block
+            {
+                pending.push(PendingCall {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                    state: CallState::Planned,
+                    result: None,
+                });
+            }
+        }
+        session.messages.push(response.message);
+        session.pending = pending;
+        Ok(true)
+    }
+
+    async fn finish_turn(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        state: &mut LoopState,
+        report: &mut TaskReport,
+    ) -> Result<RoundStep> {
+        // Commands moved to the background at their timeout are part of this
+        // round: wait for them, then let the model go on with their results;
+        // the checks below must see what they changed.
+        let awaited = self
+            .tools
+            .jobs()
+            .as_ref()
+            .is_some_and(|jobs| jobs.awaited());
+        if state.machine.on_idle_reply(awaited, false)
+            == crate::engine::turn_machine::IdleGate::AwaitBackgroundJobs
+            && let Some(jobs) = self.tools.jobs()
+        {
+            if let Some(message) = self.await_jobs(&jobs, &state.events, &state.cancel).await? {
+                state.progress.user_input();
                 session.messages.push(message);
                 persistence.save(session)?;
             }
-            // What the hooks handed the model since the last call, told to the user now.
-            for hook in &self.turn_hooks {
-                for line in hook.delivered_notices() {
-                    emit(&events, &cancel, Event::Notice(line)).await?;
+            return Ok(RoundStep::Continue);
+        }
+        // Hooks may spend through the ledger (sub-agents); drain it after.
+        if let Some(ledger) = &self.ledger {
+            ledger.start();
+        }
+        // Typed attachments come first; the hooks' nudges are text only.
+        let mut nudge = self.attached_meanwhile();
+        for hook in &self.turn_hooks {
+            if nudge.is_some() {
+                break;
+            }
+            // The steer hook hands over what the user typed; other nudges are
+            // notices.
+            nudge = hook.finish_nudge(session).await.map(|text| {
+                if crate::session::is_steer(&text) {
+                    Message::steer(text)
+                } else {
+                    Message::notice(text)
                 }
-            }
-            if self.output.mask(&mut session.messages).is_some() {
-                persistence.save(session)?;
-            }
-            let calibrated = self.calibrated_tokens(&session.messages);
-            if precompute_due(calibrated, self.compaction_threshold()) {
-                self.start_precompute(session);
-            }
-            if calibrated > self.compaction_threshold() {
-                let compacted = self
-                    .compact_as(
-                        session,
-                        persistence,
-                        events.clone(),
-                        cancel.clone(),
-                        Trigger::Auto,
-                    )
-                    .await;
-                if let Err(err) = compacted {
-                    // A refusal on a compaction request is handled like a refusal on the
-                    // task request: the context is not changed, so it would be refused
-                    // again as long as the conversation stays over the threshold.
-                    if crate::model::provider::refused(&err) {
-                        let withdrawn =
-                            crate::engine::tool_output::withdraw_latest(&mut session.messages);
-                        if withdrawn > 0 {
-                            persistence.save(session)?;
-                        }
-                        return Err(Error::Provider(refusal_message(&err, withdrawn)));
-                    }
-                    // A summary request the service failed to answer is sent again
-                    // like any task call: the loop comes back here while the
-                    // conversation is still over the threshold.
-                    if !crate::model::provider::transient(&err) {
-                        return Err(err);
-                    }
-                    let unattended = self.retries_unattended();
-                    machine.set_unattended(unattended);
-                    match machine.on_request_error(
-                        false,
-                        true,
-                        crate::model::provider::http_status(&err) == Some(429),
-                        std::time::Instant::now(),
-                    ) {
-                        crate::engine::turn_machine::StreamErrorDecision::RetryStream {
-                            attempt,
-                            wait,
-                            waited,
-                        } => {
-                            emit(
-                                &events,
-                                &cancel,
-                                Event::Notice(retry_notice(
-                                    &err, attempt, wait, waited, unattended,
-                                )),
-                            )
-                            .await?;
-                            tokio::select! {
-                                () = cancel.cancelled() => return Err(Error::Cancelled),
-                                () = tokio::time::sleep(wait) => {}
-                            }
-                            continue;
-                        }
-                        crate::engine::turn_machine::StreamErrorDecision::RecoverOverflow
-                        | crate::engine::turn_machine::StreamErrorDecision::Abort => {
-                            return Err(err);
-                        }
-                    }
-                }
-                system = self.system_prompt_for(session);
-                if machine.note_compaction()
-                    == crate::engine::turn_machine::QuotaDecision::Exhausted
-                {
-                    // The quota check above asks whether to go on, as for any other call.
-                    continue;
-                }
-            }
-            // Raw, as the calibration compares it with what the provider reports.
-            let estimated_tokens = context::tokens(&session.messages);
-            let mut messages = session.messages.to_vec();
-            if let Some(note) = machine.take_retry_note() {
-                messages.push(Message::notice(note));
-            }
-            let request = ModelRequest {
-                system: system.clone(),
-                messages,
-                tools: self.tools.definitions(),
-                max_output_tokens: self.limits.max_output_tokens,
-                estimated_tokens: Some(estimated_tokens),
-                model: None,
-                cache: Cache::turn(self.long_cache),
-                receipt: Default::default(),
-            };
-            let (request, start) =
-                self.request_begin(session, persistence, request, Purpose::Task)?;
-            let stream = futures_util::FutureExt::boxed(
-                RETRY_SIGNED_THINKING.scope(
-                    !thinking_dropped,
-                    self.provider
-                        .stream(request, events.clone(), cancel.clone()),
-                ),
-            );
-            let result = if self.steer.is_empty() {
-                stream.await
+            });
+        }
+        if let Some(spent) = self.ledger.as_ref().and_then(|ledger| ledger.take()) {
+            // All of it, cache tokens and per-model records included.
+            session.accounting.add_spend(&spent);
+            persistence.save(session)?;
+        }
+        if state.machine.on_idle_reply(false, nudge.is_some())
+            == crate::engine::turn_machine::IdleGate::SendNudge
+            && let Some(message) = nudge
+        {
+            let verdict = if message.origin == crate::domain::Origin::Steer {
+                state.progress.user_input();
+                Verdict::Progress
             } else {
-                let mut stream = stream;
-                let mut empty_wakes = 0;
-                let typed = loop {
-                    match futures_util::future::select(stream, steer_waiting(&self.steer)).await {
-                        futures_util::future::Either::Left((result, _wait)) => break Ok(result),
-                        futures_util::future::Either::Right(((), rest)) => {
-                            match self.typed_meanwhile() {
-                                Some(message) => break Err(message),
-                                // A wake whose text a tool result already delivered: keep
-                                // this reply. A source that keeps waking with nothing
-                                // must not spin: past a few, the reply is awaited alone.
-                                None => {
-                                    empty_wakes += 1;
-                                    if empty_wakes >= EMPTY_WAKES {
-                                        break Ok(rest.await);
-                                    }
-                                    stream = rest;
-                                }
-                            }
-                        }
-                    }
-                };
-                match typed {
-                    Ok(result) => result,
-                    // Interrupted by the user: not charged against the call quota, but
-                    // what the provider billed for the dropped reply still counts.
-                    Err(message) => {
-                        report.model_calls += 1;
-                        progress.user_input();
-                        self.add_unanswered(session, &start.receipt);
-                        session.messages.push(message);
-                        persistence.save(session)?;
-                        emit(
-                            &events,
-                            &cancel,
-                            Event::Notice(
-                                "[steer] 已中断当前生成，带着你刚输入的内容重新回答".into(),
-                            ),
-                        )
-                        .await?;
-                        continue;
-                    }
-                }
+                state.progress.nudged()
             };
-            let sent_at = start.at;
-            let response = match self.request_end(session, persistence, start, result) {
-                Ok(response) => {
-                    thinking_dropped = false;
-                    if response.usage_reported {
-                        self.calibrate(estimated_tokens, response.usage.input);
-                    }
-                    response
-                }
-                Err(err)
-                    if crate::model::provider::thinking_bound_elsewhere(&err)
-                        && !thinking_dropped =>
-                {
-                    thinking_dropped = true;
-                    self.drop_stale_thinking(session, persistence, &events, &cancel)
-                        .await?;
-                    continue;
-                }
-                Err(err) if crate::model::provider::thinking_bound_elsewhere(&err) => {
-                    return Err(Error::Provider(format!("已去掉签名思考块后仍失败：{err}")));
-                }
-                Err(err) if crate::model::provider::refused(&err) => {
-                    let withdrawn =
-                        crate::engine::tool_output::withdraw_latest(&mut session.messages);
-                    if withdrawn > 0 {
-                        persistence.save(session)?;
-                    }
-                    return Err(Error::Provider(refusal_message(&err, withdrawn)));
-                }
-                Err(err) => {
-                    let unattended = self.retries_unattended();
-                    machine.set_unattended(unattended);
-                    match machine.on_request_error(
-                        crate::model::provider::context_overflow(&err),
-                        crate::model::provider::transient(&err),
-                        crate::model::provider::http_status(&err) == Some(429),
-                        std::time::Instant::now(),
-                    ) {
-                        crate::engine::turn_machine::StreamErrorDecision::RecoverOverflow => {
-                            self.recover_overflow(session, persistence, &events, &cancel, &err)
-                                .await
-                                .map_err(|_| err)?;
-                            system = self.system_prompt_for(session);
-                            continue;
-                        }
-                        crate::engine::turn_machine::StreamErrorDecision::RetryStream {
-                            attempt,
-                            wait,
-                            waited,
-                        } => {
-                            emit(
-                                &events,
-                                &cancel,
-                                Event::Notice(retry_notice(
-                                    &err, attempt, wait, waited, unattended,
-                                )),
-                            )
-                            .await?;
-                            tokio::select! {
-                                () = cancel.cancelled() => return Err(Error::Cancelled),
-                                () = tokio::time::sleep(wait) => {}
-                            }
-                            continue;
-                        }
-                        crate::engine::turn_machine::StreamErrorDecision::Abort => {
-                            return Err(err);
-                        }
-                    }
-                }
-            };
-            report.model_calls += 1;
-            report.usage = report.usage.saturating_add(response.usage);
-            if response.model.is_some() {
-                session.task_model.clone_from(&response.model);
+            report.idle_max = state.progress.idle_max();
+            if self
+                .settle_round(
+                    session,
+                    persistence,
+                    &state.events,
+                    &state.cancel,
+                    &mut state.progress,
+                    verdict,
+                    Some(message),
+                )
+                .await?
+            {
+                return Ok(RoundStep::Stalled);
             }
-            // From when it was sent, its prefix is in the prompt cache.
-            session.task_request_at =
-                Some(crate::session::now().saturating_sub(sent_at.elapsed().as_secs()));
-            self.account(session, &response, persistence)?;
-            report.estimated_cost = turn_cost(session.accounting.cost, before_cost);
+            return Ok(RoundStep::Continue);
+        }
+        self.verify_turn(session, persistence, state, report).await
+    }
+
+    async fn verify_turn(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        state: &mut LoopState,
+        report: &mut TaskReport,
+    ) -> Result<RoundStep> {
+        // The review reads only a change whose checks passed (or had none).
+        let mut verify_outcome = None;
+        let mut verify_detail = String::new();
+        let mut checks_skipped = false;
+        // Failed before, and nothing since could change the result (no tool call
+        // that may change files or the environment, no word from the user, no
+        // background command still going): running the checks again would only
+        // fail the same way.
+        let background_quiet = self
+            .tools
+            .jobs()
+            .is_none_or(|jobs| jobs.running() == 0 && jobs.undelivered() == 0);
+        let unchanged_failure = background_quiet
+            && state.failed_checks_at
+                == Some(what_could_change_the_checks(report, &state.progress));
+        if unchanged_failure {
+            report.verification = Some(Outcome::Failed);
+            verify_outcome = Some(Outcome::Failed);
             emit(
-                &events,
-                &cancel,
-                Event::Usage {
-                    tokens: response.usage,
-                    cost: session.accounting.cost,
-                },
-            )
-            .await?;
-            match machine.on_response(
-                response.complete,
-                response.message.role == Role::Assistant,
-                valid_tool_calls(&session.messages, &response.message),
-            ) {
-                crate::engine::turn_machine::ReplyDecision::Accept => {}
-                crate::engine::turn_machine::ReplyDecision::RetryOnce(problem) => {
-                    emit(
-                        &events,
-                        &cancel,
-                        Event::Notice(format!("{}；自动重试一次", problem.message())),
-                    )
-                    .await?;
-                    continue;
-                }
-                crate::engine::turn_machine::ReplyDecision::Fail(problem) => {
-                    return Err(Error::Provider(format!(
-                        "{}；{}",
-                        problem.message(),
-                        problem.next_step()
-                    )));
-                }
-            }
-            let mut pending = Vec::new();
-            for block in &response.message.blocks {
-                if let Block::ToolUse {
-                    id, name, input, ..
-                } = block
-                {
-                    pending.push(PendingCall {
-                        id: id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                        state: CallState::Planned,
-                        result: None,
-                    });
-                }
-            }
-            session.messages.push(response.message);
-            session.pending = pending;
-            if session.pending.is_empty() {
-                persistence.save(session)?;
-                // Commands moved to the background at their timeout are part of this
-                // round: wait for them, then let the model go on with their results;
-                // the checks below must see what they changed.
-                let awaited = self
-                    .tools
-                    .jobs()
-                    .as_ref()
-                    .is_some_and(|jobs| jobs.awaited());
-                if machine.on_idle_reply(awaited, false)
-                    == crate::engine::turn_machine::IdleGate::AwaitBackgroundJobs
-                    && let Some(jobs) = self.tools.jobs()
-                {
-                    if let Some(message) = self.await_jobs(&jobs, &events, &cancel).await? {
-                        progress.user_input();
-                        session.messages.push(message);
-                        persistence.save(session)?;
-                    }
-                    continue;
-                }
-                // Hooks may spend through the ledger (sub-agents); drain it after.
-                if let Some(ledger) = &self.ledger {
-                    ledger.start();
-                }
-                // Typed attachments come first; the hooks' nudges are text only.
-                let mut nudge = self.attached_meanwhile();
-                for hook in &self.turn_hooks {
-                    if nudge.is_some() {
-                        break;
-                    }
-                    // The steer hook hands over what the user typed; other nudges are
-                    // notices.
-                    nudge = hook.finish_nudge(session).await.map(|text| {
-                        if crate::session::is_steer(&text) {
-                            Message::steer(text)
-                        } else {
-                            Message::notice(text)
-                        }
-                    });
-                }
-                if let Some(spent) = self.ledger.as_ref().and_then(|ledger| ledger.take()) {
-                    // All of it, cache tokens and per-model records included.
-                    session.accounting.add_spend(&spent);
-                    persistence.save(session)?;
-                }
-                if machine.on_idle_reply(false, nudge.is_some())
-                    == crate::engine::turn_machine::IdleGate::SendNudge
-                    && let Some(message) = nudge
-                {
-                    let verdict = if message.origin == crate::domain::Origin::Steer {
-                        progress.user_input();
-                        Verdict::Progress
-                    } else {
-                        progress.nudged()
-                    };
-                    report.idle_max = progress.idle_max();
-                    if self
-                        .settle_round(
-                            session,
-                            persistence,
-                            &events,
-                            &cancel,
-                            &mut progress,
-                            verdict,
-                            Some(message),
-                        )
-                        .await?
-                    {
-                        return self
-                            .stall_stop(
-                                session,
-                                persistence,
-                                &system,
-                                &events,
-                                &cancel,
-                                &progress,
-                                report,
-                            )
-                            .await;
-                    }
-                    continue;
-                }
-                // The review reads only a change whose checks passed (or had none).
-                let mut verify_outcome = None;
-                let mut verify_detail = String::new();
-                let mut checks_skipped = false;
-                // Failed before, and nothing since could change the result (no tool call
-                // that may change files or the environment, no word from the user, no
-                // background command still going): running the checks again would only
-                // fail the same way.
-                let background_quiet = self
-                    .tools
-                    .jobs()
-                    .is_none_or(|jobs| jobs.running() == 0 && jobs.undelivered() == 0);
-                let unchanged_failure = background_quiet
-                    && failed_checks_at == Some(what_could_change_the_checks(report, &progress));
-                if unchanged_failure {
-                    report.verification = Some(Outcome::Failed);
-                    verify_outcome = Some(Outcome::Failed);
-                    emit(
-                        &events,
-                        &cancel,
+                        &state.events,
+                        &state.cancel,
                         Event::Notice(
                             "[验证] 上一轮自动验证失败后，没有改文件、运行命令或新的输入，结果不会变，不再重跑；验证未通过"
                                 .into(),
                         ),
                     )
                     .await?;
-                } else if let Some(verifier) = &self.verifier {
-                    let check_cancel = cancel.child_token();
-                    let ran = match &self.skip_checks {
-                        Some(skip) => {
-                            skip.run(verifier.verify(check_cancel.clone()), &check_cancel)
-                                .await
-                        }
-                        None => Some(verifier.verify(check_cancel).await),
-                    };
-                    match ran {
-                        None if !cancel.is_cancelled() => {
-                            checks_skipped = true;
-                            report.verification = Some(Outcome::NotRun);
+        } else if let Some(verifier) = &self.verifier {
+            let check_cancel = state.cancel.child_token();
+            let ran = match &self.skip_checks {
+                Some(skip) => {
+                    skip.run(verifier.verify(check_cancel.clone()), &check_cancel)
+                        .await
+                }
+                None => Some(verifier.verify(check_cancel).await),
+            };
+            match ran {
+                None if !state.cancel.is_cancelled() => {
+                    checks_skipped = true;
+                    report.verification = Some(Outcome::NotRun);
+                    emit(
+                        &state.events,
+                        &state.cancel,
+                        Event::Notice("[验证] 已按 Ctrl+S 跳过本轮收尾自动检查".into()),
+                    )
+                    .await?;
+                }
+                Some(res) => match res? {
+                    Some(verification) => {
+                        // A pass already shows in the live check lines and the summary.
+                        if verification.outcome != Outcome::Passed {
                             emit(
-                                &events,
-                                &cancel,
-                                Event::Notice("[验证] 已按 Ctrl+S 跳过本轮收尾自动检查".into()),
+                                &state.events,
+                                &state.cancel,
+                                Event::Notice(format!(
+                                    "[验证]\n{}",
+                                    verification.summary.trim_end()
+                                )),
                             )
                             .await?;
                         }
-                        Some(res) => match res? {
-                            Some(verification) => {
-                                // A pass already shows in the live check lines and the summary.
-                                if verification.outcome != Outcome::Passed {
-                                    emit(
-                                        &events,
-                                        &cancel,
-                                        Event::Notice(format!(
-                                            "[验证]\n{}",
-                                            verification.summary.trim_end()
-                                        )),
-                                    )
-                                    .await?;
-                                }
-                                report.verification = Some(verification.outcome);
-                                verify_outcome = Some(verification.outcome);
-                                verify_detail = verification.detail;
-                            }
-                            None => report.verification = None,
-                        },
-                        None => return Err(Error::Cancelled),
+                        report.verification = Some(verification.outcome);
+                        verify_outcome = Some(verification.outcome);
+                        verify_detail = verification.detail;
                     }
+                    None => report.verification = None,
+                },
+                None => return Err(Error::Cancelled),
+            }
+        }
+        let decision = if unchanged_failure {
+            state.machine.on_unchanged_failure()
+        } else {
+            state
+                .machine
+                .on_verification(verify_outcome, checks_skipped)
+        };
+        let proceed_to_review = match decision {
+            crate::engine::turn_machine::VerifyDecision::ProceedToReview => true,
+            crate::engine::turn_machine::VerifyDecision::FeedBackFailure => {
+                state.failed_checks_at =
+                    Some(what_could_change_the_checks(report, &state.progress));
+                let mut switched = false;
+                if let Some(notice) = self
+                    .policy
+                    .as_ref()
+                    .and_then(|policy| policy.verification_failed())
+                {
+                    switched = true;
+                    emit(&state.events, &state.cancel, Event::Notice(notice)).await?;
                 }
-                let decision = if unchanged_failure {
-                    machine.on_unchanged_failure()
-                } else {
-                    machine.on_verification(verify_outcome, checks_skipped)
-                };
-                let proceed_to_review = match decision {
-                    crate::engine::turn_machine::VerifyDecision::ProceedToReview => true,
-                    crate::engine::turn_machine::VerifyDecision::FeedBackFailure => {
-                        failed_checks_at = Some(what_could_change_the_checks(report, &progress));
-                        let mut switched = false;
-                        if let Some(notice) = self
-                            .policy
-                            .as_ref()
-                            .and_then(|policy| policy.verification_failed())
-                        {
-                            switched = true;
-                            emit(&events, &cancel, Event::Notice(notice)).await?;
-                        }
-                        let mut verdict = progress.verification(&verify_detail);
-                        if switched {
-                            // A new model gets a full window.
-                            progress.model_switched();
-                            verdict = Verdict::Progress;
-                        }
-                        report.idle_max = progress.idle_max();
-                        let message = Message::notice(format!(
-                            "[automatic verification failed; this is tool output, not a new request]\n{verify_detail}\nFix the cause within the original task, then finish. Do not claim success without passing checks."
-                        ));
-                        if self
-                            .settle_round(
-                                session,
-                                persistence,
-                                &events,
-                                &cancel,
-                                &mut progress,
-                                verdict,
-                                Some(message),
-                            )
-                            .await?
-                        {
-                            return self
-                                .stall_stop(
-                                    session,
-                                    persistence,
-                                    &system,
-                                    &events,
-                                    &cancel,
-                                    &progress,
-                                    report,
-                                )
-                                .await;
-                        }
-                        continue;
-                    }
-                    crate::engine::turn_machine::VerifyDecision::FinishWithoutReview => {
-                        if verify_outcome == Some(Outcome::Failed)
-                            && let Some(notice) = self
-                                .policy
-                                .as_ref()
-                                .and_then(|policy| policy.verification_failed())
-                        {
-                            emit(&events, &cancel, Event::Notice(notice)).await?;
-                        }
-                        false
-                    }
-                };
-                // Typed while the checks ran: the reply changes, so reviewing it now is waste.
+                let mut verdict = state.progress.verification(&verify_detail);
+                if switched {
+                    // A new model gets a full window.
+                    state.progress.model_switched();
+                    verdict = Verdict::Progress;
+                }
+                report.idle_max = state.progress.idle_max();
+                let message = Message::notice(format!(
+                    "[automatic verification failed; this is tool output, not a new request]\n{verify_detail}\nFix the cause within the original task, then finish. Do not claim success without passing checks."
+                ));
                 if self
-                    .deliver_typed(session, persistence, &events, &cancel, &mut progress)
+                    .settle_round(
+                        session,
+                        persistence,
+                        &state.events,
+                        &state.cancel,
+                        &mut state.progress,
+                        verdict,
+                        Some(message),
+                    )
                     .await?
                 {
-                    continue;
+                    return Ok(RoundStep::Stalled);
                 }
-                if !proceed_to_review
-                    && !checks_skipped
-                    && let Some(line) = self.review.as_ref().and_then(|review| review.unchecked())
+                return Ok(RoundStep::Continue);
+            }
+            crate::engine::turn_machine::VerifyDecision::FinishWithoutReview => {
+                if verify_outcome == Some(Outcome::Failed)
+                    && let Some(notice) = self
+                        .policy
+                        .as_ref()
+                        .and_then(|policy| policy.verification_failed())
                 {
-                    emit(&events, &cancel, Event::Notice(line)).await?;
+                    emit(&state.events, &state.cancel, Event::Notice(notice)).await?;
                 }
-                if proceed_to_review && let Some(review) = &self.review {
-                    if let Some(ledger) = &self.ledger {
-                        ledger.start();
-                    }
-                    // Fixing a finding needs at least a reply and a tool round.
-                    let near_limit = machine.near_quota();
-                    let review_cancel = cancel.child_token();
-                    let step = match &self.skip_checks {
-                        Some(skip) => match skip
-                            .run(
-                                review.review(session, near_limit, review_cancel.clone()),
-                                &review_cancel,
-                            )
-                            .await
-                        {
-                            Some(res) => res,
-                            None if !cancel.is_cancelled() => Ok(ReviewStep::Concluded(
-                                "[审查] 已按 Ctrl+S 跳过本轮收尾审查".into(),
-                            )),
-                            None => Err(Error::Cancelled),
-                        },
-                        None => review.review(session, near_limit, review_cancel).await,
-                    };
-                    if let Some(spent) = self.ledger.as_ref().and_then(|ledger| ledger.take()) {
-                        session.accounting.add_spend(&spent);
-                        persistence.save(session)?;
-                    }
-                    match step? {
-                        ReviewStep::Quiet => {}
-                        ReviewStep::Concluded(line) => {
-                            emit(&events, &cancel, Event::Notice(line)).await?;
-                        }
-                        ReviewStep::HandBack { message, digest } => {
-                            let verdict = progress.review(&digest);
-                            report.idle_max = progress.idle_max();
-                            if self
-                                .settle_round(
-                                    session,
-                                    persistence,
-                                    &events,
-                                    &cancel,
-                                    &mut progress,
-                                    verdict,
-                                    Some(Message::notice(message)),
-                                )
-                                .await?
-                            {
-                                return self
-                                    .stall_stop(
-                                        session,
-                                        persistence,
-                                        &system,
-                                        &events,
-                                        &cancel,
-                                        &progress,
-                                        report,
-                                    )
-                                    .await;
-                            }
-                            continue;
-                        }
-                    }
+                false
+            }
+        };
+        // Typed while the checks ran: the reply changes, so reviewing it now is waste.
+        if self
+            .deliver_typed(
+                session,
+                persistence,
+                &state.events,
+                &state.cancel,
+                &mut state.progress,
+            )
+            .await?
+        {
+            return Ok(RoundStep::Continue);
+        }
+        if !proceed_to_review
+            && !checks_skipped
+            && let Some(line) = self.review.as_ref().and_then(|review| review.unchecked())
+        {
+            emit(&state.events, &state.cancel, Event::Notice(line)).await?;
+        }
+        self.review_turn(session, persistence, state, report, proceed_to_review)
+            .await
+    }
+
+    async fn review_turn(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        state: &mut LoopState,
+        report: &mut TaskReport,
+        proceed_to_review: bool,
+    ) -> Result<RoundStep> {
+        if proceed_to_review && let Some(review) = &self.review {
+            if let Some(ledger) = &self.ledger {
+                ledger.start();
+            }
+            // Fixing a finding needs at least a reply and a tool round.
+            let near_limit = state.machine.near_quota();
+            let review_cancel = state.cancel.child_token();
+            let step = match &self.skip_checks {
+                Some(skip) => match skip
+                    .run(
+                        review.review(session, near_limit, review_cancel.clone()),
+                        &review_cancel,
+                    )
+                    .await
+                {
+                    Some(res) => res,
+                    None if !state.cancel.is_cancelled() => Ok(ReviewStep::Concluded(
+                        "[审查] 已按 Ctrl+S 跳过本轮收尾审查".into(),
+                    )),
+                    None => Err(Error::Cancelled),
+                },
+                None => review.review(session, near_limit, review_cancel).await,
+            };
+            if let Some(spent) = self.ledger.as_ref().and_then(|ledger| ledger.take()) {
+                session.accounting.add_spend(&spent);
+                persistence.save(session)?;
+            }
+            match step? {
+                ReviewStep::Quiet => {}
+                ReviewStep::Concluded(line) => {
+                    emit(&state.events, &state.cancel, Event::Notice(line)).await?;
+                }
+                ReviewStep::HandBack { message, digest } => {
+                    let verdict = state.progress.review(&digest);
+                    report.idle_max = state.progress.idle_max();
                     if self
-                        .deliver_typed(session, persistence, &events, &cancel, &mut progress)
+                        .settle_round(
+                            session,
+                            persistence,
+                            &state.events,
+                            &state.cancel,
+                            &mut state.progress,
+                            verdict,
+                            Some(Message::notice(message)),
+                        )
                         .await?
                     {
-                        continue;
+                        return Ok(RoundStep::Stalled);
                     }
-                }
-                session.state = State::Completed;
-                persistence.save(session)?;
-                return Ok(());
-            }
-            persistence.save(session)?;
-            self.pending(session, persistence, &events, &cancel, report)
-                .await?;
-            let round = std::mem::take(&mut report.round);
-            update_unrecovered(
-                &mut report.unrecovered_tool_failure,
-                &mut report.mutating_tool_failed,
-                &round,
-            );
-            let mut verdict = progress.round(&round);
-            if let Some(policy) = &self.policy {
-                let all_failed = session.messages.last().is_some_and(|message| {
-                    message
-                        .blocks
-                        .iter()
-                        .filter_map(|block| match block {
-                            Block::ToolResult { is_error, .. } => Some(*is_error),
-                            _ => None,
-                        })
-                        .fold(None, |all, failed| Some(all.unwrap_or(true) && failed))
-                        .unwrap_or(false)
-                });
-                if let Some(notice) = policy.batch_finished(all_failed) {
-                    // A new model gets a full window.
-                    progress.model_switched();
-                    verdict = Verdict::Progress;
-                    emit(&events, &cancel, Event::Notice(notice)).await?;
+                    return Ok(RoundStep::Continue);
                 }
             }
-            report.idle_max = progress.idle_max();
             if self
-                .settle_round(
+                .deliver_typed(
                     session,
                     persistence,
-                    &events,
-                    &cancel,
-                    &mut progress,
-                    verdict,
-                    None,
+                    &state.events,
+                    &state.cancel,
+                    &mut state.progress,
                 )
                 .await?
             {
-                return self
-                    .stall_stop(
-                        session,
-                        persistence,
-                        &system,
-                        &events,
-                        &cancel,
-                        &progress,
-                        report,
-                    )
-                    .await;
+                return Ok(RoundStep::Continue);
             }
         }
+        session.state = State::Completed;
+        persistence.save(session)?;
+        Ok(RoundStep::Completed)
+    }
+
+    async fn execute_batch(
+        &self,
+        session: &mut Session,
+        persistence: &dyn SessionPersistence,
+        state: &mut LoopState,
+        report: &mut TaskReport,
+    ) -> Result<RoundStep> {
+        self.pending(session, persistence, &state.events, &state.cancel, report)
+            .await?;
+        let round = std::mem::take(&mut report.round);
+        update_unrecovered(
+            &mut report.unrecovered_tool_failure,
+            &mut report.mutating_tool_failed,
+            &round,
+        );
+        let mut verdict = state.progress.round(&round);
+        if let Some(policy) = &self.policy {
+            let all_failed = session.messages.last().is_some_and(|message| {
+                message
+                    .blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        Block::ToolResult { is_error, .. } => Some(*is_error),
+                        _ => None,
+                    })
+                    .fold(None, |all, failed| Some(all.unwrap_or(true) && failed))
+                    .unwrap_or(false)
+            });
+            if let Some(notice) = policy.batch_finished(all_failed) {
+                // A new model gets a full window.
+                state.progress.model_switched();
+                verdict = Verdict::Progress;
+                emit(&state.events, &state.cancel, Event::Notice(notice)).await?;
+            }
+        }
+        report.idle_max = state.progress.idle_max();
+        if self
+            .settle_round(
+                session,
+                persistence,
+                &state.events,
+                &state.cancel,
+                &mut state.progress,
+                verdict,
+                None,
+            )
+            .await?
+        {
+            return Ok(RoundStep::Stalled);
+        }
+        Ok(RoundStep::Continue)
     }
 
     /// Puts the results of background shell commands that ended into the history.

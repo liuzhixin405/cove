@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     domain::{Error, Progress, Result},
     process,
-    safety::gates::{CheckRecord, Evidence},
+    safety::gates::{CheckDecision, CheckRecord, Evidence, ReuseSource},
     safety::permission::{Authorizer, Effect},
     session::workspace::Workspace,
 };
@@ -1254,13 +1254,7 @@ impl CommandVerifier {
         )
     }
 
-    fn record(
-        &self,
-        check: CheckRecord,
-        tree: Option<&str>,
-        scope: Option<&str>,
-        reuse: Option<&str>,
-    ) {
+    fn record(&self, check: CheckRecord, decision: CheckDecision<'_>, scope: Option<&str>) {
         if let Some(path) = &self.ledger {
             let mut line = serde_json::json!({
                 "time": crate::session::now(),
@@ -1269,9 +1263,9 @@ impl CommandVerifier {
                 "status": check.status,
                 "exit_code": check.exit_code,
                 "duration_ms": check.duration_ms,
-                "tree": tree,
+                "tree": decision.tree,
                 "dotnet_scope": scope,
-                "reuse_source": reuse,
+                "reuse_source": decision.reuse,
             });
             if let Some((session, task)) = self.evidence.as_ref().and_then(|e| e.task()) {
                 line["session_id"] = session.into();
@@ -1367,44 +1361,22 @@ impl CommandVerifier {
         if let (Some(evidence), Some(tree)) = (&self.evidence, &before) {
             evidence.snapshot_tree_passes(tree, commands);
         }
-        let judged = judged.or_else(|| before.clone());
         for command in commands {
-            let this_task = self
+            let decision = self
                 .evidence
                 .as_ref()
-                .is_some_and(|evidence| evidence.passed(command));
-            let same_content = judged.as_deref().is_some_and(|tree| {
-                self.evidence
-                    .as_ref()
-                    .is_some_and(|evidence| evidence.passed_at(tree, command))
-            });
-            let reuse = if this_task {
-                Some("task")
-            } else if same_content {
-                Some("same_content")
-            } else {
-                None
-            };
+                .map(|e| e.decide_check(command, before.as_deref(), judged.as_deref()))
+                .unwrap_or_default();
             let record = |check| {
-                let tree = if reuse == Some("same_content") {
-                    &judged
-                } else {
-                    &before
-                };
                 let scope = plan.dotnet_scope.filter(|_| command.starts_with("dotnet "));
-                self.record(check, tree.as_deref(), scope, reuse);
+                self.record(check, decision, scope);
             };
-            if reuse.is_some() {
-                // A pass of this task holds for the work tree now: keep it by content too.
-                if this_task && let (Some(evidence), Some(tree)) = (&self.evidence, &before) {
-                    evidence.record_tree_pass(tree, command);
-                }
+            if let Some(source) = decision.reuse {
                 summary.push_str(&format!(
                     "passed   {command} ({})\n",
-                    if this_task {
-                        "already run successfully after the last edit"
-                    } else {
-                        "already passed on this exact content"
+                    match source {
+                        ReuseSource::Task => "already run successfully after the last edit",
+                        ReuseSource::SameContent => "already passed on this exact content",
                     }
                 ));
                 record(CheckRecord {
@@ -1515,26 +1487,26 @@ impl CommandVerifier {
             }
             if output.code == Some(0) && !output.timed_out && output.stalled.is_none() {
                 if let Some(evidence) = &self.evidence {
-                    if let Some(tree) = &before {
-                        if work_tree_hash(&self.root, &cancel).await.as_ref() != Some(tree) {
-                            if cancel.is_cancelled() {
-                                return Err(Error::Cancelled);
-                            }
-                            evidence.invalidate_checks();
-                            record(CheckRecord {
-                                command: command.clone(),
-                                status: "invalidated".into(),
-                                exit_code: output.code,
-                                duration_ms,
-                                evidence: "检查期间工作区内容改变或无法确认".into(),
-                            });
-                            outcome = Outcome::NotRun;
-                            summary.push_str("检查期间工作区内容改变或无法确认，结果已失效\n");
-                            break;
+                    let after = match decision.tree {
+                        Some(_) => work_tree_hash(&self.root, &cancel).await,
+                        None => None,
+                    };
+                    if !evidence.record_gate_pass(command, decision.tree, after.as_deref()) {
+                        if cancel.is_cancelled() {
+                            return Err(Error::Cancelled);
                         }
-                        evidence.record_tree_pass(tree, command);
+                        evidence.invalidate_checks();
+                        record(CheckRecord {
+                            command: command.clone(),
+                            status: "invalidated".into(),
+                            exit_code: output.code,
+                            duration_ms,
+                            evidence: "检查期间工作区内容改变或无法确认".into(),
+                        });
+                        outcome = Outcome::NotRun;
+                        summary.push_str("检查期间工作区内容改变或无法确认，结果已失效\n");
+                        break;
                     }
-                    evidence.record_pass(command);
                 }
                 summary.push_str(&format!("passed   {command}\n"));
                 record(CheckRecord {
@@ -2472,14 +2444,36 @@ mod tests {
         };
         git(&root, &["add", "--all"]);
         let staged = git(&root, &["write-tree"]);
+        let last_check = || {
+            let lines = std::fs::read_to_string(data.path().join("checks.jsonl")).unwrap();
+            serde_json::from_str::<serde_json::Value>(lines.lines().last().unwrap()).unwrap()
+        };
+        // A partial commit runs on the whole work tree. Neither a fresh pass nor
+        // its task reuse should be registered against the staged subset.
+        write(&root, "unstaged.txt", "extra\n");
+        let work = work_tree_hash(&root, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_ne!(work, staged);
         assert_eq!(commit(staged.clone()).await.outcome, Outcome::Passed);
         assert_eq!(runs(), 1);
+        assert_eq!(last_check()["tree"], work);
+        assert!(last_check()["reuse_source"].is_null());
+        assert_eq!(commit(staged.clone()).await.outcome, Outcome::Passed);
+        assert_eq!(runs(), 1);
+        assert_eq!(last_check()["tree"], work);
+        assert_eq!(last_check()["reuse_source"], "task");
+        assert!(!evidence.passed_at(&staged, &verifier.commands[0]));
+
+        evidence.reset();
+        std::fs::remove_file(root.join("unstaged.txt")).unwrap();
+        assert_eq!(commit(staged.clone()).await.outcome, Outcome::Passed);
+        assert_eq!(runs(), 2);
         // The next task: its own passes start empty, the content's stay.
         evidence.reset();
+        write(&root, "unstaged.txt", "different\n");
         let again = commit(staged.clone()).await;
-        let lines = std::fs::read_to_string(data.path().join("checks.jsonl")).unwrap();
-        let reused: serde_json::Value =
-            serde_json::from_str(lines.lines().last().unwrap()).unwrap();
+        let reused = last_check();
         assert_eq!(reused["tree"], staged);
         assert_eq!(reused["reuse_source"], "same_content");
         assert_eq!(again.outcome, Outcome::Passed);
@@ -2490,7 +2484,7 @@ mod tests {
             "{}",
             again.summary
         );
-        assert_eq!(runs(), 1);
+        assert_eq!(runs(), 2);
         // Changed content is tested again.
         write(&root, "a.txt", "two\n");
         git(&root, &["add", "--all"]);
@@ -2499,7 +2493,7 @@ mod tests {
             commit(git(&root, &["write-tree"])).await.outcome,
             Outcome::Passed
         );
-        assert_eq!(runs(), 2);
+        assert_eq!(runs(), 3);
     }
 
     fn write(root: &Path, path: &str, text: &str) {
