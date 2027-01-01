@@ -1,0 +1,11 @@
+{
+  "file": "不是普通文件",
+  "size": "超过 1 MiB",
+  "changed": "读取时被修改",
+  "ignored": "已忽略项目配置 {}：{reason}",
+  "object": "已忽略项目配置 {}：不是 JSON 对象",
+  "invalid": "已忽略项目配置 {}：{err}",
+  "server": "项目配置 {}：未覆盖用户已配置的同名 MCP 服务 {srv_name}（运行 /config trust 后才允许覆盖）",
+  "untrusted": "项目配置 {}：已忽略未受信任的键：{}（运行 /config trust 并重启后生效）",
+  "unsupported": "项目配置 {}：已忽略 .cove.json 不支持的键：{}"
+}

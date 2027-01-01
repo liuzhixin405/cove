@@ -26,9 +26,13 @@ pub enum Protocol {
 }
 
 #[derive(Clone, Parser)]
-#[command(version = crate::build_id::label(), about ="Cove Rust preview: a permission-aware coding agent")]
+#[command(version = crate::build_id::label(), about = crate::tr!("cli.about"), help_template = crate::tr!("cli.template"), disable_help_flag = true, disable_version_flag = true)]
 pub struct Cli {
-    /// Run as an Agent Client Protocol v1 subprocess.
+    #[arg(short = 'h', long, action = clap::ArgAction::Help, help = crate::tr!("cli.help"))]
+    help: Option<bool>,
+    #[arg(short = 'V', long, action = clap::ArgAction::Version, help = crate::tr!("cli.version"))]
+    version: Option<bool>,
+    #[arg(help = crate::tr!("cli.acp"))]
     #[arg(
         long,
         conflicts_with_all = [
@@ -42,94 +46,98 @@ pub struct Cli {
         ]
     )]
     pub acp: bool,
-    /// One-shot prompt; piped stdin is appended (`cat log | cove -p "explain"`). Never reads approval answers from stdin.
+    #[arg(help = crate::tr!("cli.print"))]
     #[arg(short = 'p', long, conflicts_with = "prompt", num_args = 0..=1, default_missing_value = "", value_name = "PROMPT")]
     pub print: Option<String>,
-    /// Single task with local approval prompts when attached to a terminal.
+    #[arg(help = crate::tr!("cli.prompt"))]
     pub prompt: Option<String>,
-    /// Open a saved session (must match cwd, provider, model and token prices).
+    #[arg(help = crate::tr!("cli.resume"))]
     #[arg(short = 'r', long)]
     pub resume: Option<String>,
-    /// Attach a text file to the -p prompt (repeatable; at most 256 KiB each).
+    #[arg(help = crate::tr!("cli.files"))]
     #[arg(long = "file", value_name = "PATH", requires = "print")]
     pub files: Vec<PathBuf>,
-    /// Attach an image to the -p prompt (repeatable).
+    #[arg(help = crate::tr!("cli.images"))]
     #[arg(long = "image", value_name = "PATH", requires = "print")]
     pub images: Vec<PathBuf>,
-    /// Print the system prompt this invocation would use, then exit.
+    #[arg(help = crate::tr!("cli.dump_system_prompt"))]
     #[arg(long)]
     pub dump_system_prompt: bool,
-    /// Outbound proxy URL (http://, https://, socks5://, socks5h://), `system` or `none`;
-    /// config `proxy` [default: system proxy and HTTPS_PROXY/ALL_PROXY].
+    #[arg(help = crate::tr!("cli.proxy"))]
     #[arg(long, env = "COVE_PROXY")]
     pub proxy: Option<String>,
-    /// Echo trace events (model calls, tools, compactions) to stderr; config `debug`.
+    #[arg(help = crate::tr!("cli.debug"))]
     #[arg(short = 'd', long)]
     pub debug: bool,
-    /// Show complete tool results instead of their first lines; config `verbose`.
+    #[arg(help = crate::tr!("cli.verbose"))]
     #[arg(long)]
     pub verbose: bool,
-    /// Run the diagnostic checks (config, key, network, tools, data dir) and exit.
+    #[arg(help = crate::tr!("cli.doctor"))]
     #[arg(long)]
     pub doctor: bool,
-    /// Continue an interrupted task once, without interactive approval input.
+    #[arg(help = crate::tr!("cli.continue_task"))]
     #[arg(long = "continue", requires = "resume", conflicts_with_all = ["print", "prompt"])]
     pub continue_task: bool,
-    /// Private session/checkpoint directory, outside the workspace.
+    #[arg(help = crate::tr!("cli.data_dir"))]
     #[arg(long, env = "COVE_DATA_DIR")]
     pub data_dir: Option<PathBuf>,
-    /// Model context window in tokens [default: from the model table, else 32000].
+    #[arg(help = crate::tr!("cli.context_window"))]
     #[arg(long)]
     pub context_window: Option<usize>,
-    /// Legacy context limit in bytes (about 3 per token).
+    #[arg(help = crate::tr!("cli.context_bytes"))]
     #[arg(long, hide = true)]
     pub context_bytes: Option<usize>,
-    /// JSON config [default: <data-dir>/config.json when present]. Project config is never auto-loaded.
+    #[arg(help = crate::tr!("cli.config"))]
     #[arg(long, env = "COVE_CONFIG")]
     pub config: Option<PathBuf>,
-    /// Profile from the config's `profiles`; overrides `active_profile`.
+    #[arg(help = crate::tr!("cli.profile"))]
     #[arg(long, env = "COVE_PROFILE")]
     pub profile: Option<String>,
-    /// Permit configured MCP servers/hooks to request process authorization.
+    #[arg(help = crate::tr!("cli.trust_extensions"))]
     #[arg(long)]
     pub trust_extensions: bool,
-    /// Provider name (openai, anthropic, deepseek, glm, kimi, qwen, ...); replaces the configured provider.
+    #[arg(help = crate::tr!("cli.provider"))]
     #[arg(long, env = "COVE_PROVIDER")]
     pub provider: Option<String>,
+    #[arg(help = crate::tr!("cli.model"))]
     #[arg(long, env = "COVE_MODEL")]
     pub model: Option<String>,
-    /// Model of explore sub-agents: fast (default) or main (`explore_model`).
+    #[arg(help = crate::tr!("cli.explore_model"))]
     #[arg(long, value_name = "fast|main")]
     pub explore_model: Option<String>,
-    /// API root including /v1 when needed, not the final endpoint.
+    #[arg(help = crate::tr!("cli.base_url"))]
     #[arg(long, env = "COVE_BASE_URL")]
     pub base_url: Option<String>,
+    #[arg(help = crate::tr!("cli.cwd"))]
     #[arg(long, default_value = ".", value_name = "DIRECTORY")]
     pub cwd: PathBuf,
-    /// bypass (default) allows all but deny rules and catastrophic commands, and still asks the user questions; auto allows the same and never asks (unattended); default asks for writes outside the project, extension processes, network beyond web reads and shell lines that write, delete, push, install, change system settings, end processes or run unreadable code; plan is read-only [default: bypass].
+    #[arg(help = crate::tr!("cli.permission"))]
     #[arg(long, value_enum)]
     pub permission: Option<Mode>,
-    /// Model requests per task; 0 means no limit [default: no limit; a task stops when it makes no progress].
+    #[arg(help = crate::tr!("cli.max_turns"))]
     #[arg(long)]
     pub max_turns: Option<u32>,
-    /// Task time limit in seconds [default: no limit].
+    #[arg(help = crate::tr!("cli.timeout"))]
     #[arg(long)]
     pub timeout: Option<u64>,
-    /// Output token limit per model request [default: the model's own limit].
+    #[arg(help = crate::tr!("cli.max_output_tokens"))]
     #[arg(long)]
     pub max_output_tokens: Option<u32>,
+    #[arg(help = crate::tr!("cli.input_price"))]
     #[arg(long)]
     pub input_price: Option<f64>,
+    #[arg(help = crate::tr!("cli.output_price"))]
     #[arg(long)]
     pub output_price: Option<f64>,
-    /// List saved sessions of this workspace (`all`: every workspace) and exit.
+    #[arg(help = crate::tr!("cli.list_sessions"))]
     #[arg(long, value_name = "all", num_args = 0..=1, default_missing_value = "project")]
     pub list_sessions: Option<String>,
-    /// No background memory extraction or automatic dream consolidation.
+    #[arg(help = crate::tr!("cli.no_auto"))]
     #[arg(long)]
     pub no_auto: bool,
 }
 
+#[derive(Clone, Copy)]
 struct ProviderInfo {
     name: &'static str,
     display: &'static str,
@@ -141,163 +149,165 @@ struct ProviderInfo {
 }
 
 /// Provider names, default API roots and their key environment variables.
-const PROVIDERS: &[ProviderInfo] = &[
-    p(
-        "deepseek",
-        "DeepSeek",
-        Some("DeepSeek"),
-        Some("deepseek-v4-pro"),
-        Protocol::Openai,
-        "https://api.deepseek.com/v1",
-        &["DEEPSEEK_API_KEY"],
-    ),
-    p(
-        "openai",
-        "OpenAI API",
-        Some("OpenAI"),
-        Some("gpt-4o"),
-        Protocol::Openai,
-        "https://api.openai.com/v1",
-        &["OPENAI_API_KEY"],
-    ),
-    p(
-        "anthropic",
-        "Anthropic API",
-        Some("Anthropic Claude"),
-        Some("claude-sonnet-5-6"),
-        Protocol::Anthropic,
-        "https://api.anthropic.com/v1",
-        &["ANTHROPIC_API_KEY"],
-    ),
-    p(
-        "glm",
-        "glm",
-        Some("智谱 GLM"),
-        None,
-        Protocol::Openai,
-        "https://open.bigmodel.cn/api/paas/v4",
-        &["GLM_API_KEY", "ZHIPU_API_KEY", "BIGMODEL_API_KEY"],
-    ),
-    p(
-        "kimi",
-        "kimi",
-        Some("月之暗面 Kimi"),
-        None,
-        Protocol::Openai,
-        "https://api.moonshot.cn/v1",
-        &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
-    ),
-    p(
-        "qwen",
-        "qwen",
-        Some("阿里云通义千问 Qwen (DashScope)"),
-        None,
-        Protocol::Openai,
-        "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        &["QWEN_API_KEY", "DASHSCOPE_API_KEY"],
-    ),
-    p(
-        "doubao",
-        "doubao",
-        Some("火山引擎豆包 Doubao (Ark)"),
-        None,
-        Protocol::Openai,
-        "https://ark.cn-beijing.volces.com/api/v3",
-        &["DOUBAO_API_KEY", "ARK_API_KEY", "VOLCENGINE_API_KEY"],
-    ),
-    p(
-        "openrouter",
-        "OpenRouter",
-        Some("OpenRouter"),
-        None,
-        Protocol::Openai,
-        "https://openrouter.ai/api/v1",
-        &["OPENROUTER_API_KEY"],
-    ),
-    p(
-        "siliconflow",
-        "siliconflow",
-        Some("硅基流动 SiliconFlow"),
-        None,
-        Protocol::Openai,
-        "https://api.siliconflow.cn/v1",
-        &["SILICONFLOW_API_KEY"],
-    ),
-    p(
-        "openai-compatible",
-        "OpenAI 兼容端点",
-        Some("其他 OpenAI 兼容接口（本地或网关）"),
-        Some("gpt-4o"),
-        Protocol::Openai,
-        "https://api.openai.com/v1",
-        &["OPENAI_API_KEY"],
-    ),
-    p(
-        "openai-responses",
-        "OpenAI Responses",
-        Some("OpenAI Responses（需指定模型）"),
-        None,
-        Protocol::Responses,
-        "https://api.openai.com/v1",
-        &["OPENAI_API_KEY"],
-    ),
-    p(
-        "bedrock",
-        "Amazon Bedrock",
-        None,
-        Some("anthropic.claude-sonnet-5"),
-        Protocol::Anthropic,
-        "",
-        &["AWS_BEARER_TOKEN_BEDROCK"],
-    ),
-    p(
-        "groq",
-        "groq",
-        None,
-        None,
-        Protocol::Openai,
-        "https://api.groq.com/openai/v1",
-        &["GROQ_API_KEY"],
-    ),
-    p(
-        "together",
-        "together",
-        None,
-        None,
-        Protocol::Openai,
-        "https://api.together.xyz/v1",
-        &["TOGETHER_API_KEY"],
-    ),
-    p(
-        "fireworks",
-        "fireworks",
-        None,
-        None,
-        Protocol::Openai,
-        "https://api.fireworks.ai/inference/v1",
-        &["FIREWORKS_API_KEY"],
-    ),
-    p(
-        "xai",
-        "xai",
-        None,
-        None,
-        Protocol::Openai,
-        "https://api.x.ai/v1",
-        &["XAI_API_KEY", "GROK_API_KEY"],
-    ),
-    p(
-        "mistral",
-        "mistral",
-        None,
-        None,
-        Protocol::Openai,
-        "https://api.mistral.ai/v1",
-        &["MISTRAL_API_KEY"],
-    ),
-];
+fn providers() -> [ProviderInfo; 17] {
+    [
+        p(
+            "deepseek",
+            "DeepSeek",
+            Some("DeepSeek"),
+            Some("deepseek-v4-pro"),
+            Protocol::Openai,
+            "https://api.deepseek.com/v1",
+            &["DEEPSEEK_API_KEY"],
+        ),
+        p(
+            "openai",
+            "OpenAI API",
+            Some("OpenAI"),
+            Some("gpt-4o"),
+            Protocol::Openai,
+            "https://api.openai.com/v1",
+            &["OPENAI_API_KEY"],
+        ),
+        p(
+            "anthropic",
+            "Anthropic API",
+            Some("Anthropic Claude"),
+            Some("claude-sonnet-5-6"),
+            Protocol::Anthropic,
+            "https://api.anthropic.com/v1",
+            &["ANTHROPIC_API_KEY"],
+        ),
+        p(
+            "glm",
+            "glm",
+            Some(crate::tr!("config.glm")),
+            None,
+            Protocol::Openai,
+            "https://open.bigmodel.cn/api/paas/v4",
+            &["GLM_API_KEY", "ZHIPU_API_KEY", "BIGMODEL_API_KEY"],
+        ),
+        p(
+            "kimi",
+            "kimi",
+            Some(crate::tr!("config.kimi")),
+            None,
+            Protocol::Openai,
+            "https://api.moonshot.cn/v1",
+            &["KIMI_API_KEY", "MOONSHOT_API_KEY"],
+        ),
+        p(
+            "qwen",
+            "qwen",
+            Some(crate::tr!("config.qwen")),
+            None,
+            Protocol::Openai,
+            "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            &["QWEN_API_KEY", "DASHSCOPE_API_KEY"],
+        ),
+        p(
+            "doubao",
+            "doubao",
+            Some(crate::tr!("config.doubao")),
+            None,
+            Protocol::Openai,
+            "https://ark.cn-beijing.volces.com/api/v3",
+            &["DOUBAO_API_KEY", "ARK_API_KEY", "VOLCENGINE_API_KEY"],
+        ),
+        p(
+            "openrouter",
+            "OpenRouter",
+            Some("OpenRouter"),
+            None,
+            Protocol::Openai,
+            "https://openrouter.ai/api/v1",
+            &["OPENROUTER_API_KEY"],
+        ),
+        p(
+            "siliconflow",
+            "siliconflow",
+            Some(crate::tr!("config.silicon")),
+            None,
+            Protocol::Openai,
+            "https://api.siliconflow.cn/v1",
+            &["SILICONFLOW_API_KEY"],
+        ),
+        p(
+            "openai-compatible",
+            crate::tr!("config.compatible"),
+            Some(crate::tr!("config.other")),
+            Some("gpt-4o"),
+            Protocol::Openai,
+            "https://api.openai.com/v1",
+            &["OPENAI_API_KEY"],
+        ),
+        p(
+            "openai-responses",
+            "OpenAI Responses",
+            Some(crate::tr!("config.responses")),
+            None,
+            Protocol::Responses,
+            "https://api.openai.com/v1",
+            &["OPENAI_API_KEY"],
+        ),
+        p(
+            "bedrock",
+            "Amazon Bedrock",
+            None,
+            Some("anthropic.claude-sonnet-5"),
+            Protocol::Anthropic,
+            "",
+            &["AWS_BEARER_TOKEN_BEDROCK"],
+        ),
+        p(
+            "groq",
+            "groq",
+            None,
+            None,
+            Protocol::Openai,
+            "https://api.groq.com/openai/v1",
+            &["GROQ_API_KEY"],
+        ),
+        p(
+            "together",
+            "together",
+            None,
+            None,
+            Protocol::Openai,
+            "https://api.together.xyz/v1",
+            &["TOGETHER_API_KEY"],
+        ),
+        p(
+            "fireworks",
+            "fireworks",
+            None,
+            None,
+            Protocol::Openai,
+            "https://api.fireworks.ai/inference/v1",
+            &["FIREWORKS_API_KEY"],
+        ),
+        p(
+            "xai",
+            "xai",
+            None,
+            None,
+            Protocol::Openai,
+            "https://api.x.ai/v1",
+            &["XAI_API_KEY", "GROK_API_KEY"],
+        ),
+        p(
+            "mistral",
+            "mistral",
+            None,
+            None,
+            Protocol::Openai,
+            "https://api.mistral.ai/v1",
+            &["MISTRAL_API_KEY"],
+        ),
+    ]
+}
 
-const fn p(
+fn p(
     name: &'static str,
     display: &'static str,
     setup: Option<&'static str>,
@@ -344,8 +354,8 @@ pub fn default_model(provider: &str) -> Option<&'static str> {
 }
 
 pub(crate) fn setup_choices() -> impl Iterator<Item = (&'static str, &'static str)> {
-    PROVIDERS
-        .iter()
+    providers()
+        .into_iter()
         .filter_map(|p| p.setup.map(|label| (p.name, label)))
 }
 
@@ -368,26 +378,22 @@ pub fn data_dir(cli: &Cli) -> anyhow::Result<PathBuf> {
         Some(path) => Ok(path.clone()),
         None => {
             let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "请用 --data-dir 指定数据目录，或设置主目录环境变量（USERPROFILE/HOME）"
-                    )
-                })?;
+                .ok_or_else(|| anyhow::anyhow!(crate::trf!("config.home")))?;
             Ok(PathBuf::from(home).join(".cove"))
         }
     }
 }
 
-fn provider_info(name: &str) -> Option<&'static ProviderInfo> {
+fn provider_info(name: &str) -> Option<ProviderInfo> {
     let name = name.trim().to_ascii_lowercase();
     let name = ALIASES
         .iter()
         .find(|(alias, _)| *alias == name)
         .map_or(name.as_str(), |(_, canonical)| canonical);
-    PROVIDERS.iter().find(|info| info.name == name)
+    providers().into_iter().find(|info| info.name == name)
 }
 
-fn default_base_url(info: &ProviderInfo) -> String {
+fn default_base_url(info: ProviderInfo) -> String {
     if info.name != "bedrock" {
         return info.base_url.into();
     }
@@ -545,6 +551,7 @@ const PROFILE_KEYS: &[&str] = &[
 /// Retired keys, accepted silently so an older config stays quiet.
 const LEGACY_KEYS: &[&str] = &["telemetry", "thinking_tokens"];
 const ROOT_KEYS: &[&str] = &[
+    "language",
     "active_profile",
     "profiles",
     "model_context_windows",
@@ -632,22 +639,16 @@ impl FileConfig {
         path: &Path,
         warnings: &mut Vec<String>,
     ) -> anyhow::Result<(Self, Value)> {
-        anyhow::ensure!(
-            value.get("base_url").is_none(),
-            "config：请把顶层的 \"base_url\" 移到 \"provider\" 中：{{\"base_url\": ...}}"
-        );
+        anyhow::ensure!(value.get("base_url").is_none(), crate::tr!("config.base"));
         let unknown = unknown_keys(&value);
         if !unknown.is_empty() {
-            warnings.push(format!(
-                "config：已忽略 cove 不支持的键：{}",
-                unknown.join(", ")
-            ));
+            warnings.push(crate::trf!("config.unknown", unknown.join(", ")));
         }
         if has_api_key(&value) {
             warn_if_shared(path, warnings);
         }
         let parsed = serde_json::from_value(value.clone())
-            .with_context(|| format!("解析配置文件 {} 失败", crate::paths::display(path)))?;
+            .with_context(|| crate::trf!("config.parse", crate::paths::display(path)))?;
         Ok((parsed, value))
     }
 
@@ -662,10 +663,7 @@ impl FileConfig {
         };
         let profile = self.profiles.remove(&name).ok_or_else(|| {
             let known: Vec<_> = self.profiles.keys().map(String::as_str).collect();
-            anyhow::anyhow!(
-                "配置中没有 profile {name:?}；已配置的有：[{}]",
-                known.join(", ")
-            )
+            anyhow::anyhow!(crate::trf!("config.missing_profile", known.join(", ")))
         })?;
         Ok((Some(name), profile.over(root)))
     }
@@ -675,14 +673,14 @@ impl FileConfig {
 pub fn read_json_file(path: &Path) -> anyhow::Result<Value> {
     let mut data = Vec::new();
     std::fs::File::open(path)
-        .with_context(|| format!("打开配置文件 {} 失败", crate::paths::display(path)))?
+        .with_context(|| crate::trf!("config.open", crate::paths::display(path)))?
         .take(64 * 1024 + 1)
         .read_to_end(&mut data)?;
-    anyhow::ensure!(data.len() <= 64 * 1024, "配置文件超过 64 KiB");
+    anyhow::ensure!(data.len() <= 64 * 1024, crate::tr!("config.size"));
     // Windows PowerShell 5.1 writes UTF-8 with a BOM.
     let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data);
     serde_json::from_slice(data)
-        .with_context(|| format!("解析配置文件 {} 失败", crate::paths::display(path)))
+        .with_context(|| crate::trf!("config.parse", crate::paths::display(path)))
 }
 
 /// Writes the user config atomically (owner-only on Unix: it may hold API keys).
@@ -728,7 +726,7 @@ fn unknown_keys(value: &Value) -> Vec<String> {
     let profile_keys: Vec<&str> = root
         .iter()
         .copied()
-        .filter(|key| !matches!(*key, "active_profile" | "profiles"))
+        .filter(|key| !matches!(*key, "active_profile" | "profiles" | "language"))
         .collect();
     if let Some(profiles) = value.get("profiles").and_then(Value::as_object) {
         for (name, profile) in profiles {
@@ -765,10 +763,7 @@ fn has_api_key(value: &Value) -> bool {
 fn warn_if_shared(path: &Path, warnings: &mut Vec<String>) {
     use std::os::unix::fs::PermissionsExt;
     if std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o077 != 0) {
-        warnings.push(format!(
-            "config：{} 含有 API key，但其他用户可读；请运行 chmod 600",
-            crate::paths::display(&path)
-        ));
+        warnings.push(crate::trf!("config.readable", crate::paths::display(&path)));
     }
 }
 
@@ -777,9 +772,7 @@ fn warn_if_shared(_: &Path, _: &mut Vec<String>) {}
 
 /// Permission modes; the older names `ask` and `readonly` stay accepted.
 fn parse_mode(raw: &str) -> anyhow::Result<Mode> {
-    Mode::parse(raw).ok_or_else(|| {
-        anyhow::anyhow!("未知的 permission_mode {raw:?}；可用值：default、plan、auto、bypass")
-    })
+    Mode::parse(raw).ok_or_else(|| anyhow::anyhow!(crate::trf!("config.mode")))
 }
 
 /// A boolean config key of the effective config (root overlaid by the profile).
@@ -798,6 +791,9 @@ fn effective_json(raw: &Value, profile: Option<&str>) -> Value {
         ))
     }) {
         for (key, value) in keys {
+            if key == "language" {
+                continue;
+            }
             merged.insert(key.clone(), value.clone());
         }
     }
@@ -915,17 +911,19 @@ impl Settings {
             .filter(|key| {
                 !matches!(
                     *key,
-                    "profiles" | "active_profile" | "proxy" | "model_context_windows"
+                    "profiles" | "active_profile" | "proxy" | "model_context_windows" | "language"
                 )
             })
             .filter(|key| self.file.get(*key) != next.file.get(*key))
             .collect();
         if self.permission != next.permission {
-            changed.push("permission_mode（当前权限不变，可用 /mode 修改）");
+            changed.push(crate::tr!("config.permission"));
         }
         if !changed.is_empty() {
-            next.warnings
-                .push(format!("以下配置需重启后生效：{}", changed.join("、")));
+            next.warnings.push(crate::trf!(
+                "config.restart",
+                changed.join(crate::tr!("core.separator"))
+            ));
         }
         if self.max_turns != next.max_turns
             || self.subagent_max_turns != next.subagent_max_turns
@@ -935,7 +933,7 @@ impl Settings {
             || self.protocol != next.protocol
             || self.compact_ahead() != next.compact_ahead()
         {
-            next.warnings.push("新限额从下一任务及新建子代理生效；收尾检查和内置审查仍使用启动时的配置，重启后更新".into());
+            next.warnings.push(crate::tr!("config.limits").into());
         }
         self.runtime = next.runtime;
         next.warnings
@@ -1048,10 +1046,7 @@ impl Settings {
     }
 
     fn local_window_notice(&self) -> String {
-        format!(
-            "本地服务报告的上下文窗口为 {} tokens，已按此调整（配置 context_window 可固定）",
-            self.context_window
-        )
+        crate::trf!("config.window", self.context_window)
     }
 
     /// Like `load`, with `raw` as the config file content; lets a live change be
@@ -1086,17 +1081,16 @@ impl Settings {
             .as_ref()
             .is_some_and(|c| !c.applied.is_empty())
         {
-            file =
-                serde_json::from_value(raw.clone()).context("parse project config .cove.json")?;
+            file = serde_json::from_value(raw.clone()).context(crate::tr!("config.project"))?;
         }
         anyhow::ensure!(
             cli.profile.is_none() || config_path.is_some(),
-            "--profile requires a config file"
+            crate::tr!("config.profile_file")
         );
         let (profile, config) = file.resolve(cli.profile)?;
         let file_json = effective_json(&raw, profile.as_deref());
         let mut file: FileConfig =
-            serde_json::from_value(file_json.clone()).context("parse effective configuration")?;
+            serde_json::from_value(file_json.clone()).context(crate::tr!("config.effective"))?;
         let debug = cli.debug || flag(&file_json, "debug");
         let proxy = cli
             .proxy
@@ -1138,14 +1132,14 @@ impl Settings {
             Some(url) => normalize_base_url(&url, protocol),
             None => match info {
                 Some(info) => default_base_url(info),
-                None => anyhow::bail!(
-                    "未知的 provider {provider_name:?} 需要设置 \"base_url\"；已知的有：{}",
-                    PROVIDERS
+                None => anyhow::bail!(crate::trf!(
+                    "config.unknown_provider",
+                    providers()
                         .iter()
                         .map(|info| info.name)
                         .collect::<Vec<_>>()
                         .join(", ")
-                ),
+                )),
             },
         };
         let model = cli
@@ -1154,8 +1148,8 @@ impl Settings {
             .map(|model| model.trim().to_owned())
             .filter(|model| !model.is_empty() && !model.eq_ignore_ascii_case("auto"))
             .or_else(|| default_model(info?.name).map(String::from))
-            .ok_or_else(|| NeedsSetup("请设置 --model、COVE_MODEL 或配置中的 \"model\"".into()))?;
-        anyhow::ensure!(!model.is_empty(), "model 不能为空");
+            .ok_or_else(|| NeedsSetup(crate::tr!("config.model").into()))?;
+        anyhow::ensure!(!model.is_empty(), crate::tr!("config.empty"));
 
         // COVE_API_KEY > provider.api_key > provider variables. Keys masked
         // by an earlier save ("sk-1****abcd") are never sent.
@@ -1193,12 +1187,7 @@ impl Settings {
                     (!keys.is_empty()).then(|| (keys, (*name).to_owned()))
                 })
             })
-            .ok_or_else(|| {
-                NeedsSetup(format!(
-                    "请设置 COVE_API_KEY、{} 或配置中的 \"provider.api_key\"",
-                    env_names.join(", ")
-                ))
-            })?;
+            .ok_or_else(|| NeedsSetup(crate::trf!("config.key", env_names.join(", "))))?;
         let (api_keys, key_source) = api_keys;
         let api_key = api_keys[0].clone();
         let thinking = match config.thinking.as_deref().map(str::trim) {
@@ -1208,7 +1197,7 @@ impl Settings {
                     crate::model::provider::Thinking::Adaptive
                 }
                 "disabled" | "off" => crate::model::provider::Thinking::Disabled,
-                other => anyhow::bail!("thinking 只能是 adaptive 或 disabled，而不是 {other:?}"),
+                other => anyhow::bail!(crate::trf!("config.thinking")),
             }),
         };
         let effort = match config.effort.as_deref().map(str::trim) {
@@ -1217,11 +1206,11 @@ impl Settings {
                 let value = value.to_ascii_lowercase();
                 anyhow::ensure!(
                     !matches!(protocol, Protocol::Responses) || value != "max",
-                    "OpenAI Responses 不支持 effort=max，请改用模型支持的强度"
+                    crate::tr!("config.effort_max")
                 );
                 anyhow::ensure!(
                     matches!(value.as_str(), "low" | "medium" | "high" | "xhigh" | "max"),
-                    "effort 只能是 low、medium、high、xhigh 或 max"
+                    crate::tr!("config.effort")
                 );
                 Some(value)
             }
@@ -1242,7 +1231,7 @@ impl Settings {
         {
             None | Some("fast") => true,
             Some("main") => false,
-            Some(other) => anyhow::bail!("explore_model 只能是 fast 或 main，而不是 {other:?}"),
+            Some(other) => anyhow::bail!(crate::trf!("config.explore")),
         };
 
         let interactive = !cli.acp && cli.print.is_none() && !cli.continue_task;
@@ -1250,7 +1239,7 @@ impl Settings {
         let prompt = cli.print.or(cli.prompt);
         anyhow::ensure!(
             prompt.as_ref().is_none_or(|p| !p.trim().is_empty()),
-            "prompt cannot be empty"
+            crate::tr!("config.prompt")
         );
         let context_window = cli
             .context_window
@@ -1284,7 +1273,7 @@ impl Settings {
         let timeout = match (cli.timeout, config.max_turn_minutes) {
             (Some(seconds), _) => Some(seconds),
             (None, Some(minutes)) => {
-                anyhow::ensure!(minutes > 0, "max_turn_minutes 必须为正数");
+                anyhow::ensure!(minutes > 0, crate::tr!("config.minutes"));
                 Some(minutes.saturating_mul(60))
             }
             (None, None) => None,
@@ -1297,7 +1286,7 @@ impl Settings {
             Some(bytes) => {
                 anyhow::ensure!(
                     (16384..=524288).contains(&bytes),
-                    "context bytes must be 16384..524288"
+                    crate::tr!("config.bytes")
                 );
                 bytes / 3
             }
@@ -1306,7 +1295,7 @@ impl Settings {
         };
         anyhow::ensure!(
             timeout != Some(0) && max_output_tokens > 0,
-            "limits must be positive"
+            crate::tr!("config.positive")
         );
         // Prices are a pair: any command-line price replaces both configured prices.
         let price_pair = if cli.input_price.is_some() || cli.output_price.is_some() {
@@ -1323,7 +1312,7 @@ impl Settings {
             // Built-in list prices; unknown models stay "cost unknown".
             (None, None) if crate::model::provider::supports_reported_cost(&base_url) => None,
             (None, None) => crate::model::models::prices(&model),
-            _ => anyhow::bail!("请同时提供两个有限的非负 token 价格（input_price、output_price）"),
+            _ => anyhow::bail!(crate::trf!("config.prices")),
         };
         let permission = match (cli.permission, config.permission_mode) {
             (Some(mode), _) => mode,
@@ -1335,7 +1324,7 @@ impl Settings {
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty());
         let cwd = cli.cwd.canonicalize()?;
-        anyhow::ensure!(cwd.is_dir(), "cwd 必须是目录");
+        anyhow::ensure!(cwd.is_dir(), crate::tr!("config.cwd"));
         let verify_commands = match file.done_verify_commands.take() {
             Some(commands) => {
                 anyhow::ensure!(
@@ -1372,7 +1361,7 @@ impl Settings {
             Some(path) if path.is_file() => path
                 .canonicalize()?
                 .parent()
-                .ok_or_else(|| anyhow::anyhow!("config has no parent"))?
+                .ok_or_else(|| anyhow::anyhow!(crate::tr!("config.parent")))?
                 .to_path_buf(),
             // A config about to be created for the first time.
             Some(path) => path.parent().map_or_else(|| cwd.clone(), Path::to_path_buf),

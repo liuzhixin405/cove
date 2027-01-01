@@ -120,7 +120,9 @@ fn read_lines(path: &Path) -> Vec<Value> {
 
 /// Best-effort code for an error message; "" when none fits.
 pub fn classify(message: &str) -> &'static str {
-    if message.starts_with("自动验证仍未通过") {
+    if message.starts_with("自动验证仍未通过")
+        || message.starts_with("Automatic verification still failed")
+    {
         return "E5009";
     }
     if message.contains("stop_reason=refusal") {

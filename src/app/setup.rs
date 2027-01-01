@@ -30,13 +30,13 @@ pub fn own_console() -> bool {
 
 /// Keeps a double-clicked window open so the message stays readable.
 pub fn pause() {
-    let _ = prompt_line("按 Enter 关闭此窗口。", false);
+    let _ = prompt_line(crate::tr!("setup.close"), false);
 }
 
 fn ask(prompt: &str, default: Option<&str>) -> anyhow::Result<String> {
     let prompt = match default {
-        Some(default) if !default.is_empty() => format!("{prompt} [{default}]："),
-        _ => format!("{prompt}："),
+        Some(default) if !default.is_empty() => crate::trf!("setup.with_default"),
+        _ => crate::trf!("setup.prompt"),
     };
     let answer = prompt_line(&prompt, false)?;
     let answer = answer.trim();
@@ -49,16 +49,19 @@ fn ask(prompt: &str, default: Option<&str>) -> anyhow::Result<String> {
 
 /// Asks for the project to work on when the start directory is just where the program lives.
 pub fn ask_workspace(current: &Path) -> anyhow::Result<PathBuf> {
-    eprintln!("\nCove 在一个项目目录里工作；文件工具不会改动目录之外的文件。");
+    eprintln!("{}", crate::trf!("setup.intro"));
     loop {
-        let answer = ask("项目目录", Some(&crate::paths::display(current)))?;
+        let answer = ask(
+            crate::tr!("setup.project"),
+            Some(&crate::paths::display(current)),
+        )?;
         let path = PathBuf::from(answer.trim_matches('"'));
         if path.is_dir() {
             return Ok(path);
         }
         eprintln!(
-            "不是已存在的目录：{}；请输入项目目录的完整路径",
-            crate::paths::display(&path)
+            "{}",
+            crate::trf!("setup.directory", crate::paths::display(&path))
         );
     }
 }
@@ -78,18 +81,18 @@ fn choose() -> anyhow::Result<Choice> {
         eprintln!("  {:>2}. {label}", index + 1);
     }
     let choice = loop {
-        let answer = ask("选择供应商编号", Some("1"))?;
+        let answer = ask(crate::tr!("setup.select"), Some("1"))?;
         match answer.parse::<usize>() {
             Ok(number) if (1..=choices.len()).contains(&number) => break choices[number - 1].0,
-            _ => eprintln!("请输入 1 到 {} 之间的编号", choices.len()),
+            _ => eprintln!("{}", crate::trf!("setup.range", choices.len())),
         }
     };
     let (name, default_url, env) =
-        provider_defaults(choice).ok_or_else(|| anyhow::anyhow!("未知的供应商 {choice}"))?;
+        provider_defaults(choice).ok_or_else(|| anyhow::anyhow!(crate::trf!("setup.unknown")))?;
     let custom = name == "openai-compatible";
     let base_url = loop {
         let url = ask(
-            "API 地址 base URL（需要时包含 /v1）",
+            crate::tr!("setup.url"),
             (!custom).then_some(default_url.as_str()),
         )?;
         if url.starts_with("https://")
@@ -98,14 +101,17 @@ fn choose() -> anyhow::Result<Choice> {
         {
             break url;
         }
-        eprintln!("请使用 https:// 地址（只有 localhost/127.0.0.1 可以用 http）");
+        eprintln!("{}", crate::trf!("setup.https"));
     };
     let model = loop {
-        let model = ask("模型 ID", default_model(name).filter(|_| !custom))?;
+        let model = ask(
+            crate::tr!("setup.model"),
+            default_model(name).filter(|_| !custom),
+        )?;
         if !model.is_empty() {
             break model;
         }
-        eprintln!("必须填写模型 ID（例如供应商文档里的模型名）");
+        eprintln!("{}", crate::trf!("setup.required"));
     };
     Ok(Choice {
         name,
@@ -120,10 +126,7 @@ fn choose() -> anyhow::Result<Choice> {
 /// or else a key present in the environment.
 fn ask_key(env: &[&str], saved: Option<&str>) -> anyhow::Result<String> {
     if saved.is_some() {
-        let key = prompt_line(
-            "API Key（直接按 Enter 则继续使用配置里已保存的 Key）：",
-            true,
-        )?;
+        let key = prompt_line(crate::tr!("setup.saved_key"), true)?;
         return Ok(key.trim().to_owned());
     }
     let present = env
@@ -131,19 +134,16 @@ fn ask_key(env: &[&str], saved: Option<&str>) -> anyhow::Result<String> {
         .find(|name| std::env::var(name).is_ok_and(|key| !key.trim().is_empty()));
     Ok(match present {
         Some(variable) => {
-            let key = prompt_line(
-                &format!("API Key（直接按 Enter 则继续使用环境变量 ${variable}）："),
-                true,
-            )?;
+            let key = prompt_line(&crate::trf!("setup.env_key"), true)?;
             key.trim().to_owned()
         }
         None => loop {
-            let key = prompt_line("API Key（输入内容不显示）：", true)?;
+            let key = prompt_line(crate::tr!("setup.hidden"), true)?;
             let key = key.trim().to_owned();
             if !key.is_empty() {
                 break key;
             }
-            eprintln!("必须填写 API Key（本地服务可随便填，例如 local）");
+            eprintln!("{}", crate::trf!("setup.key_required"));
         },
     })
 }
@@ -176,10 +176,7 @@ pub async fn verify(
     .await;
     drain.abort();
     match result {
-        Err(_) => anyhow::bail!(
-            "{} 秒内没有响应；请检查网络、代理和 base URL",
-            timeout.as_secs()
-        ),
+        Err(_) => anyhow::bail!(crate::trf!("setup.timeout", timeout.as_secs())),
         Ok(Ok(_)) => Ok(()),
         // The server accepted the key and model; only the tiny reply was unusual.
         Ok(Err(Error::Provider(message)))
@@ -278,10 +275,10 @@ fn first_key(keys: &str) -> String {
 /// Interactive provider/model/key setup; verifies the choice with one request,
 /// writes `config` and returns once it is saved.
 pub async fn run(config: &Path, reason: &str, current: &Current) -> anyhow::Result<()> {
-    eprintln!("\nCove 初始设置：{reason}");
+    eprintln!("{}", crate::trf!("setup.reason"));
     eprintln!(
-        "设置会保存到 {}，以后每次启动都会使用。\n",
-        crate::paths::display(config)
+        "{}",
+        crate::trf!("setup.location", crate::paths::display(config))
     );
     'provider: loop {
         let choice = choose()?;
@@ -300,9 +297,8 @@ pub async fn run(config: &Path, reason: &str, current: &Current) -> anyhow::Resu
                 key.clone()
             };
             eprintln!(
-                "正在用一次简短请求检查 {}（最多 {} 秒）...",
-                choice.model,
-                VERIFY_TIMEOUT.as_secs()
+                "{}",
+                crate::trf!("setup.checking", choice.model, VERIFY_TIMEOUT.as_secs())
             );
             match verify(
                 provider_protocol(choice.name),
@@ -314,15 +310,15 @@ pub async fn run(config: &Path, reason: &str, current: &Current) -> anyhow::Resu
             .await
             {
                 Ok(()) => {
-                    eprintln!("连接正常。");
+                    eprintln!("{}", crate::trf!("setup.connected"));
                     break;
                 }
                 Err(err) => {
-                    eprintln!("验证失败：{}", crate::text::visible(&format!("{err:#}")));
-                    let answer = ask(
-                        "[r] 重试  [k] 重新输入 Key  [p] 换供应商  [s] 不验证直接保存",
-                        Some("r"),
-                    )?;
+                    eprintln!(
+                        "{}",
+                        crate::trf!("setup.failed", crate::text::visible(&format!("{err:#}")))
+                    );
+                    let answer = ask(crate::tr!("setup.retry"), Some("r"))?;
                     match answer.trim().to_ascii_lowercase().as_str() {
                         "k" => key = ask_key(choice.env, saved)?,
                         "p" => continue 'provider,
@@ -353,8 +349,8 @@ pub async fn run(config: &Path, reason: &str, current: &Current) -> anyhow::Resu
             current.profile.as_deref(),
         )?;
         eprintln!(
-            "\n已保存。以后可编辑 {} 修改设置（参考 docs/config.example.json）。\n",
-            crate::paths::display(config)
+            "{}",
+            crate::trf!("setup.saved", crate::paths::display(config))
         );
         return Ok(());
     }
@@ -382,15 +378,12 @@ fn save(path: &Path, provider: Value, model: &str, profile: Option<&str>) -> any
     let target = match chosen {
         Some(pointer) => root
             .pointer_mut(&pointer)
-            .ok_or_else(|| anyhow::anyhow!("配置中的 profile 已不存在，请重新运行设置"))?,
+            .ok_or_else(|| anyhow::anyhow!(crate::trf!("setup.gone")))?,
         None => &mut root,
     };
-    let object = target.as_object_mut().ok_or_else(|| {
-        anyhow::anyhow!(
-            "{} 的顶层必须是 JSON 对象；请修正或删除该文件后重新运行",
-            crate::paths::display(path)
-        )
-    })?;
+    let object = target
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!(crate::trf!("setup.object", crate::paths::display(path))))?;
     object.insert("provider".into(), provider);
     object.insert("model".into(), json!(model));
     crate::config::write_json_file(path, &root)

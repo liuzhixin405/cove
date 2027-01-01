@@ -1,0 +1,11 @@
+{
+  "file": "not a regular file",
+  "size": "exceeds 1 MiB",
+  "changed": "modified while being read",
+  "ignored": "Ignored project config {}: {reason}",
+  "object": "Ignored project config {}: expected a JSON object",
+  "invalid": "Ignored project config {}: {err}",
+  "server": "Project config {}: kept user-defined MCP server {srv_name}. Run /config trust to allow overrides.",
+  "untrusted": "Project config {}: ignored untrusted keys: {}. Run /config trust and restart to enable them.",
+  "unsupported": "Project config {}: ignored keys unsupported by .cove.json: {}"
+}

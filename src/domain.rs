@@ -8,41 +8,41 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("输入已关闭")]
+    #[error("{}", crate::tr!("core.closed"))]
     InputClosed,
-    #[error("已取消；已完成的文件或命令改动不会回滚（可用 /undo 撤销文件改动）")]
+    #[error("{}", crate::tr!("core.cancelled"))]
     Cancelled,
-    #[error("已达上限：{0}")]
+    #[error("{}", crate::trf!("core.limit", _0))]
     Limit(String),
     /// cove ended the task itself (call quota used up, no progress) after a closing
     /// summary; the report says what was done.
     #[error("{}", .0.stop.message())]
     Stopped(Box<crate::engine::agent::Stopped>),
-    #[error("自动验证仍未通过，任务尚未完成{checks}；可用 /continue 继续修复，或用 /diff 查看改动")]
+    #[error("{}", crate::trf!("core.verify", checks))]
     Verification {
         report: Box<crate::engine::agent::TaskReport>,
         checks: String,
     },
-    #[error("需要批准或已被拒绝：{0}")]
+    #[error("{}", crate::trf!("core.approval", _0))]
     Approval(String),
     /// The user said no to a call; the model hears it and goes on.
-    #[error("用户拒绝了：{0}")]
+    #[error("{}", crate::trf!("core.denied", _0))]
     Denied(String),
     /// A call needed approval with nobody to ask (`-p`, a pipe, a background agent):
     /// it was not run; the model hears it and goes on.
-    #[error("需要批准，但没有终端可以询问，未执行：{0}")]
+    #[error("{}", crate::trf!("core.unattended", _0))]
     Unattended(String),
-    #[error("模型服务：{0}")]
+    #[error("{}", crate::trf!("core.provider", _0))]
     Provider(String),
     #[error("{0}")]
     Tool(String),
-    #[error("事件接收端已断开")]
+    #[error("{}", crate::tr!("core.consumer"))]
     ConsumerClosed,
     #[error("{0}")]
     Session(String),
-    #[error("工作区：{0}")]
+    #[error("{}", crate::trf!("core.workspace", _0))]
     Workspace(String),
-    #[error("副作用不确定：{0}")]
+    #[error("{}", crate::trf!("core.uncertain", _0))]
     Uncertain(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),

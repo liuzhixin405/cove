@@ -141,22 +141,22 @@ fn read_project_file(path: &Path) -> std::result::Result<Option<Vec<u8>>, String
         Err(err) => return Err(err.to_string()),
     };
     if !meta.file_type().is_file() {
-        return Err("不是普通文件".into());
+        return Err(crate::tr!("trust.file").into());
     }
     if meta.len() > CONFIG_LIMIT {
-        return Err("超过 1 MiB".into());
+        return Err(crate::tr!("trust.size").into());
     }
     let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let opened = file.metadata().map_err(|e| e.to_string())?;
     if !opened.is_file() || opened.len() != meta.len() {
-        return Err("读取时被修改".into());
+        return Err(crate::tr!("trust.changed").into());
     }
     let mut data = Vec::new();
     file.take(CONFIG_LIMIT + 1)
         .read_to_end(&mut data)
         .map_err(|e| e.to_string())?;
     if data.len() as u64 > CONFIG_LIMIT {
-        return Err("超过 1 MiB".into());
+        return Err(crate::tr!("trust.size").into());
     }
     Ok(Some(data))
 }
@@ -315,10 +315,7 @@ pub fn apply_project_config_with_flags(
         Ok(Some(data)) => data,
         Ok(None) => return None,
         Err(reason) => {
-            warnings.push(format!(
-                "已忽略项目配置 {}：{reason}",
-                crate::paths::display(&path)
-            ));
+            warnings.push(crate::trf!("trust.ignored", crate::paths::display(&path)));
             return None;
         }
     };
@@ -326,17 +323,11 @@ pub fn apply_project_config_with_flags(
     let over = match serde_json::from_slice::<Value>(text) {
         Ok(Value::Object(over)) => over,
         Ok(_) => {
-            warnings.push(format!(
-                "已忽略项目配置 {}：不是 JSON 对象",
-                crate::paths::display(&path)
-            ));
+            warnings.push(crate::trf!("trust.object", crate::paths::display(&path)));
             return None;
         }
         Err(err) => {
-            warnings.push(format!(
-                "已忽略项目配置 {}：{err}",
-                crate::paths::display(&path)
-            ));
+            warnings.push(crate::trf!("trust.invalid", crate::paths::display(&path)));
             return None;
         }
     };
@@ -375,8 +366,8 @@ pub fn apply_project_config_with_flags(
                                 if old_servers.contains_key(&srv_name)
                                     || user_ext_mcp.contains(&srv_name)
                                 {
-                                    warnings.push(format!(
-                                        "项目配置 {}：未覆盖用户已配置的同名 MCP 服务 {srv_name}（运行 /config trust 后才允许覆盖）",
+                                    warnings.push(crate::trf!(
+                                        "trust.server",
                                         crate::paths::display(&path)
                                     ));
                                 } else {
@@ -399,15 +390,15 @@ pub fn apply_project_config_with_flags(
         }
     }
     if !config.ignored.is_empty() {
-        warnings.push(format!(
-            "项目配置 {}：已忽略未受信任的键：{}（运行 /config trust 并重启后生效）",
+        warnings.push(crate::trf!(
+            "trust.untrusted",
             crate::paths::display(&path),
             config.ignored.join(", ")
         ));
     }
     if !config.unsupported.is_empty() {
-        warnings.push(format!(
-            "项目配置 {}：已忽略 .cove.json 不支持的键：{}",
+        warnings.push(crate::trf!(
+            "trust.unsupported",
             crate::paths::display(&path),
             config.unsupported.join(", ")
         ));

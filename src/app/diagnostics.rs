@@ -83,188 +83,205 @@ const fn code(
 }
 
 /// Stable numbers: a code keeps its meaning across releases.
-pub const CODES: &[Code] = &[
-    code(
-        "E1001",
-        "config",
-        "配置文件不存在",
-        "可只用环境变量运行；需要持久配置时创建 <data-dir>/config.json",
-    ),
-    code(
-        "E1002",
-        "config",
-        "配置文件无效",
-        "按错误提示修正 JSON 或取值；修好前 cove 拒绝启动",
-    ),
-    code(
-        "E1003",
-        "config",
-        "未设置模型",
-        "设置 --model、COVE_MODEL 或配置里的 \"model\"",
-    ),
-    code(
-        "E1005",
-        "config",
-        "API Key 未设置",
-        "设置 COVE_API_KEY、供应商环境变量或 provider.api_key",
-    ),
-    code(
-        "E1006",
-        "config",
-        "权限模式无效",
-        "有效值: default, plan, auto, bypass（或 --permission ask|readonly|auto）",
-    ),
-    code(
-        "E1007",
-        "config",
-        "API Key 是占位符",
-        "把示例值换成真实密钥，或删除该字段改用环境变量",
-    ),
-    code(
-        "E2001",
-        "network",
-        "无法连接 API",
-        "检查 base_url、代理、证书与网络；/doctor 会测试连通性",
-    ),
-    code(
-        "E2002",
-        "network",
-        "API 请求超时",
-        "稍后重试；网络慢时检查代理，或换更近的端点",
-    ),
-    code(
-        "E2003",
-        "api",
-        "触发限流 (HTTP 429)",
-        "稍候再试，或降低并发/换用额度更高的密钥",
-    ),
-    code(
-        "E2004",
-        "api",
-        "认证失败 (HTTP 401/403)",
-        "检查 API Key 是否属于当前 provider/base_url，是否过期",
-    ),
-    code(
-        "E2005",
-        "api",
-        "请求被拒绝 (HTTP 400/404/422)",
-        "检查模型名与 base_url；协议不匹配时换用正确的 provider",
-    ),
-    code(
-        "E2006",
-        "api",
-        "服务端错误 (HTTP 5xx)",
-        "服务端故障，稍后重试或换用其他 provider",
-    ),
-    code(
-        "E2007",
-        "api",
-        "响应流中断或不完整",
-        "重试；/continue 不会重放已完成的工具调用",
-    ),
-    code(
-        "E2008",
-        "api",
-        "超出模型上下文长度",
-        "执行 /compact，或用 --context-window 设置正确的窗口",
-    ),
-    code(
-        "E3001",
-        "permission",
-        "操作未获授权",
-        "在询问时批准，或用 /mode 选择合适的权限模式",
-    ),
-    code(
-        "E3002",
-        "permission",
-        "非交互模式无法询问授权",
-        "无人值守时用 --permission auto（全部放行，也不提问），或在 policies.json 加 allow 规则",
-    ),
-    code(
-        "E3004",
-        "permission",
-        "策略/扩展配置加载失败",
-        "按错误修正 policies、hooks 或 MCP 配置",
-    ),
-    code("E4002", "tool", "工具执行超时", "缩小命令范围或调高超时"),
-    code("E4004", "tool", "工具执行失败", "查看 /expand 中的完整输出"),
-    code(
-        "E4005",
-        "tool",
-        "找不到 shell",
-        "Windows 需要 powershell.exe，其他系统需要 sh",
-    ),
-    code(
-        "E4008",
-        "tool",
-        "找不到 git",
-        "安装 git 并加入 PATH；/commit、/diff git 需要它",
-    ),
-    code(
-        "E5001",
-        "engine",
-        "达到模型调用上限",
-        "/continue 继续；或调高 --max-turns / max_iterations",
-    ),
-    code(
-        "E5002",
-        "engine",
-        "任务被取消",
-        "已完成的文件或命令效果没有回滚；用 /diff、/undo 检查",
-    ),
-    code(
-        "E5003",
-        "engine",
-        "上下文压缩失败",
-        "原上下文保留；/new 开新会话或稍后再 /compact",
-    ),
-    code(
-        "E5007",
-        "engine",
-        "任务超过时限",
-        "调高 --timeout / max_turn_minutes，或把任务拆小",
-    ),
-    code(
-        "E5008",
-        "engine",
-        "没有进展，已停下",
-        "用 /continue 换个思路继续，或补上缺的外部条件（服务、权限、依赖）；stall_rounds 调整轮数",
-    ),
-    code(
-        "E5009",
-        "engine",
-        "自动验证未通过",
-        "核对失败命令，用 /continue 继续修复，或用 /diff 查看改动",
-    ),
-    code(
-        "E5010",
-        "engine",
-        "模型拒绝了本次请求",
-        "检查请求内容，按提示补充说明或用 /new 开新会话",
-    ),
-    code(
-        "E6001",
-        "session",
-        "会话或检查点无效",
-        "会话文件损坏或与当前工作区/模型不匹配；/new 开新会话",
-    ),
-    code(
-        "E6002",
-        "session",
-        "会话保存失败",
-        "检查数据目录权限与磁盘空间",
-    ),
-    code(
-        "E6003",
-        "filesystem",
-        "文件权限不足",
-        "检查数据目录与工作区的读写权限",
-    ),
-    code("E6004", "filesystem", "磁盘空间不足", "清理磁盘后重试"),
-];
+fn codes() -> [Code; 32] {
+    [
+        code(
+            "E1001",
+            "config",
+            crate::tr!("doctor.E1001"),
+            crate::tr!("doctor.E1001_hint"),
+        ),
+        code(
+            "E1002",
+            "config",
+            crate::tr!("doctor.E1002"),
+            crate::tr!("doctor.E1002_hint"),
+        ),
+        code(
+            "E1003",
+            "config",
+            crate::tr!("doctor.E1003"),
+            crate::tr!("doctor.E1003_hint"),
+        ),
+        code(
+            "E1005",
+            "config",
+            crate::tr!("doctor.E1005"),
+            crate::tr!("doctor.E1005_hint"),
+        ),
+        code(
+            "E1006",
+            "config",
+            crate::tr!("doctor.E1006"),
+            crate::tr!("doctor.E1006_hint"),
+        ),
+        code(
+            "E1007",
+            "config",
+            crate::tr!("doctor.E1007"),
+            crate::tr!("doctor.E1007_hint"),
+        ),
+        code(
+            "E2001",
+            "network",
+            crate::tr!("doctor.E2001"),
+            crate::tr!("doctor.E2001_hint"),
+        ),
+        code(
+            "E2002",
+            "network",
+            crate::tr!("doctor.E2002"),
+            crate::tr!("doctor.E2002_hint"),
+        ),
+        code(
+            "E2003",
+            "api",
+            crate::tr!("doctor.E2003"),
+            crate::tr!("doctor.E2003_hint"),
+        ),
+        code(
+            "E2004",
+            "api",
+            crate::tr!("doctor.E2004"),
+            crate::tr!("doctor.E2004_hint"),
+        ),
+        code(
+            "E2005",
+            "api",
+            crate::tr!("doctor.E2005"),
+            crate::tr!("doctor.E2005_hint"),
+        ),
+        code(
+            "E2006",
+            "api",
+            crate::tr!("doctor.E2006"),
+            crate::tr!("doctor.E2006_hint"),
+        ),
+        code(
+            "E2007",
+            "api",
+            crate::tr!("doctor.E2007"),
+            crate::tr!("doctor.E2007_hint"),
+        ),
+        code(
+            "E2008",
+            "api",
+            crate::tr!("doctor.E2008"),
+            crate::tr!("doctor.E2008_hint"),
+        ),
+        code(
+            "E3001",
+            "permission",
+            crate::tr!("doctor.E3001"),
+            crate::tr!("doctor.E3001_hint"),
+        ),
+        code(
+            "E3002",
+            "permission",
+            crate::tr!("doctor.E3002"),
+            crate::tr!("doctor.E3002_hint"),
+        ),
+        code(
+            "E3004",
+            "permission",
+            crate::tr!("doctor.E4001"),
+            crate::tr!("doctor.E4001_hint"),
+        ),
+        code(
+            "E4002",
+            "tool",
+            crate::tr!("doctor.E4002"),
+            crate::tr!("doctor.E4002_hint"),
+        ),
+        code(
+            "E4004",
+            "tool",
+            crate::tr!("doctor.E4004"),
+            crate::tr!("doctor.E4004_hint"),
+        ),
+        code(
+            "E4005",
+            "tool",
+            crate::tr!("doctor.E4005"),
+            crate::tr!("doctor.E4005_hint"),
+        ),
+        code(
+            "E4008",
+            "tool",
+            crate::tr!("doctor.E4006"),
+            crate::tr!("doctor.E4006_hint"),
+        ),
+        code(
+            "E5001",
+            "engine",
+            crate::tr!("doctor.E5001"),
+            crate::tr!("doctor.E5001_hint"),
+        ),
+        code(
+            "E5002",
+            "engine",
+            crate::tr!("doctor.E5002"),
+            crate::tr!("doctor.E5002_hint"),
+        ),
+        code(
+            "E5003",
+            "engine",
+            crate::tr!("doctor.E5003"),
+            crate::tr!("doctor.E5003_hint"),
+        ),
+        code(
+            "E5007",
+            "engine",
+            crate::tr!("doctor.E5007"),
+            crate::tr!("doctor.E5007_hint"),
+        ),
+        code(
+            "E5008",
+            "engine",
+            crate::tr!("doctor.E5008"),
+            crate::tr!("doctor.E5008_hint"),
+        ),
+        code(
+            "E5009",
+            "engine",
+            crate::tr!("doctor.E5009"),
+            crate::tr!("doctor.E5009_hint"),
+        ),
+        code(
+            "E5010",
+            "engine",
+            crate::tr!("doctor.E5010"),
+            crate::tr!("doctor.E5010_hint"),
+        ),
+        code(
+            "E6001",
+            "session",
+            crate::tr!("doctor.E6001"),
+            crate::tr!("doctor.E6001_hint"),
+        ),
+        code(
+            "E6002",
+            "session",
+            crate::tr!("doctor.E6002"),
+            crate::tr!("doctor.E6002_hint"),
+        ),
+        code(
+            "E6003",
+            "filesystem",
+            crate::tr!("doctor.E6003"),
+            crate::tr!("doctor.E6003_hint"),
+        ),
+        code(
+            "E6004",
+            "filesystem",
+            crate::tr!("doctor.E6004"),
+            crate::tr!("doctor.E6004_hint"),
+        ),
+    ]
+}
 
-pub fn lookup(code: &str) -> Option<&'static Code> {
-    CODES.iter().find(|entry| entry.code == code)
+pub fn lookup(code: &str) -> Option<Code> {
+    codes().into_iter().find(|entry| entry.code == code)
 }
 
 /// Shared handle on both logs.
@@ -584,47 +601,47 @@ pub fn format_trace(entry: &Value) -> String {
     let ms = duration(number(entry, "ms"));
     match text(entry, "kind") {
         kind @ ("model" | "compact") => {
-            let line = format!(
-                "{time} {kind:<7} {}  {} 条消息 ~{} tok  {ms}",
+            let line = crate::trf!(
+                "doctor.trace_request",
                 text(entry, "model"),
                 number(entry, "messages"),
                 number(entry, "est_tokens")
             );
             if entry.get("error").is_some() {
                 let kind = if entry.get("cancelled") == Some(&Value::Bool(true)) {
-                    "已取消"
+                    crate::tr!("doctor.cancelled")
                 } else {
                     text(entry, "error_kind")
                 };
-                format!("{line}  失败 {kind} {}", text(entry, "error"))
+                crate::trf!("doctor.trace_failure", text(entry, "error"))
             } else {
-                format!(
-                    "{line}  -> 输入 {} 输出 {}  {} 次工具调用  文本 {}{}",
+                crate::trf!(
+                    "doctor.trace_usage",
                     number(entry, "in"),
                     number(entry, "out"),
                     number(entry, "tool_calls"),
                     bytes(number(entry, "content_bytes")),
                     if entry.get("complete") == Some(&Value::Bool(false)) {
-                        "  (被截断)"
+                        crate::tr!("doctor.truncated")
                     } else {
                         ""
                     }
                 )
             }
         }
-        "compact_result" => format!(
-            "{time} 压缩    {} · {}  ~{} → ~{} tokens",
+        "compact_result" => crate::trf!(
+            "doctor.trace_compact",
             match text(entry, "trigger") {
-                "manual" => "手动",
-                "auto" => "自动",
-                "boundary" => "任务边界",
-                "overflow" => "上下文溢出",
-                _ => "未知原因",
+                "manual" => crate::tr!("doctor.manual"),
+                "auto" => crate::tr!("doctor.auto"),
+                "boundary" => crate::tr!("doctor.boundary"),
+                "overflow" => crate::tr!("doctor.overflow"),
+                _ => crate::tr!("doctor.unknown"),
             },
             match text(entry, "status") {
-                "applied" => "已应用",
-                "cancelled" => "已取消",
-                _ => "未应用",
+                "applied" => crate::tr!("doctor.applied"),
+                "cancelled" => crate::tr!("doctor.cancelled"),
+                _ => crate::tr!("doctor.unused"),
             },
             number(entry, "before_tokens"),
             number(entry, "after_tokens"),
@@ -636,24 +653,24 @@ pub fn format_trace(entry: &Value) -> String {
                 bytes(number(entry, "result_bytes"))
             );
             if entry.get("error") == Some(&Value::Bool(true)) {
-                format!("{line}  失败 {}", text(entry, "head"))
+                crate::trf!("doctor.tool_failed", text(entry, "head"))
             } else {
                 line
             }
         }
-        "task" => format!(
-            "{time} task    {}{}  {} 条消息 ~{} tok  {} 个工具失败{}",
+        "task" => crate::trf!(
+            "doctor.task",
             if entry.get("completed") == Some(&Value::Bool(true)) {
-                "完成"
+                crate::tr!("doctor.complete")
             } else if entry.get("stalled") == Some(&Value::Bool(true)) {
-                "没有进展"
+                crate::tr!("doctor.stalled")
             } else {
-                "中止"
+                crate::tr!("doctor.interrupted")
             },
             entry
                 .get("task_calls")
                 .and_then(Value::as_u64)
-                .map(|calls| format!("  {calls} 次模型调用"))
+                .map(|calls| crate::trf!("doctor.calls"))
                 .unwrap_or_default(),
             number(entry, "messages"),
             number(entry, "est_tokens"),
@@ -672,13 +689,13 @@ pub fn format_trace(entry: &Value) -> String {
 pub fn trace_report(diagnostics: &Diagnostics, n: usize) -> String {
     let entries = diagnostics.trace.tail(n);
     if entries.is_empty() {
-        return format!(
-            "还没有跟踪记录（{}）；运行一个任务后再查看 /doctor trace。\n",
+        return crate::trf!(
+            "doctor.no_trace",
             crate::paths::display(diagnostics.trace.path())
         );
     }
-    let mut out = format!(
-        "跟踪记录：最近 {} 条（{}）；失败摘要可能包含敏感内容，分享前请检查。\n",
+    let mut out = crate::trf!(
+        "doctor.trace",
         entries.len(),
         crate::paths::display(diagnostics.trace.path())
     );
@@ -705,8 +722,8 @@ pub fn support_report(diagnostics: &Diagnostics) -> String {
                 && entry.get("complete").and_then(Value::as_bool) == Some(false)
         })
         .count();
-    let mut report = format!(
-        "# Cove 诊断报告\n\n版本: {}\n系统: {} / {}\n错误样本: {}（最多最近 2000 条）\n压缩截断: {}（最近最多 2000 条轨迹）\n\n## 错误分类\n",
+    let mut report = crate::trf!(
+        "doctor.support",
         crate::build_id::label(),
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -714,22 +731,25 @@ pub fn support_report(diagnostics: &Diagnostics) -> String {
         compact_truncated
     );
     if groups.is_empty() {
-        report.push_str("无记录。\n");
+        report.push_str(crate::tr!("doctor.empty"));
     }
     for (code, count) in groups {
         if let Some(known) = lookup(code) {
-            report.push_str(&format!(
-                "- {}: {} 次。{}；建议：{}\n",
-                known.code, count, known.message, known.recovery
+            report.push_str(&crate::trf!(
+                "doctor.known",
+                known.code,
+                count,
+                known.message,
+                known.recovery
             ));
         } else {
-            report.push_str(&format!("- 未分类: {count} 次。\n"));
+            report.push_str(&crate::trf!("doctor.unclassified"));
         }
     }
     if compact_truncated > 0 {
-        report.push_str("\n压缩摘要曾被截断：检查 /config max_output_tokens；压缩输出最多 8192 tokens。手动压缩可用 /compact 重试，中断任务可用 /continue。\n");
+        report.push_str(crate::tr!("doctor.cut"));
     }
-    report.push_str("\n本报告不包含原始日志或会话内容；发送前请检查并按需编辑。\n");
+    report.push_str(crate::tr!("doctor.privacy"));
     report
 }
 
@@ -737,8 +757,8 @@ pub fn support_report(diagnostics: &Diagnostics) -> String {
 pub fn errors_report(diagnostics: &Diagnostics) -> String {
     let entries = diagnostics.errors.tail(2000);
     if entries.is_empty() {
-        return format!(
-            "没有记录到运行错误（{}）。\n",
+        return crate::trf!(
+            "doctor.no_errors",
             crate::paths::display(diagnostics.errors.path())
         );
     }
@@ -761,8 +781,8 @@ pub fn errors_report(diagnostics: &Diagnostics) -> String {
         }
     }
     groups.sort_by(|a, b| b.3.cmp(&a.3));
-    let mut out = format!(
-        "运行错误：共 {} 条，{} 类，最新的在前（{}）。\n",
+    let mut out = crate::trf!(
+        "doctor.errors",
         entries.len(),
         groups.len(),
         crate::paths::display(diagnostics.errors.path())
@@ -791,9 +811,9 @@ pub fn errors_report(diagnostics: &Diagnostics) -> String {
 
 /// `/doctor codes`.
 pub fn codes_report() -> String {
-    let mut out = String::from("诊断代码：\n");
+    let mut out = String::from(crate::tr!("doctor.codes"));
     let mut category = "";
-    for entry in CODES {
+    for entry in codes() {
         if entry.category != category {
             category = entry.category;
             out.push_str(&format!("  [{category}]\n"));
@@ -906,14 +926,14 @@ fn config_checks(input: &DoctorInput<'_>, checks: &mut Vec<Check>) {
         (Some(path), None) => checks.push(check(
             Status::Ok,
             "config",
-            format!("已加载 {}", crate::paths::display(path)),
+            crate::trf!("doctor.loaded", crate::paths::display(path)),
         )),
         (None, None) => checks.push(
             check(
                 Status::Warn,
                 "config",
-                format!(
-                    "没有配置文件（{}）；当前使用命令行参数和环境变量",
+                crate::trf!(
+                    "doctor.missing",
                     crate::paths::display(&input.data_dir.join("config.json"))
                 ),
             )
@@ -952,14 +972,7 @@ fn config_checks(input: &DoctorInput<'_>, checks: &mut Vec<Check>) {
             .filter_map(Value::as_str)
             .any(placeholder_key)
         {
-            checks.push(
-                check(
-                    Status::Warn,
-                    "api_key",
-                    "配置里的 provider.api_key 是占位符或打码值（不会发送）",
-                )
-                .code("E1007"),
-            );
+            checks.push(check(Status::Warn, "api_key", crate::tr!("doctor.masked")).code("E1007"));
         }
     }
 }
@@ -993,8 +1006,8 @@ async fn network_check(settings: &Settings) -> Check {
         Ok(response) => check(
             Status::Ok,
             "network",
-            format!(
-                "{} 已响应 HTTP {}，耗时 {}",
+            crate::trf!(
+                "doctor.http",
                 settings.base_url,
                 response.status().as_u16(),
                 duration(started.elapsed().as_millis() as u64)
@@ -1003,16 +1016,13 @@ async fn network_check(settings: &Settings) -> Check {
         Err(err) if err.is_timeout() => check(
             Status::Fail,
             "network",
-            format!("{} 连接超时", settings.base_url),
+            crate::trf!("doctor.timeout", settings.base_url),
         )
         .code("E2002"),
         Err(_) => check(
             Status::Fail,
             "network",
-            format!(
-                "无法连接 {}（DNS、代理、证书或网络问题）",
-                settings.base_url
-            ),
+            crate::trf!("doctor.connection", settings.base_url),
         )
         .code("E2001"),
     }
@@ -1023,10 +1033,7 @@ fn data_dir_check(data_dir: &Path, workspace: Option<&Path>) -> Check {
         return check(
             Status::Warn,
             "data_dir",
-            format!(
-                "{} 尚不存在（首次启动时会自动创建）",
-                crate::paths::display(data_dir)
-            ),
+            crate::trf!("doctor.first", crate::paths::display(data_dir)),
         );
     }
     let probe = tempfile::NamedTempFile::new_in(data_dir);
@@ -1034,18 +1041,14 @@ fn data_dir_check(data_dir: &Path, workspace: Option<&Path>) -> Check {
         return check(
             Status::Fail,
             "data_dir",
-            format!("{} 不可写", crate::paths::display(data_dir)),
+            crate::trf!("doctor.readonly", crate::paths::display(data_dir)),
         )
         .code("E6003");
     }
     if let (Ok(data), Some(workspace)) = (data_dir.canonicalize(), workspace)
         && data.starts_with(workspace)
     {
-        return check(
-            Status::Fail,
-            "data_dir",
-            "数据目录位于工作区内；请用 --data-dir 指定工作区之外的目录",
-        );
+        return check(Status::Fail, "data_dir", crate::tr!("doctor.inside"));
     }
     #[cfg(unix)]
     {
@@ -1054,17 +1057,14 @@ fn data_dir_check(data_dir: &Path, workspace: Option<&Path>) -> Check {
             return check(
                 Status::Warn,
                 "data_dir",
-                format!(
-                    "{} 其他用户可以访问；请执行 chmod 700",
-                    crate::paths::display(&data_dir)
-                ),
+                crate::trf!("doctor.private", crate::paths::display(&data_dir)),
             );
         }
     }
     check(
         Status::Ok,
         "data_dir",
-        format!("{} 可写", crate::paths::display(data_dir)),
+        crate::trf!("doctor.writable", crate::paths::display(data_dir)),
     )
 }
 
@@ -1075,15 +1075,12 @@ fn policy_check(data_dir: &Path) -> Option<Check> {
         Ok(_) => check(
             Status::Ok,
             "policies",
-            format!("{} 解析正常", crate::paths::display(&path)),
+            crate::trf!("doctor.valid", crate::paths::display(&path)),
         ),
         Err(err) => check(
             Status::Fail,
             "policies",
-            format!(
-                "{}：{err}；其中的规则未生效，修正 JSON 后重启",
-                crate::paths::display(&path)
-            ),
+            crate::trf!("doctor.policy", crate::paths::display(&path)),
         )
         .code("E3004"),
     })
@@ -1096,17 +1093,12 @@ pub async fn doctor(input: DoctorInput<'_>) -> Vec<Check> {
     match input.settings {
         Some(settings) => {
             checks.push(if placeholder_key(&settings.api_key) {
-                check(
-                    Status::Fail,
-                    "api_key",
-                    "当前使用的 Key 是占位符，请求会被拒绝",
-                )
-                .code("E1007")
+                check(Status::Fail, "api_key", crate::tr!("doctor.placeholder")).code("E1007")
             } else {
                 check(
                     Status::Ok,
                     "api_key",
-                    format!("已设置（{}）", redact_key(&settings.api_key)),
+                    crate::trf!("doctor.configured", redact_key(&settings.api_key)),
                 )
             });
             checks.push(check(
@@ -1124,33 +1116,20 @@ pub async fn doctor(input: DoctorInput<'_>) -> Vec<Check> {
                 ),
             ));
             if input.quick {
-                checks.push(check(Status::Skip, "network", "已跳过（快速模式）"));
+                checks.push(check(Status::Skip, "network", crate::tr!("doctor.quick")));
             } else {
                 checks.push(network_check(settings).await);
             }
         }
-        None => checks.push(check(
-            Status::Skip,
-            "model",
-            "设置未能加载；未检查模型、Key 和网络",
-        )),
+        None => checks.push(check(Status::Skip, "model", crate::tr!("doctor.skipped"))),
     }
     checks.push(match version("git") {
         Some(version) => check(Status::Ok, "git", version),
-        None => check(
-            Status::Warn,
-            "git",
-            "找不到 git；/commit、/diff git 和 git 上下文不可用",
-        )
-        .code("E4008"),
+        None => check(Status::Warn, "git", crate::tr!("doctor.git")).code("E4008"),
     });
     checks.push(match which("rg") {
         Some(path) => check(Status::Ok, "ripgrep", crate::paths::display(&path)),
-        None => check(
-            Status::Warn,
-            "ripgrep",
-            "PATH 中没有 rg（内置搜索仍可用；调用 rg 的 shell 命令会失败）",
-        ),
+        None => check(Status::Warn, "ripgrep", crate::tr!("doctor.rg")),
     });
     let shell = if cfg!(windows) {
         "powershell.exe"
@@ -1163,7 +1142,7 @@ pub async fn doctor(input: DoctorInput<'_>) -> Vec<Check> {
             "shell",
             format!("{shell}：{}", crate::paths::display(&path)),
         ),
-        None => check(Status::Fail, "shell", format!("找不到 {shell}")).code("E4005"),
+        None => check(Status::Fail, "shell", crate::trf!("doctor.shell")).code("E4005"),
     });
     checks.push(data_dir_check(
         input.data_dir,
@@ -1178,8 +1157,8 @@ pub async fn doctor(input: DoctorInput<'_>) -> Vec<Check> {
 }
 
 pub fn catalog_summary(catalog: &crate::extensions::Catalog, trust: bool) -> String {
-    format!(
-        "已加载 {} 个技能目录、{} 个 MCP 服务器、{} 个钩子、{} 个插件；trust_extensions={trust}",
+    crate::trf!(
+        "doctor.catalog",
         catalog.skills.len(),
         catalog.servers.len(),
         catalog.hooks.len(),
@@ -1210,7 +1189,7 @@ pub async fn cli_doctor(cli: crate::config::Cli) -> anyhow::Result<bool> {
             })
             .map(|catalog| catalog_summary(&catalog, settings.trust_extensions))
             .map_err(|err| err.to_string()),
-        None => Ok("未检查（设置未能加载）".into()),
+        None => Ok(crate::tr!("doctor.unchecked").into()),
     };
     let diagnostics = Diagnostics::new(&data_dir);
     let checks = doctor(DoctorInput {
@@ -1231,7 +1210,7 @@ pub async fn cli_doctor(cli: crate::config::Cli) -> anyhow::Result<bool> {
 
 /// Plain-text report: one line per check, hints for failures, the last errors.
 pub fn format_checks(checks: &[Check], diagnostics: Option<&Diagnostics>) -> String {
-    let mut out = String::from("cove 诊断\n");
+    let mut out = String::from(crate::tr!("doctor.title"));
     for item in checks {
         let tag = match item.status {
             Status::Ok => "ok",
@@ -1252,18 +1231,18 @@ pub fn format_checks(checks: &[Check], diagnostics: Option<&Diagnostics>) -> Str
         if matches!(item.status, Status::Warn | Status::Fail)
             && let Some(entry) = lookup(item.code)
         {
-            out.push_str(&format!("               建议：{}\n", entry.recovery));
+            out.push_str(&crate::trf!("doctor.hint", entry.recovery));
         }
     }
     let failed = checks
         .iter()
         .filter(|item| item.status == Status::Fail)
         .count();
-    out.push_str(&format!("共 {} 项检查，{failed} 项失败。\n", checks.len()));
+    out.push_str(&crate::trf!("doctor.total", checks.len()));
     if let Some(diagnostics) = diagnostics {
         let recent = diagnostics.errors.tail(5);
         if !recent.is_empty() {
-            out.push_str("最近的错误（/doctor errors 查看全部）：\n");
+            out.push_str(crate::tr!("doctor.recent"));
             for entry in &recent {
                 out.push_str(&format!(
                     "  {} {} {}\n",
@@ -1373,7 +1352,11 @@ mod tests {
         assert!(!placeholder_key("sk-real1234567890"));
         assert_eq!(redact_key("sk-abcdefghijklmnop"), "sk-a****mnop");
         assert_eq!(redact_key("short"), "****");
-        assert!(CODES.iter().all(|entry| lookup(entry.code).is_some()));
+        assert!(
+            codes()
+                .into_iter()
+                .all(|entry| lookup(entry.code).is_some())
+        );
     }
 
     #[test]
